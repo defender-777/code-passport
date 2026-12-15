@@ -419,6 +419,18 @@ def verify_rekor_entry(
 ) -> dict[str, Any]:
     """Verify a published Rekor entry against a signed envelope."""
     settings = settings or get_settings()
+    if public_key_pem is None:
+        try:
+            public_key_pem = crypto_keys.public_key_pem(
+                _load_verification_key(None, settings)
+            )
+        except KeyConfigError as exc:
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": f"No public key available: {exc}",
+                "code": "missing_public_key",
+            }
     client = rekor.RekorClient(
         base_url=rekor_url or settings.rekor_url,
         timeout=settings.rekor_timeout,

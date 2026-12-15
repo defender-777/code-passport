@@ -143,3 +143,31 @@ def test_calculate_hash_and_generate_code_without_api_key(monkeypatch):
     result = service.generate_code("write a function")
     assert result["ok"] is False
     assert result["code"] == "missing_api_key"
+
+
+def test_verify_rekor_entry_resolves_file_key_without_explicit_pem(monkeypatch, tmp_path):
+    monkeypatch.delenv("PASSPORT_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("PASSPORT_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("PASSPORT_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("PASSPORT_PUBLIC_KEY_PATH", raising=False)
+    settings = Settings(
+        private_key_path=str(tmp_path / "keys" / "private.pem"),
+        public_key_path=str(tmp_path / "keys" / "public.pem"),
+        auto_generate_keys=True,
+    )
+    pair = service.ensure_keypair(settings)
+    seen = {}
+
+    def fake_verify_entry(self, uuid, envelope, public_key_pem=None):
+        seen["public_key_pem"] = public_key_pem
+        seen["uuid"] = uuid
+        return {"ok": True, "verified": True}
+
+    monkeypatch.setattr(service.rekor.RekorClient, "verify_entry", fake_verify_entry)
+    result = service.verify_rekor_entry(
+        "abc123", {"payload": "e30=", "payloadType": "application/vnd.in-toto+json", "signatures": []},
+        settings=settings,
+    )
+    assert result["ok"] is True and result["verified"] is True
+    assert seen["public_key_pem"] == pair["public_key_pem"]
+    assert seen["uuid"] == "abc123"

@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.db import get_db
+from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
+from app.schemas import (
+    ApiResponse,
+    ArtifactCreate,
+    ArtifactCreated,
+    ArtifactList,
+    ArtifactRead,
+    ApprovalResult,
+    AttestationRead,
+    GenerationRequest,
+    GenerationResultRead,
+    PassportRead,
+)
+from app.services.generation import GenerationService, GenerationUnavailableError
+from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
+from app.services.risk import RiskAssessmentService
+
+router = APIRouter()
+DbSession = Annotated[Session, Depends(get_db)]
+
+
+@router.post(
+    "/api/artifacts",
+    response_model=ApiResponse[ArtifactCreated],
+    status_code=status.HTTP_201_CREATED,
+)
+def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
+    assessment = RiskAssessmentService().assess(payload.authorship_type)
+    artifact = CodeArtifact(
+        source_code=payload.source_code,
+        language=payload.language,
+        authorship_type=payload.authorship_type.value,
+        human_author=payload.human_author,
+        ai_model=payload.ai_model,
+        prompt_hash=payload.prompt_hash,
+        content_hash=payload.content_hash,
+        risk_class=assessment.risk_class.value,
+        approval_status=assessment.approval_status.value,
+    )
+    db.add(artifact)
+    db.commit()
+    db.refresh(artifact)
+    return ApiResponse(data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id))
+
+
+@router.get("/api/artifacts", response_model=ApiResponse[ArtifactList])
+def list_artifacts(
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ApiResponse[ArtifactList]:
+    total = db.scalar(select(func.count()).select_from(CodeArtifact)) or 0
+    artifacts = db.scalars(
+        select(CodeArtifact)
+        .order_by(CodeArtifact.created_at.desc(), CodeArtifact.id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
+
+
+@router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])
+def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
+    artifact = db.get(CodeArtifact, artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    return ApiResponse(data=artifact)
+
+
+@router.post(
+    "/api/artifacts/{artifact_id}/approve",
+    response_model=ApiResponse[ApprovalResult],
+)
+def approve_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ApprovalResult]:
+    return _set_approval(artifact_id, db, ArtifactApprovalStatus.APPROVED)
+
+
+@router.post(
+    "/api/artifacts/{artifact_id}/reject",
+    response_model=ApiResponse[ApprovalResult],
+)
+def reject_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ApprovalResult]:
+    return _set_approval(artifact_id, db, ArtifactApprovalStatus.REJECTED)
+
+
+@router.post(
+    "/api/artifacts/{artifact_id}/attest",
+    response_model=ApiResponse[AttestationRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def attest_artifact(
+    artifact_id: UUID,
+    db: DbSession,
+    request: Request,
+) -> ApiResponse[AttestationRead]:
+    artifact = db.scalar(
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.id == artifact_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    if artifact.approval_status in {
+        ArtifactApprovalStatus.PENDING.value,
+        ArtifactApprovalStatus.REJECTED.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Artifact must be approved before it can be attested",
+        )
+    if artifact.attestations:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Artifact already has an attestation",
+        )
+    service: ProvenanceService = request.app.state.provenance_service
+    try:
+        result = await service.create_attestation(artifact)
+    except ProvenanceUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    attestation = Attestation(
+        artifact_id=artifact.id,
+        predicate_type=result.predicate_type,
+        statement=result.statement,
+        dsse_envelope=result.dsse_envelope,
+        signature=result.signature,
+        rekor_log_index=result.rekor_log_index,
+    )
+    db.add(attestation)
+    db.commit()
+    db.refresh(attestation)
+    return ApiResponse(data=attestation)
+
+
+@router.get("/api/passports/{passport_id}", response_model=ApiResponse[PassportRead])
+def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
+    artifact = db.scalar(
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.passport_id == passport_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found")
+    return ApiResponse(
+        data=PassportRead(
+            passport_id=artifact.passport_id,
+            artifact=artifact,
+            attestations=artifact.attestations,
+        )
+    )
+
+
+@router.post(
+    "/api/generate",
+    response_model=ApiResponse[GenerationResultRead],
+)
+async def generate_code(
+    payload: GenerationRequest,
+    request: Request,
+) -> ApiResponse[GenerationResultRead]:
+    service: GenerationService = request.app.state.generation_service
+    try:
+        result = await service.generate(payload)
+    except GenerationUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return ApiResponse(data=GenerationResultRead.model_validate(result))
+
+
+def _set_approval(
+    artifact_id: UUID,
+    db: Session,
+    decision: ArtifactApprovalStatus,
+) -> ApiResponse[ApprovalResult]:
+    artifact = db.get(CodeArtifact, artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Artifact approval is already {artifact.approval_status}",
+        )
+    artifact.approval_status = decision.value
+    db.commit()
+    db.refresh(artifact)
+    return ApiResponse(data=ApprovalResult(artifact=artifact))

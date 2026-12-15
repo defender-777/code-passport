@@ -1,0 +1,64 @@
+import logging
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from fastapi import Depends, FastAPI
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.cors import CORSMiddleware
+
+from app.api.routes import router
+from app.config import get_settings
+from app.db import get_db
+from app.errors import install_error_handlers
+from app.schemas import ApiResponse, HealthRead
+from app.services.generation import GenerationService, UnconfiguredGenerationService
+from app.services.provenance import ProvenanceService, UnconfiguredProvenanceService
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def create_app(
+    generation_service: GenerationService | None = None,
+    provenance_service: ProvenanceService | None = None,
+) -> FastAPI:
+    settings = get_settings()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+
+    application = FastAPI(
+        title="Code Passport API",
+        description="API for code artifact provenance and passport records.",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    application.state.generation_service = generation_service or UnconfiguredGenerationService()
+    application.state.provenance_service = provenance_service or UnconfiguredProvenanceService()
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    install_error_handlers(application)
+    application.include_router(router)
+
+    @application.get("/health", response_model=ApiResponse[HealthRead], tags=["health"])
+    def health(db: Session = Depends(get_db)) -> ApiResponse[HealthRead]:
+        try:
+            db.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            logger.exception("Database health check failed", exc_info=exc)
+            raise StarletteHTTPException(status_code=503, detail="Database unavailable") from exc
+        return ApiResponse(data=HealthRead(status="ok", database="ok"))
+
+    return application
+
+
+app = create_app()

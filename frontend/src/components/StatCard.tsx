@@ -1,8 +1,8 @@
 interface StatCardProps {
-  label: string;
-  value: string | number;
-  icon: React.ReactNode;
-  trend?: string;
+  readonly label: string;
+  readonly value: string | number;
+  readonly icon: React.ReactNode;
+  readonly trend?: string;
 }
 
 export default function StatCard({

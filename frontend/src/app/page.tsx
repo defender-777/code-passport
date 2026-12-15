@@ -184,13 +184,28 @@ export default function Home() {
               © 2024 Code Passport. Cryptographic provenance for the AI era.
             </p>
             <div className="flex gap-6">
-              <a href="#" className="text-sm text-gray-400 hover:text-primary transition">
+              <a 
+                href="https://github.com/defender-777/code-passport/blob/main/README.md" 
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm text-gray-400 hover:text-primary transition"
+              >
                 Docs
               </a>
-              <a href="#" className="text-sm text-gray-400 hover:text-primary transition">
+              <a 
+                href="https://github.com/defender-777/code-passport" 
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm text-gray-400 hover:text-primary transition"
+              >
                 GitHub
               </a>
-              <a href="#" className="text-sm text-gray-400 hover:text-primary transition">
+              <a 
+                href="https://github.com/defender-777/code-passport/issues" 
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm text-gray-400 hover:text-primary transition"
+              >
                 Status
               </a>
             </div>

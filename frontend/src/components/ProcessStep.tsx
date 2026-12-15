@@ -1,10 +1,10 @@
 import React from "react";
 
 interface ProcessStepProps {
-  number: number;
-  title: string;
-  description: string;
-  icon: React.ReactNode;
+  readonly number: number;
+  readonly title: string;
+  readonly description: string;
+  readonly icon: React.ReactNode;
 }
 
 export default function ProcessStep({

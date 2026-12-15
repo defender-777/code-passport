@@ -6,8 +6,6 @@ import {
   BarChart3,
   CheckCircle,
   Zap,
-  Shield,
-  Copy,
   ExternalLink,
 } from "lucide-react";
 import Link from "next/link";
@@ -92,8 +90,8 @@ export default function Dashboard() {
 
         {/* Stats */}
         <div className="grid md:grid-cols-3 gap-6 mb-12">
-          {stats.map((stat, i) => (
-            <StatCard key={i} {...stat} />
+          {stats.map((stat) => (
+            <StatCard key={stat.label} {...stat} />
           ))}
         </div>
 
@@ -145,9 +143,15 @@ export default function Dashboard() {
           </div>
 
           <div className="mt-6 text-center">
-            <Link href="#" className="text-primary hover:text-accent text-sm">
+            <button
+              onClick={() => {
+                // TODO: Implement pagination or modal
+                console.log("View all records");
+              }}
+              className="text-primary hover:text-accent text-sm cursor-pointer"
+            >
               View All Records →
-            </Link>
+            </button>
           </div>
         </div>
 
@@ -162,18 +166,24 @@ export default function Dashboard() {
               >
                 → Generate New Passport
               </Link>
-              <Link
-                href="#"
-                className="block p-3 rounded bg-dark-bg hover:bg-dark-border transition text-sm"
+              <button
+                onClick={() => {
+                  // TODO: Navigate to attestations page
+                  console.log("View attestations");
+                }}
+                className="block w-full text-left p-3 rounded bg-dark-bg hover:bg-dark-border transition text-sm"
               >
                 → View All Attestations
-              </Link>
-              <Link
-                href="#"
-                className="block p-3 rounded bg-dark-bg hover:bg-dark-border transition text-sm"
+              </button>
+              <button
+                onClick={() => {
+                  // TODO: Trigger report download
+                  console.log("Download report");
+                }}
+                className="block w-full text-left p-3 rounded bg-dark-bg hover:bg-dark-border transition text-sm"
               >
                 → Download Verification Report
-              </Link>
+              </button>
             </div>
           </div>
 

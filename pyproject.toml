@@ -1,0 +1,8 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+# Keep the repository-wide gate focused on syntax, control-flow, and undefined names.
+# Formatting is enforced on changed Python files; broader legacy lint cleanup is tracked separately.
+select = ["E4", "E7", "E9", "F821"]

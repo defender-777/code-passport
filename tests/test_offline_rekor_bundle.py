@@ -18,7 +18,7 @@ def _signed_note(private, origin, root):
     )
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     sig = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
-    return note + f"\n\n— {origin} {base64.b64encode(sig).decode()}\n"
+    return note + f"\n— {origin} {base64.b64encode(sig).decode()}\n"
 
 
 def _bundle():

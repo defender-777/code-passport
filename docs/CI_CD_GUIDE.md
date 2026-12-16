@@ -4,13 +4,15 @@
 
 The repository contains root Python agent/crypto/MCP modules, an independent FastAPI service under `backend/`, and a Next.js/TypeScript frontend under `frontend/`. The `CI` workflow runs the existing root and backend tests in one Python 3.11 environment, compiles Python modules, imports both sides, and checks expected API route registration. This is import/startup validation only: the backend documentation describes signing and generation as explicit integration points, so the pipeline does not claim that the FastAPI service currently invokes the root crypto or agent services.
 
+All GitHub Actions are pinned to verified full commit SHAs with release comments; refresh those pins deliberately when upgrading actions. The Python jobs install the committed `requirements-ci.lock` with hash verification and wheels only, so the CI environment is reproducible and does not build Python packages from source.
+
 The pipeline is split into stable required-check candidates:
 
-- **Tests and integration validation**: installs both development dependency sets, compiles Python modules, validates imports and routes, runs all pytest tests, and uploads a JUnit report.
+- **Tests and integration validation**: installs the combined Python 3.11 hash lock with `--require-hashes` and `--only-binary :all:`, compiles Python modules, validates imports and routes, runs all pytest tests, and uploads a JUnit report.
 - **Code quality**: runs Ruff's repository-wide baseline rules and checks formatting for changed Python files. Existing untouched files have pre-existing formatting and broader Ruff findings; this gate avoids unrelated repository-wide reformatting while enforcing the chosen rules on the maintained baseline and any changed Python files.
-- **Dependency, SAST, and secret scanning**: audits root and backend dependency manifests with `pip-audit`, runs Bandit at medium/high severity as a blocking gate, uploads its JSON report, and scans full Git history with Gitleaks.
+- **Dependency, SAST, and secret scanning**: audits the installed hash-locked Python environment with `pip-audit`, runs Bandit at medium/high severity as a blocking gate, uploads its JSON report, and scans full Git history with Gitleaks.
 - **CodeQL**: performs GitHub's extended Python and JavaScript/TypeScript security queries and publishes findings to the repository's Security/Code scanning views.
-- **Frontend TypeScript and dependency audit**: performs a clean `npm ci`, runs the existing TypeScript compiler in no-emit mode, and blocks high/critical npm audit findings. The frontend has no test framework configured, so no synthetic test suite is added.
+- **Frontend TypeScript and dependency audit**: performs a clean `npm ci --ignore-scripts`, runs the existing TypeScript compiler in no-emit mode, and blocks high/critical npm audit findings. Disabling lifecycle scripts prevents dependency installation hooks from running in CI. The frontend has no test framework configured, so no synthetic test suite is added.
 
 There is no Dockerfile or container build configuration in the inspected repository. No image is introduced by this change; a container strategy should be designed only when there is a deployment target and runtime requirement to support.
 
@@ -36,10 +38,25 @@ python -m compileall -q agent crypto mcp-server backend/app backend/migrations
 ruff check .
 ```
 
+For a CI-identical Python 3.11 environment, install the committed lock before running the test commands:
+
+```bash
+python -m pip install --disable-pip-version-check --only-binary :all: --require-hashes -r requirements-ci.lock
+PYTHONPATH=backend python -m pytest -q tests backend/tests
+ruff check .
+```
+
+When changing either Python requirements manifest, refresh the generated Python 3.11 lock with pip-tools 7.7.0 and review the resulting dependency upgrades:
+
+```bash
+python -m pip install pip-tools==7.7.0
+pip-compile --generate-hashes --allow-unsafe --no-strip-extras --output-file requirements-ci.lock requirements-dev.txt backend/requirements-dev.txt
+```
+
 From `frontend/`, run the frontend checks with:
 
 ```bash
-npm ci
+npm ci --ignore-scripts
 ./node_modules/.bin/tsc --noEmit
 npm audit --audit-level=high
 ```
@@ -57,7 +74,8 @@ Apply formatting to that file with `ruff format path/to/changed_file.py`. The co
 Run the dependency audit locally with:
 
 ```bash
-pip-audit -r requirements-dev.txt -r backend/requirements-dev.txt --progress-spinner off
+python -m pip install --only-binary :all: --require-hashes -r requirements-ci.lock
+pip-audit --progress-spinner off
 ```
 
 Audit frontend dependencies from `frontend/`:
@@ -96,7 +114,7 @@ Check names are set in the workflow job `name` fields above; select the exact na
 ## Troubleshooting and known limitations
 
 - **Backend import errors**: run tests from the repository root with `PYTHONPATH=backend`; the backend has its own `app` package and tests use an in-memory SQLite database.
-- **Dependency audit failures**: check both root and backend development manifests, including their transitive dependencies, then upgrade to a release without the reported advisory. Test the change in both package areas.
+- **Dependency audit failures**: update the appropriate root or backend manifest, regenerate `requirements-ci.lock` as documented above, and verify that the locked environment is free of the reported advisory before opening a PR.
 - **Frontend audit**: the high/critical npm gate passes with the PostCSS security override. The current lockfile still reports five moderate advisories in the legacy ESLint/rimraf/glob development-tool chain; review those reports and schedule compatible upgrades rather than using a breaking `--force` update without testing.
 - **Bandit failure**: inspect the uploaded JSON report or rerun Bandit with a lower severity threshold to see informational findings. Add narrowly scoped suppressions only with an explanation when a finding is demonstrably safe.
 - **Gitleaks/CodeQL failures**: handle actual credential exposure or security findings before merge; avoid printing secret values in CI logs.
@@ -104,8 +122,8 @@ Check names are set in the workflow job `name` fields above; select the exact na
 - **No Docker check**: the repository has no Dockerfile/Containerfile. Add image-build and health-check validation only alongside an explicitly designed image and documented runtime contract.
 - **Frontend lint/build**: the frontend declares no test framework, and its current `npm run lint` fails on a pre-existing unescaped apostrophe in `frontend/src/app/page.tsx`; Next.js also rewrites `tsconfig.json` when that command runs. CI therefore uses the passing TypeScript check and dependency audit without modifying or blocking on frontend source. Add lint/build gates after the existing lint issue is resolved in a separate frontend change.
 - **Python type checking**: the Python repository has no type-checker configuration. A local mypy assessment produced 11 existing type errors across `crypto/rekor.py`, `backend/app/schemas.py`, `backend/app/api/routes.py`, and `mcp-server/server.py`, so CI does not add a permanently failing Python type gate. Establish and resolve a reviewed baseline before enabling mypy.
-- **Unpinned dependencies**: requirements specify lower bounds/ranges rather than a full lockfile. `pip-audit` resolves current compatible releases during the workflow, so results can change as package releases and advisories change.
+- **Python lock maintenance**: development manifests retain version ranges for day-to-day use, but CI installs exact versions and hashes from `requirements-ci.lock`. Regenerate and review that lock whenever a requirements manifest changes; otherwise CI will continue using the previously committed dependency set.
 
 ## Future deployment components
 
-The frontend is already checked in a separate Node job with a committed lockfile, TypeScript validation, and npm audit. When its lint/test framework is repaired or selected, extend that job with lint, unit tests, and a production build; keep those tools independent from Python jobs. When a deployment target is selected, add environment-protected deployment jobs triggered only from reviewed main-branch changes or releases, keep credentials in environment-scoped secrets, require approvals for production, and build/publish a container only after adding and validating a maintained Dockerfile. Never add automatic publishing or deployment without an explicit operational requirement.
+The frontend is checked in a separate Node job with a committed lockfile, TypeScript validation, and npm audit; installation scripts are disabled during CI install. Review any new dependency that requires lifecycle scripts before deciding whether to allow a narrowly scoped script. When its lint/test framework is repaired or selected, extend that job with lint, unit tests, and a production build; keep those tools independent from Python jobs. When a deployment target is selected, add environment-protected deployment jobs triggered only from reviewed main-branch changes or releases, keep credentials in environment-scoped secrets, require approvals for production, and build/publish a container only after adding and validating a maintained Dockerfile. Never add automatic publishing or deployment without an explicit operational requirement.

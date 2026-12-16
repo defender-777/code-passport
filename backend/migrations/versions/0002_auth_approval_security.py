@@ -18,15 +18,15 @@ def upgrade() -> None:
     op.add_column("users", sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()))
     op.create_index("ix_users_role", "users", ["role"], unique=False)
 
-    op.add_column("code_artifacts", sa.Column("owner_id", sa.Uuid(), nullable=True))
-    op.create_index("ix_code_artifacts_owner_id", "code_artifacts", ["owner_id"], unique=False)
-    op.create_foreign_key(
-        "fk_code_artifacts_owner_id_users",
-        "code_artifacts",
-        "users",
-        ["owner_id"],
-        ["id"],
-    )
+    with op.batch_alter_table("code_artifacts") as batch_op:
+        batch_op.add_column(sa.Column("owner_id", sa.Uuid(), nullable=True))
+        batch_op.create_foreign_key(
+            "fk_code_artifacts_owner_id_users",
+            "users",
+            ["owner_id"],
+            ["id"],
+        )
+        batch_op.create_index("ix_code_artifacts_owner_id", ["owner_id"], unique=False)
 
     op.create_table(
         "approval_audit_logs",
@@ -48,9 +48,10 @@ def downgrade() -> None:
     op.drop_index("ix_approval_audit_logs_reviewer_id", table_name="approval_audit_logs")
     op.drop_index("ix_approval_audit_logs_artifact_id", table_name="approval_audit_logs")
     op.drop_table("approval_audit_logs")
-    op.drop_constraint("fk_code_artifacts_owner_id_users", "code_artifacts", type_="foreignkey")
-    op.drop_index("ix_code_artifacts_owner_id", table_name="code_artifacts")
-    op.drop_column("code_artifacts", "owner_id")
+    with op.batch_alter_table("code_artifacts") as batch_op:
+        batch_op.drop_index("ix_code_artifacts_owner_id")
+        batch_op.drop_constraint("fk_code_artifacts_owner_id_users", type_="foreignkey")
+        batch_op.drop_column("owner_id")
     op.drop_index("ix_users_role", table_name="users")
     op.drop_column("users", "is_active")
     op.drop_column("users", "role")

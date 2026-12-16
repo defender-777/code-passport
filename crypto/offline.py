@@ -1,11 +1,7 @@
-"""Offline verification for portable Code Passport bundles.
-
-The verifier performs no network requests. The public key must be supplied by
-the caller from a trusted source; a key embedded in an untrusted bundle is
-never treated as a trust anchor.
-"""
+"""Offline verification for portable Code Passport bundles."""
 from __future__ import annotations
 
+import base64
 import hashlib
 from typing import Any
 
@@ -14,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .dsse import verify_envelope
 from .intoto import StatementError, validate_statement
+from .rekor_proof import RekorProofError, verify_rekor_inclusion
 
 
 def verify_offline_passport(
@@ -21,87 +18,79 @@ def verify_offline_passport(
     *,
     trusted_public_key_pem: str | bytes,
     source_code: str | bytes | None = None,
+    trusted_rekor_public_key_pem: str | bytes | None = None,
+    expected_rekor_origin: str | None = None,
 ) -> dict[str, Any]:
-    """Verify a portable passport's DSSE signature and optional source bytes.
+    """Verify DSSE, statement, optional source bytes and optional Rekor proof offline.
 
-    trusted_public_key_pem is an explicit trust anchor. Rekor inclusion is
-    deliberately not inferred here; this verifies the local signed statement
-    and content digest without contacting any service.
+    Both signing keys are caller-supplied trust anchors. Keys embedded in a
+    portable bundle are never promoted to trust anchors.
     """
     if not isinstance(bundle, dict):
-        return {
-            "valid": False,
-            "signature_valid": False,
-            "error": "bundle must be a JSON object",
-        }
-
+        return {"valid": False, "signature_valid": False, "error": "bundle must be a JSON object"}
     envelope = bundle.get("dsse_envelope") or bundle.get("envelope")
     if not isinstance(envelope, dict):
-        return {
-            "valid": False,
-            "signature_valid": False,
-            "error": "bundle is missing a DSSE envelope",
-        }
-
+        return {"valid": False, "signature_valid": False, "error": "bundle is missing a DSSE envelope"}
     try:
-        raw_key = (
-            trusted_public_key_pem.encode("utf-8")
-            if isinstance(trusted_public_key_pem, str)
-            else trusted_public_key_pem
-        )
+        raw_key = trusted_public_key_pem.encode() if isinstance(trusted_public_key_pem, str) else trusted_public_key_pem
         public_key = serialization.load_pem_public_key(raw_key)
         if not isinstance(public_key, Ed25519PublicKey):
             raise ValueError("trusted key must be Ed25519")
     except (TypeError, ValueError) as exc:
-        return {
-            "valid": False,
-            "signature_valid": False,
-            "error": f"invalid trusted public key: {exc}",
-        }
+        return {"valid": False, "signature_valid": False, "error": f"invalid trusted public key: {exc}"}
 
     signature_result = verify_envelope(envelope, public_key, verify_statement=True)
     if not signature_result.get("valid"):
-        return {
-            "valid": False,
-            "signature_valid": False,
-            "content_hash_valid": None,
-            "error": signature_result.get(
-                "error", "DSSE signature verification failed"
-            ),
-        }
-
+        return {"valid": False, "signature_valid": False, "content_hash_valid": None,
+                "error": signature_result.get("error", "DSSE signature verification failed")}
     statement = signature_result.get("statement")
     try:
         validate_statement(statement)
     except (StatementError, TypeError) as exc:
-        return {
-            "valid": False,
-            "signature_valid": True,
-            "content_hash_valid": None,
-            "error": f"invalid statement: {exc}",
-        }
+        return {"valid": False, "signature_valid": True, "error": f"invalid statement: {exc}"}
 
     subject = statement["subject"][0]
     expected_hash = subject["digest"]["sha256"]
-    content_hash_valid: bool | None = None
-    actual_hash: str | None = None
+    actual_hash = None
+    content_hash_valid = None
     if source_code is not None:
-        source_bytes = (
-            source_code.encode("utf-8") if isinstance(source_code, str) else source_code
-        )
+        source_bytes = source_code.encode("utf-8") if isinstance(source_code, str) else source_code
         actual_hash = hashlib.sha256(source_bytes).hexdigest()
         content_hash_valid = actual_hash == expected_hash
 
-    valid = signature_result.get("valid") is True and content_hash_valid is not False
+    rekor_valid = None
+    rekor_result = None
+    rekor = bundle.get("rekor") or {}
+    proof = rekor.get("inclusion_proof") if isinstance(rekor, dict) else None
+    if proof is not None and trusted_rekor_public_key_pem is not None:
+        try:
+            encoded_entry = proof.get("canonicalized_entry_b64")
+            if not isinstance(encoded_entry, str):
+                raise RekorProofError("bundle does not contain canonicalized Rekor entry bytes")
+            canonical_entry = base64.b64decode(encoded_entry, validate=True)
+            rekor_result = verify_rekor_inclusion(
+                canonicalized_entry=canonical_entry,
+                inclusion_proof=proof,
+                trusted_log_public_key_pem=trusted_rekor_public_key_pem,
+                expected_origin=expected_rekor_origin,
+            )
+            rekor_valid = True
+        except (RekorProofError, ValueError, TypeError) as exc:
+            rekor_valid = False
+            rekor_result = {"valid": False, "error": str(exc)}
+    elif proof is not None:
+        rekor_result = {"valid": None, "error": "trusted Rekor checkpoint key not supplied"}
+
+    valid = content_hash_valid is not False and rekor_valid is not False
     return {
         "valid": valid,
         "signature_valid": True,
         "content_hash_valid": content_hash_valid,
+        "rekor_inclusion_valid": rekor_valid,
+        "rekor_verification": rekor_result,
         "content_hash": expected_hash,
         "actual_content_hash": actual_hash,
         "artifact_name": subject["name"],
         "signer_key_id": signature_result.get("signer_key_id"),
-        "error": None
-        if valid
-        else "source content does not match the signed statement digest",
+        "error": None if valid else "content or transparency proof verification failed",
     }

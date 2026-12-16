@@ -41,14 +41,25 @@ class UnconfiguredProvenanceService:
 class Ed25519RekorProvenanceService:
     """Signs in-toto statements with the configured Ed25519 identity and publishes DSSE."""
 
-    def __init__(self, *, rekor_enabled: bool | None = None, rekor_url: str | None = None,
-                 trusted_rekor_public_key: str | None = None, rekor_origin: str | None = None):
+    def __init__(
+        self,
+        *,
+        rekor_enabled: bool | None = None,
+        rekor_url: str | None = None,
+        trusted_rekor_public_key: str | None = None,
+        rekor_origin: str | None = None,
+    ):
         self.rekor_enabled = (
             os.getenv("REKOR_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
-            if rekor_enabled is None else rekor_enabled
+            if rekor_enabled is None
+            else rekor_enabled
         )
-        self.rekor_url = rekor_url or os.getenv("REKOR_URL", "https://rekor.sigstore.dev")
-        self.trusted_rekor_public_key = trusted_rekor_public_key or os.getenv("REKOR_PUBLIC_KEY")
+        self.rekor_url = rekor_url or os.getenv(
+            "REKOR_URL", "https://rekor.sigstore.dev"
+        )
+        self.trusted_rekor_public_key = trusted_rekor_public_key or os.getenv(
+            "REKOR_PUBLIC_KEY"
+        )
         self.rekor_origin = rekor_origin or os.getenv("REKOR_ORIGIN")
 
     async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult:
@@ -67,12 +78,21 @@ class Ed25519RekorProvenanceService:
                 artifact_name=artifact.passport_id,
                 authorship_scenario=authorship,
                 human_author=artifact.human_author,
-                model_metadata={"used": bool(artifact.ai_model), "model": artifact.ai_model},
+                model_metadata={
+                    "used": bool(artifact.ai_model),
+                    "model": artifact.ai_model,
+                },
                 prompt_hash=artifact.prompt_hash,
-                approval={"required": artifact.approval_status != "not_required",
-                          "approved": artifact.approval_status in {"approved", "not_required"},
-                          "status": artifact.approval_status.upper()},
-                artifact_metadata={"language": artifact.language, "artifact_id": str(artifact.id)},
+                approval={
+                    "required": artifact.approval_status != "not_required",
+                    "approved": artifact.approval_status
+                    in {"approved", "not_required"},
+                    "status": artifact.approval_status.upper(),
+                },
+                artifact_metadata={
+                    "language": artifact.language,
+                    "artifact_id": str(artifact.id),
+                },
             )
             if not signed.get("ok"):
                 raise ProvenanceUnavailableError(signed.get("error", "Signing failed"))
@@ -83,7 +103,9 @@ class Ed25519RekorProvenanceService:
             verified = False
             if self.rekor_enabled:
                 client = RekorClient(base_url=self.rekor_url, enabled=True)
-                rekor_data = await asyncio.to_thread(client.submit_attestation, envelope, public_pem)
+                rekor_data = await asyncio.to_thread(
+                    client.submit_attestation, envelope, public_pem
+                )
                 if rekor_data.get("ok"):
                     raw = rekor_data.get("raw") or {}
                     entry = raw.get(rekor_data.get("uuid"), {})
@@ -101,9 +123,15 @@ class Ed25519RekorProvenanceService:
                         }
                         if isinstance(canonical_body, str):
                             proof["canonicalized_entry_b64"] = canonical_body
-                    if proof and isinstance(canonical_body, str) and self.trusted_rekor_public_key:
+                    if (
+                        proof
+                        and isinstance(canonical_body, str)
+                        and self.trusted_rekor_public_key
+                    ):
                         try:
-                            canonicalized = base64.b64decode(canonical_body, validate=True)
+                            canonicalized = base64.b64decode(
+                                canonical_body, validate=True
+                            )
                             verify_rekor_inclusion(
                                 canonicalized_entry=canonicalized,
                                 inclusion_proof=proof,
@@ -131,4 +159,6 @@ class Ed25519RekorProvenanceService:
         except ProvenanceUnavailableError:
             raise
         except Exception as exc:
-            raise ProvenanceUnavailableError(f"Passport signing/publication failed: {exc}") from exc
+            raise ProvenanceUnavailableError(
+                f"Passport signing/publication failed: {exc}"
+            ) from exc

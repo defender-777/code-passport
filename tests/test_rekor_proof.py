@@ -1,4 +1,5 @@
 """Cryptographic regression tests for Rekor checkpoint and inclusion proofs."""
+
 import base64
 import hashlib
 
@@ -30,7 +31,9 @@ def _fixture():
     origin = "rekor.example.test"
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
-    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    checkpoint = (
+        note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    )
     proof = {
         "logIndex": 0,
         "treeSize": 1,
@@ -65,16 +68,22 @@ def test_rejects_corrupted_merkle_leaf():
 
 def test_rejects_invalid_checkpoint_signature():
     public, _entry, proof = _fixture()
-    proof["checkpoint"] = proof["checkpoint"].replace("rekor.example.test", "attacker.test", 1)
+    proof["checkpoint"] = proof["checkpoint"].replace(
+        "rekor.example.test", "attacker.test", 1
+    )
     with pytest.raises(RekorProofError):
         verify_signed_checkpoint(proof["checkpoint"], trusted_log_public_key_pem=public)
 
 
 def test_rejects_checkpoint_signed_by_wrong_key():
     _public, _entry, proof = _fixture()
-    wrong = Ed25519PrivateKey.generate().public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    wrong = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
     )
     with pytest.raises(RekorProofError):
         verify_signed_checkpoint(proof["checkpoint"], trusted_log_public_key_pem=wrong)
@@ -94,7 +103,9 @@ def test_accepts_ecdsa_sigstore_checkpoint_key():
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(
         note.encode(), ec.ECDSA(hashes.SHA256())
     )
-    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    checkpoint = (
+        note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    )
     public_pem = public.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,

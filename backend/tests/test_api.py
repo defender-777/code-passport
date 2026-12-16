@@ -24,8 +24,14 @@ def test_artifact_lifecycle_and_passport(client):
     detail = client.get(f"/api/artifacts/{ids['id']}")
     assert detail.status_code == 200
     artifact = detail.json()["data"]
-    assert artifact["content_hash"] == hashlib.sha256(payload["source_code"].encode()).hexdigest()
-    assert artifact["prompt_hash"] == hashlib.sha256(payload["prompt"].encode()).hexdigest()
+    assert (
+        artifact["content_hash"]
+        == hashlib.sha256(payload["source_code"].encode()).hexdigest()
+    )
+    assert (
+        artifact["prompt_hash"]
+        == hashlib.sha256(payload["prompt"].encode()).hexdigest()
+    )
     assert artifact["risk_class"] == "medium"
     assert artifact["approval_status"] == "pending"
 
@@ -54,7 +60,9 @@ def test_human_only_needs_no_approval(client):
         },
     )
     assert response.status_code == 201
-    artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()["data"]
+    artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()[
+        "data"
+    ]
     assert artifact["risk_class"] == "low"
     assert artifact["approval_status"] == "not_required"
 
@@ -74,7 +82,10 @@ def test_configured_provenance_service_creates_passport_attestation(client):
             return AttestationResult(
                 predicate_type="https://in-toto.io/Statement/v1",
                 statement={"subject": [{"name": str(artifact.id)}]},
-                dsse_envelope={"payloadType": "application/vnd.in-toto+json", "signatures": []},
+                dsse_envelope={
+                    "payloadType": "application/vnd.in-toto+json",
+                    "signatures": [],
+                },
                 signature="test-signature",
                 rekor_log_index=42,
             )
@@ -112,7 +123,11 @@ def test_pending_artifact_cannot_be_attested(client):
 def test_invalid_artifact_input_has_standard_error_shape(client):
     response = client.post(
         "/api/artifacts",
-        json={"source_code": " ", "language": "python", "authorship_type": "human_only"},
+        json={
+            "source_code": " ",
+            "language": "python",
+            "authorship_type": "human_only",
+        },
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"

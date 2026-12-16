@@ -1,4 +1,5 @@
 """Offline verification of Rekor v1 inclusion proofs and signed checkpoints."""
+
 from __future__ import annotations
 
 import base64
@@ -22,8 +23,14 @@ def _node_hash(left: bytes, right: bytes) -> bytes:
     return hashlib.sha256(b"\x01" + left + right).digest()
 
 
-def verify_merkle_inclusion(*, leaf_hash: bytes, log_index: int, tree_size: int,
-                            hashes: list[str], expected_root_hash: str) -> bool:
+def verify_merkle_inclusion(
+    *,
+    leaf_hash: bytes,
+    log_index: int,
+    tree_size: int,
+    hashes: list[str],
+    expected_root_hash: str,
+) -> bool:
     """Verify an RFC 6962 inclusion path; proof hashes are hex encoded."""
     if len(leaf_hash) != 32 or tree_size < 1 or not 0 <= log_index < tree_size:
         return False
@@ -62,16 +69,19 @@ def _verify_note_signature(key: Any, signature: bytes, message: bytes) -> None:
         raise RekorProofError("unsupported Rekor checkpoint public-key algorithm")
 
 
-def verify_signed_checkpoint(checkpoint: str, *,
-                             trusted_log_public_key_pem: str | bytes,
-                             expected_origin: str | None = None) -> dict[str, Any]:
+def verify_signed_checkpoint(
+    checkpoint: str,
+    *,
+    trusted_log_public_key_pem: str | bytes,
+    expected_origin: str | None = None,
+) -> dict[str, Any]:
     """Verify Sigstore's signed-note checkpoint using an out-of-band Rekor key."""
     try:
         split = checkpoint.rfind("\n\n")
         if split < 0:
             raise RekorProofError("checkpoint signature separator is missing")
-        note_text = checkpoint[:split + 1]
-        signature_lines = checkpoint[split + 2:].splitlines()
+        note_text = checkpoint[: split + 1]
+        signature_lines = checkpoint[split + 2 :].splitlines()
         lines = note_text.splitlines()
         if len(lines) < 3:
             raise RekorProofError("checkpoint body is incomplete")
@@ -83,8 +93,11 @@ def verify_signed_checkpoint(checkpoint: str, *,
             raise RekorProofError("checkpoint tree size or root is invalid")
         if expected_origin and origin != expected_origin:
             raise RekorProofError("checkpoint origin mismatch")
-        raw_key = trusted_log_public_key_pem.encode() if isinstance(
-            trusted_log_public_key_pem, str) else trusted_log_public_key_pem
+        raw_key = (
+            trusted_log_public_key_pem.encode()
+            if isinstance(trusted_log_public_key_pem, str)
+            else trusted_log_public_key_pem
+        )
         key = serialization.load_pem_public_key(raw_key)
         der_key = key.public_bytes(
             encoding=serialization.Encoding.DER,
@@ -106,16 +119,23 @@ def verify_signed_checkpoint(checkpoint: str, *,
             break
         if not verified:
             raise RekorProofError("no checkpoint signature matched the trusted key")
-        return {"valid": True, "origin": origin, "tree_size": tree_size,
-                "root_hash": root.hex()}
+        return {
+            "valid": True,
+            "origin": origin,
+            "tree_size": tree_size,
+            "root_hash": root.hex(),
+        }
     except (ValueError, TypeError, InvalidSignature) as exc:
         raise RekorProofError(f"checkpoint verification failed: {exc}") from exc
 
 
-def verify_rekor_inclusion(*, canonicalized_entry: bytes,
-                           inclusion_proof: dict[str, Any],
-                           trusted_log_public_key_pem: str | bytes,
-                           expected_origin: str | None = None) -> dict[str, Any]:
+def verify_rekor_inclusion(
+    *,
+    canonicalized_entry: bytes,
+    inclusion_proof: dict[str, Any],
+    trusted_log_public_key_pem: str | bytes,
+    expected_origin: str | None = None,
+) -> dict[str, Any]:
     """Verify signed checkpoint and RFC 6962 inclusion path for canonical entry."""
     if not isinstance(inclusion_proof, dict):
         raise RekorProofError("inclusion proof must be an object")
@@ -126,12 +146,19 @@ def verify_rekor_inclusion(*, canonicalized_entry: bytes,
     )
     index, size = inclusion_proof.get("logIndex"), inclusion_proof.get("treeSize")
     root, hashes = inclusion_proof.get("rootHash"), inclusion_proof.get("hashes")
-    if (not isinstance(index, int) or size != checkpoint["tree_size"]
-            or root != checkpoint["root_hash"] or not isinstance(hashes, list)):
+    if (
+        not isinstance(index, int)
+        or size != checkpoint["tree_size"]
+        or root != checkpoint["root_hash"]
+        or not isinstance(hashes, list)
+    ):
         raise RekorProofError("proof metadata does not match signed checkpoint")
     if not verify_merkle_inclusion(
-        leaf_hash=_leaf_hash(canonicalized_entry), log_index=index,
-        tree_size=size, hashes=hashes, expected_root_hash=root,
+        leaf_hash=_leaf_hash(canonicalized_entry),
+        log_index=index,
+        tree_size=size,
+        hashes=hashes,
+        expected_root_hash=root,
     ):
         raise RekorProofError("Merkle inclusion proof is invalid")
     return {"valid": True, "log_index": index, **checkpoint}

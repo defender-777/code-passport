@@ -17,7 +17,9 @@ from app.schemas import ApiResponse, HealthRead
 from app.services.generation import GenerationService, UnconfiguredGenerationService
 from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -37,12 +39,17 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
-    application.state.generation_service = generation_service or UnconfiguredGenerationService()
-    application.state.provenance_service = provenance_service or Ed25519RekorProvenanceService(
-        rekor_enabled=settings.rekor_enabled,
-        rekor_url=settings.rekor_url,
-        trusted_rekor_public_key=settings.rekor_public_key,
-        rekor_origin=settings.rekor_origin,
+    application.state.generation_service = (
+        generation_service or UnconfiguredGenerationService()
+    )
+    application.state.provenance_service = (
+        provenance_service
+        or Ed25519RekorProvenanceService(
+            rekor_enabled=settings.rekor_enabled,
+            rekor_url=settings.rekor_url,
+            trusted_rekor_public_key=settings.rekor_public_key,
+            rekor_origin=settings.rekor_origin,
+        )
     )
     application.add_middleware(
         CORSMiddleware,
@@ -60,7 +67,9 @@ def create_app(
             db.execute(text("SELECT 1"))
         except SQLAlchemyError as exc:
             logger.exception("Database health check failed", exc_info=exc)
-            raise StarletteHTTPException(status_code=503, detail="Database unavailable") from exc
+            raise StarletteHTTPException(
+                status_code=503, detail="Database unavailable"
+            ) from exc
         return ApiResponse(data=HealthRead(status="ok", database="ok"))
 
     return application

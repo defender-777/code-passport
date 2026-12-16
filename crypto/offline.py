@@ -1,4 +1,5 @@
 """Offline verification for portable Code Passport bundles."""
+
 from __future__ import annotations
 
 import base64
@@ -27,34 +28,62 @@ def verify_offline_passport(
     portable bundle are never promoted to trust anchors.
     """
     if not isinstance(bundle, dict):
-        return {"valid": False, "signature_valid": False, "error": "bundle must be a JSON object"}
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "error": "bundle must be a JSON object",
+        }
     envelope = bundle.get("dsse_envelope") or bundle.get("envelope")
     if not isinstance(envelope, dict):
-        return {"valid": False, "signature_valid": False, "error": "bundle is missing a DSSE envelope"}
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "error": "bundle is missing a DSSE envelope",
+        }
     try:
-        raw_key = trusted_public_key_pem.encode() if isinstance(trusted_public_key_pem, str) else trusted_public_key_pem
+        raw_key = (
+            trusted_public_key_pem.encode()
+            if isinstance(trusted_public_key_pem, str)
+            else trusted_public_key_pem
+        )
         public_key = serialization.load_pem_public_key(raw_key)
         if not isinstance(public_key, Ed25519PublicKey):
             raise ValueError("trusted key must be Ed25519")
     except (TypeError, ValueError) as exc:
-        return {"valid": False, "signature_valid": False, "error": f"invalid trusted public key: {exc}"}
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "error": f"invalid trusted public key: {exc}",
+        }
 
     signature_result = verify_envelope(envelope, public_key, verify_statement=True)
     if not signature_result.get("valid"):
-        return {"valid": False, "signature_valid": False, "content_hash_valid": None,
-                "error": signature_result.get("error", "DSSE signature verification failed")}
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "content_hash_valid": None,
+            "error": signature_result.get(
+                "error", "DSSE signature verification failed"
+            ),
+        }
     statement = signature_result.get("statement")
     try:
         validate_statement(statement)
     except (StatementError, TypeError) as exc:
-        return {"valid": False, "signature_valid": True, "error": f"invalid statement: {exc}"}
+        return {
+            "valid": False,
+            "signature_valid": True,
+            "error": f"invalid statement: {exc}",
+        }
 
     subject = statement["subject"][0]
     expected_hash = subject["digest"]["sha256"]
     actual_hash = None
     content_hash_valid = None
     if source_code is not None:
-        source_bytes = source_code.encode("utf-8") if isinstance(source_code, str) else source_code
+        source_bytes = (
+            source_code.encode("utf-8") if isinstance(source_code, str) else source_code
+        )
         actual_hash = hashlib.sha256(source_bytes).hexdigest()
         content_hash_valid = actual_hash == expected_hash
 
@@ -66,11 +95,18 @@ def verify_offline_passport(
         try:
             encoded_entry = proof.get("canonicalized_entry_b64")
             if not isinstance(encoded_entry, str):
-                raise RekorProofError("bundle does not contain canonicalized Rekor entry bytes")
+                raise RekorProofError(
+                    "bundle does not contain canonicalized Rekor entry bytes"
+                )
             canonical_entry = base64.b64decode(encoded_entry, validate=True)
             expected_uuid = rekor.get("uuid")
-            if expected_uuid and hashlib.sha256(canonical_entry).hexdigest() != expected_uuid:
-                raise RekorProofError("canonicalized entry digest does not match Rekor UUID")
+            if (
+                expected_uuid
+                and hashlib.sha256(canonical_entry).hexdigest() != expected_uuid
+            ):
+                raise RekorProofError(
+                    "canonicalized entry digest does not match Rekor UUID"
+                )
             rekor_result = verify_rekor_inclusion(
                 canonicalized_entry=canonical_entry,
                 inclusion_proof=proof,
@@ -82,7 +118,10 @@ def verify_offline_passport(
             rekor_valid = False
             rekor_result = {"valid": False, "error": str(exc)}
     elif proof is not None:
-        rekor_result = {"valid": None, "error": "trusted Rekor checkpoint key not supplied"}
+        rekor_result = {
+            "valid": None,
+            "error": "trusted Rekor checkpoint key not supplied",
+        }
 
     valid = content_hash_valid is not False and rekor_valid is not False
     return {

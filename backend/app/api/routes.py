@@ -35,7 +35,9 @@ DbSession = Annotated[Session, Depends(get_db)]
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
 )
-def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
+def create_artifact(
+    payload: ArtifactCreate, db: DbSession
+) -> ApiResponse[ArtifactCreated]:
     assessment = RiskAssessmentService().assess(payload.authorship_type)
     artifact = CodeArtifact(
         source_code=payload.source_code,
@@ -51,7 +53,9 @@ def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[Artif
     db.add(artifact)
     db.commit()
     db.refresh(artifact)
-    return ApiResponse(data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id))
+    return ApiResponse(
+        data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id)
+    )
 
 
 @router.get("/api/artifacts", response_model=ApiResponse[ArtifactList])
@@ -67,14 +71,18 @@ def list_artifacts(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
+    return ApiResponse(
+        data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset)
+    )
 
 
 @router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])
 def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     return ApiResponse(data=artifact)
 
 
@@ -110,7 +118,9 @@ async def attest_artifact(
         .where(CodeArtifact.id == artifact_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status in {
         ArtifactApprovalStatus.PENDING.value,
         ArtifactApprovalStatus.REJECTED.value,
@@ -128,7 +138,9 @@ async def attest_artifact(
     try:
         result = await service.create_attestation(artifact)
     except ProvenanceUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     attestation = Attestation(
         artifact_id=artifact.id,
         predicate_type=result.predicate_type,
@@ -157,7 +169,9 @@ def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
         .where(CodeArtifact.passport_id == passport_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found"
+        )
     return ApiResponse(
         data=PassportRead(
             passport_id=artifact.passport_id,
@@ -179,7 +193,9 @@ async def generate_code(
     try:
         result = await service.generate(payload)
     except GenerationUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return ApiResponse(data=GenerationResultRead.model_validate(result))
 
 
@@ -190,7 +206,9 @@ def _set_approval(
 ) -> ApiResponse[ApprovalResult]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -206,13 +224,16 @@ def _set_approval(
 def export_passport_bundle(passport_id: str, db: DbSession) -> dict[str, Any]:
     """Export a portable JSON bundle; embedded keys are informational only."""
     artifact = db.scalar(
-        select(CodeArtifact).options(selectinload(CodeArtifact.attestations))
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.passport_id == passport_id)
     )
     if artifact is None:
         raise HTTPException(status_code=404, detail="Passport not found")
     if not artifact.attestations:
-        raise HTTPException(status_code=404, detail="Passport has no signed attestation")
+        raise HTTPException(
+            status_code=404, detail="Passport has no signed attestation"
+        )
     attestation = artifact.attestations[0]
     return {
         "schema_version": "code-passport.bundle.v1",
@@ -222,7 +243,9 @@ def export_passport_bundle(passport_id: str, db: DbSession) -> dict[str, Any]:
             "authorship_type": artifact.authorship_type,
             "content_hash": artifact.content_hash,
             "source_code": artifact.source_code,
-            "created_at": artifact.created_at.isoformat() if artifact.created_at else None,
+            "created_at": artifact.created_at.isoformat()
+            if artifact.created_at
+            else None,
         },
         "attestation": {
             "predicate_type": attestation.predicate_type,
@@ -247,7 +270,9 @@ def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
     bundle = payload.get("bundle")
     trusted_key = payload.get("trusted_public_key_pem")
     if not isinstance(bundle, dict) or not isinstance(trusted_key, (str, bytes)):
-        raise HTTPException(status_code=422, detail="bundle and trusted_public_key_pem are required")
+        raise HTTPException(
+            status_code=422, detail="bundle and trusted_public_key_pem are required"
+        )
     artifact = bundle.get("artifact") or {}
     attestation = bundle.get("attestation") or {}
     result = verify_offline_passport(

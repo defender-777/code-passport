@@ -1,4 +1,5 @@
 """End-to-end offline bundle verification including transparency evidence."""
+
 import base64
 import hashlib
 
@@ -37,28 +38,37 @@ def _bundle():
     entry = b'{"kind":"dsse","spec":{"data":"test"}}'
     leaf = hashlib.sha256(b"\x00" + entry).digest()
     log_private = Ed25519PrivateKey.generate()
-    log_public = log_private.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode()
+    log_public = (
+        log_private.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
     origin = "rekor.test"
     checkpoint = _signed_note(log_private, origin, leaf)
-    return source, pair, log_public, {
-        "dsse_envelope": sign_envelope(
-            statement, load_private_key(pair["private_key_pem"])
-        ),
-        "rekor": {
-            "uuid": hashlib.sha256(entry).hexdigest(),
-            "inclusion_proof": {
-                "logIndex": 0,
-                "treeSize": 1,
-                "rootHash": leaf.hex(),
-                "hashes": [],
-                "checkpoint": checkpoint,
-                "canonicalized_entry_b64": base64.b64encode(entry).decode(),
+    return (
+        source,
+        pair,
+        log_public,
+        {
+            "dsse_envelope": sign_envelope(
+                statement, load_private_key(pair["private_key_pem"])
+            ),
+            "rekor": {
+                "uuid": hashlib.sha256(entry).hexdigest(),
+                "inclusion_proof": {
+                    "logIndex": 0,
+                    "treeSize": 1,
+                    "rootHash": leaf.hex(),
+                    "hashes": [],
+                    "checkpoint": checkpoint,
+                    "canonicalized_entry_b64": base64.b64encode(entry).decode(),
+                },
             },
         },
-    }
+    )
 
 
 def test_bundle_verifies_dsse_content_and_rekor_proof_offline():
@@ -94,9 +104,13 @@ def test_bundle_rejects_tampered_rekor_entry_bytes():
 
 def test_bundle_rejects_wrong_rekor_trust_anchor():
     source, pair, _log_public, bundle = _bundle()
-    wrong = Ed25519PrivateKey.generate().public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    wrong = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
     )
     result = verify_offline_passport(
         bundle,

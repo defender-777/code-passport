@@ -394,7 +394,7 @@ export default function Workspace() {
 
         {step === "approval" && (
           <section aria-labelledby="approval-title">
-            <h1 className="mb-2" id="approval-title">Simulated Approval</h1>
+            <h1 className="mb-2" id="approval-title">Review & Submit Artifact</h1>
             <p className="mb-6 text-sm text-warning">
               This screen records a review intention only. Backend approval endpoints are not called because authentication and reviewer authorization are not yet implemented.
             </p>
@@ -424,7 +424,7 @@ export default function Workspace() {
                       onChange={(event) => setQualityConfirmed(event.target.checked)}
                       type="checkbox"
                     />
-                    <span>I reviewed the displayed sample and want to mark it approved in this local demo.</span>
+                    <span>I reviewed the code sample and want to submit it for backend record creation.</span>
                   </label>
                   <label className="flex cursor-pointer items-start gap-3 text-xs text-gray-300" htmlFor="demo-checkbox">
                     <input
@@ -444,7 +444,7 @@ export default function Workspace() {
                     onClick={() => { void handleApprovalAction("reject"); }}
                     type="button"
                   >
-                    Reject sample
+                    Discard draft
                   </button>
                   <button
                     className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50"
@@ -462,7 +462,7 @@ export default function Workspace() {
 
         {step === "passport" && (
           <section aria-labelledby="passport-title">
-            <h1 className="mb-2" id="passport-title">Demo Passport Preview</h1>
+            <h1 className="mb-2" id="passport-title">Persisted Passport Record</h1>
             <p className="mb-6 rounded border border-warning/30 bg-warning/5 p-4 text-sm text-warning" role="note">
               This record is persisted by the backend. A content digest and passport ID are available; no cryptographic signature or Rekor entry is created yet.
             </p>
@@ -492,10 +492,10 @@ export default function Workspace() {
                   disabled
                   type="button"
                 >
-                  Download unavailable in demo
+                  Signed download not available
                 </button>
                 <p className="mt-2 text-xs text-gray-400" id="download-explanation">
-                  This preview is not a persistent passport artifact.
+                  The artifact record is persisted. A signed attestation and downloadable verification bundle are not available yet.
                 </p>
               </div>
 
@@ -526,7 +526,7 @@ export default function Workspace() {
                     The backend has stored this artifact. Its approval status reflects the backend policy; no authenticated human approval or signature is implied.
                   </p>
                   <Link className="text-sm text-primary hover:text-accent" href="/dashboard">
-                    View the sample dashboard →
+                    View backend dashboard →
                   </Link>
                 </div>
               </div>

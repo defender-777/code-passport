@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -22,7 +22,7 @@ from app.schemas import (
     PassportRead,
 )
 from app.services.generation import GenerationService, GenerationUnavailableError
-from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
+from app.services.provenance import ProvenanceService, ProvenanceUnavailableError\nfrom crypto.offline import verify_offline_passport
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
@@ -134,7 +134,13 @@ async def attest_artifact(
         statement=result.statement,
         dsse_envelope=result.dsse_envelope,
         signature=result.signature,
+        rekor_uuid=result.rekor_uuid,
         rekor_log_index=result.rekor_log_index,
+        rekor_integrated_time=result.rekor_integrated_time,
+        rekor_log_id=result.rekor_log_id,
+        rekor_entry_url=result.rekor_entry_url,
+        rekor_inclusion_proof=result.rekor_inclusion_proof,
+        rekor_verified=result.rekor_verified,
     )
     db.add(attestation)
     db.commit()
@@ -193,3 +199,59 @@ def _set_approval(
     db.commit()
     db.refresh(artifact)
     return ApiResponse(data=ApprovalResult(artifact=artifact))
+
+
+@router.get("/api/passports/{passport_id}/bundle")
+def export_passport_bundle(passport_id: str, db: DbSession) -> dict[str, Any]:
+    """Export a portable JSON bundle; embedded keys are informational only."""
+    artifact = db.scalar(
+        select(CodeArtifact).options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.passport_id == passport_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Passport not found")
+    if not artifact.attestations:
+        raise HTTPException(status_code=404, detail="Passport has no signed attestation")
+    attestation = artifact.attestations[0]
+    return {
+        "schema_version": "code-passport.bundle.v1",
+        "passport_id": artifact.passport_id,
+        "artifact": {
+            "language": artifact.language,
+            "authorship_type": artifact.authorship_type,
+            "content_hash": artifact.content_hash,
+            "source_code": artifact.source_code,
+            "created_at": artifact.created_at.isoformat() if artifact.created_at else None,
+        },
+        "attestation": {
+            "predicate_type": attestation.predicate_type,
+            "statement": attestation.statement,
+            "dsse_envelope": attestation.dsse_envelope,
+            "rekor": {
+                "uuid": attestation.rekor_uuid,
+                "log_index": attestation.rekor_log_index,
+                "integrated_time": attestation.rekor_integrated_time,
+                "log_id": attestation.rekor_log_id,
+                "entry_url": attestation.rekor_entry_url,
+                "inclusion_proof": attestation.rekor_inclusion_proof,
+                "verified_at_creation": attestation.rekor_verified,
+            },
+        },
+    }
+
+
+@router.post("/api/passports/verify")
+def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
+    """Verify an imported bundle offline with caller-supplied trust anchors."""
+    bundle = payload.get("bundle")
+    trusted_key = payload.get("trusted_public_key_pem")
+    if not isinstance(bundle, dict) or not isinstance(trusted_key, (str, bytes)):
+        raise HTTPException(status_code=422, detail="bundle and trusted_public_key_pem are required")
+    artifact = bundle.get("artifact") or {}
+    attestation = bundle.get("attestation") or {}
+    result = verify_offline_passport(
+        {"dsse_envelope": attestation.get("dsse_envelope")},
+        trusted_public_key_pem=trusted_key,
+        source_code=artifact.get("source_code"),
+    )
+    return {"data": result}

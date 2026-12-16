@@ -1,4 +1,5 @@
 """Offline passport verification tests; no Rekor/network dependency."""
+
 import copy
 import hashlib
 
@@ -21,10 +22,16 @@ def _bundle():
         approval={"required": False, "status": "NOT_REQUIRED"},
         risk={"level": "LOW"},
     )
-    return pair, source, {
-        "statement": statement,
-        "dsse_envelope": sign_envelope(statement, load_private_key(pair["private_key_pem"])),
-    }
+    return (
+        pair,
+        source,
+        {
+            "statement": statement,
+            "dsse_envelope": sign_envelope(
+                statement, load_private_key(pair["private_key_pem"])
+            ),
+        },
+    )
 
 
 def test_offline_verification_accepts_valid_signature_and_content():
@@ -40,7 +47,9 @@ def test_offline_verification_accepts_valid_signature_and_content():
 def test_offline_verification_detects_content_tampering():
     pair, source, bundle = _bundle()
     result = verify_offline_passport(
-        bundle, trusted_public_key_pem=pair["public_key_pem"], source_code=source + "# tampered"
+        bundle,
+        trusted_public_key_pem=pair["public_key_pem"],
+        source_code=source + "# tampered",
     )
     assert result["valid"] is False
     assert result["signature_valid"] is True

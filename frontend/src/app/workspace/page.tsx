@@ -352,7 +352,7 @@ export default function Workspace() {
 
               <div className="space-y-4">
                 <div className="card">
-                  <h2 className="mb-4 text-xl">Demo Metadata</h2>
+                  <h2 className="mb-4 text-xl">Artifact Metadata</h2>
                   <dl className="space-y-3 text-sm">
                     <div>
                       <dt className="text-gray-400">Declared authorship</dt>
@@ -393,7 +393,7 @@ export default function Workspace() {
                   }}
                   type="button"
                 >
-                  Continue to demo approval
+                  Continue to review
                 </button>
               </div>
             </div>
@@ -518,7 +518,7 @@ export default function Workspace() {
                   </ul>
                 </div>
                 <div className="card">
-                  <h2 className="mb-3 text-xl">Sample Metadata</h2>
+                  <h2 className="mb-3 text-xl">Artifact Metadata</h2>
                   <dl className="space-y-3 text-sm">
                     <div><dt className="text-gray-400">Lines in preview</dt><dd className="font-medium">{generatedCode.split("\n").length}</dd></div>
                     <div><dt className="text-gray-400">Artifact language</dt><dd className="font-medium">{savedPassport?.artifact.language ?? "Unknown"}</dd></div>

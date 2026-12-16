@@ -40,6 +40,7 @@ export default function Workspace() {
   const [authorship, setAuthorship] = useState<AuthorshipType | null>(null);
   const [prompt, setPrompt] = useState("");
   const [code, setCode] = useState("");
+  const [language, setLanguage] = useState("text");
   const [model, setModel] = useState(DEMO_MODELS[0].id);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedCode, setGeneratedCode] = useState("");
@@ -124,7 +125,7 @@ export default function Workspace() {
     try {
       const created = await createArtifact({
         source_code: generatedCode,
-        language: "text",
+        language,
         authorship_type:
           authorship === "human"
             ? "human_only"
@@ -291,7 +292,14 @@ export default function Workspace() {
             />
             <p className="mb-6 text-xs text-gray-400" id="code-input-help">{inputHelp}</p>
 
-            <div className="flex flex-wrap gap-4">
+            <div className="mb-6 max-w-sm">
+              <label className="mb-2 block text-sm font-medium" htmlFor="artifact-language">Artifact language</label>
+              <select className="select" id="artifact-language" onChange={(event) => setLanguage(event.target.value)} value={language}>
+                {["text", "python", "javascript", "typescript", "java", "c", "cpp", "sql", "other"].map((item) => <option key={item} value={item}>{item}</option>)}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap gap-4>
               <button
                 className="btn btn-secondary"
                 disabled={isGenerating}

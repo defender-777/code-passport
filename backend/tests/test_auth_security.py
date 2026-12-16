@@ -1,8 +1,6 @@
 from sqlalchemy import select
 
 from app.models import ApprovalAuditLog, User
-from app.security import hash_password
-
 
 def register(client, email="author@example.com", username="author"):
     response = client.post("/api/auth/register", json={
@@ -69,11 +67,13 @@ def test_user_can_only_read_own_artifacts(client):
     author_token = login(client) if False else None
     register(client)
     author_token = login(client)
-    other_token = make_reviewer(client, "other@example.com", "other")
+    register(client, "other@example.com", "other")
+    other_token = login(client, "other@example.com")
     artifact = create_pending_artifact(client, author_token)
     assert client.get(f"/api/passports/{artifact['passport_id']}", headers=auth(author_token)).status_code == 200
-    # Reviewer is allowed to inspect artifacts for the review workflow.
-    assert client.get(f"/api/passports/{artifact['passport_id']}", headers=auth(other_token)).status_code == 200
+    assert client.get(f"/api/passports/{artifact['passport_id']}", headers=auth(other_token)).status_code == 404
+    reviewer_token = make_reviewer(client, "reviewer@example.com", "reviewer")
+    assert client.get(f"/api/passports/{artifact['passport_id']}", headers=auth(reviewer_token)).status_code == 200
 
 
 def test_reviewer_can_approve_and_decision_is_audited(client):

@@ -1,37 +1,86 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from uuid import UUID
 
-import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jwt import InvalidTokenError
-from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
 from app.models import User
 
-password_hash = PasswordHash.recommended()
+_PASSWORD_ITERATIONS = 600_000
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _b64encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _b64decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
 def hash_password(password: str) -> str:
-    return password_hash.hash(password)
+    salt = secrets.token_bytes(16)
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256\u0024{_PASSWORD_ITERATIONS}\u0024{_b64encode(salt)}\u0024{_b64encode(derived)}"
 
 
-def verify_password(password: str, hashed_password: str) -> bool:
-    return password_hash.verify(password, hashed_password)
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, iterations, salt, expected = encoded.split("\u0024", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), _b64decode(salt), int(iterations)
+        )
+        return hmac.compare_digest(actual, _b64decode(expected))
+    except (ValueError, TypeError):
+        return False
 
 
 def create_access_token(user: User) -> str:
     settings = get_settings()
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_expire_minutes)
-    payload = {"sub": str(user.id), "exp": expires_at, "iss": "code-passport-api"}
-    return jwt.encode(payload, settings.auth_secret_key, algorithm=settings.auth_algorithm)
+    now = datetime.now(timezone.utc)
+    header = {"alg": settings.auth_algorithm, "typ": "JWT"}
+    payload = {
+        "sub": str(user.id),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
+        "iss": "code-passport-api",
+    }
+    signing_input = f"{_b64encode(json.dumps(header, separators=(',', ':')).encode())}.{_b64encode(json.dumps(payload, separators=(',', ':')).encode())}"
+    signature = hmac.new(settings.auth_secret_key.encode(), signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64encode(signature)}"
+
+
+def _decode_access_token(token: str) -> UUID:
+    settings = get_settings()
+    try:
+        encoded_header, encoded_payload, encoded_signature = token.split(".")
+        signing_input = f"{encoded_header}.{encoded_payload}"
+        expected = hmac.new(settings.auth_secret_key.encode(), signing_input.encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, _b64decode(encoded_signature)):
+            raise ValueError("Invalid signature")
+        header = json.loads(_b64decode(encoded_header))
+        payload = json.loads(_b64decode(encoded_payload))
+        now = int(datetime.now(timezone.utc).timestamp())
+        if header != {"alg": settings.auth_algorithm, "typ": "JWT"}:
+            raise ValueError("Invalid token header")
+        if payload.get("iss") != "code-passport-api" or int(payload["exp"]) <= now:
+            raise ValueError("Expired or invalid token")
+        return UUID(payload["sub"])
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError("Invalid access token") from None
 
 
 def get_current_user(
@@ -46,15 +95,8 @@ def get_current_user(
     if credentials is None:
         raise unauthorized
     try:
-        payload = jwt.decode(
-            credentials.credentials,
-            get_settings().auth_secret_key,
-            algorithms=[get_settings().auth_algorithm],
-            issuer="code-passport-api",
-            options={"require": ["sub", "exp", "iss"]},
-        )
-        user_id = UUID(payload["sub"])
-    except (InvalidTokenError, ValueError, KeyError):
+        user_id = _decode_access_token(credentials.credentials)
+    except ValueError:
         raise unauthorized from None
     user = db.get(User, user_id)
     if user is None or not user.is_active:

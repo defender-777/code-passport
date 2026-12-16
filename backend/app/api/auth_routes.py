@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db import get_db
+from app.config import get_settings\nfrom app.db import get_db
 from app.models import User
 from app.schemas import ApiResponse, AuthToken, LoginRequest, RegisterRequest, UserRead
 from app.security import create_access_token, hash_password, verify_password
@@ -47,4 +47,4 @@ def login(payload: LoginRequest, db: DbSession) -> ApiResponse[AuthToken]:
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return ApiResponse(data=AuthToken(access_token=create_access_token(user)))
+    return ApiResponse(data=AuthToken(\n        access_token=create_access_token(user),\n        expires_in=get_settings().access_token_expire_minutes * 60,\n    ))

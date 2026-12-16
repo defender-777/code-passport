@@ -25,9 +25,12 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
-    if settings.auth_algorithm != "HS256":\n        raise RuntimeError("Only HS256 is supported by the current JWT implementation")\n    if settings.app_env.lower() in {"production", "prod"}:
-        if settings.auth_secret_key == "local-development-only-change-this-secret-before-deployment" or len(settings.auth_secret_key) < 32:
-            raise RuntimeError("AUTH_SECRET_KEY must be a unique secret of at least 32 characters in production")
-        if settings.auth_algorithm != "HS256":
-            raise RuntimeError("Only HS256 is currently supported")
+    if settings.auth_algorithm != "HS256":
+        raise RuntimeError("Only HS256 is supported by the current JWT implementation")
+    if settings.app_env.lower() in {"production", "prod"}:
+        placeholder = "local-development-only-change-this-secret-before-deployment"
+        if settings.auth_secret_key == placeholder or len(settings.auth_secret_key) < 32:
+            raise RuntimeError(
+                "AUTH_SECRET_KEY must be a unique secret of at least 32 characters in production"
+            )
     return settings

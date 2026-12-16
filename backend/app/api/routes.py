@@ -250,8 +250,13 @@ def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
     artifact = bundle.get("artifact") or {}
     attestation = bundle.get("attestation") or {}
     result = verify_offline_passport(
-        {"dsse_envelope": attestation.get("dsse_envelope")},
+        {
+            "dsse_envelope": attestation.get("dsse_envelope"),
+            "rekor": (attestation.get("rekor") or {}),
+        },
         trusted_public_key_pem=trusted_key,
         source_code=artifact.get("source_code"),
+        trusted_rekor_public_key_pem=payload.get("trusted_rekor_public_key_pem"),
+        expected_rekor_origin=payload.get("expected_rekor_origin"),
     )
     return {"data": result}

@@ -49,11 +49,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
-      headers: {
-        Accept: "application/json",
-        ...(init?.body ? { "Content-Type": "application/json" } : {}),
-        ...init?.headers,
-      },
+      headers: (() => {
+        const headers = new Headers(init?.headers);
+        headers.set("Accept", "application/json");
+        if (init?.body) headers.set("Content-Type", "application/json");
+        return headers;
+      })(),
       cache: "no-store",
     });
   } catch {
@@ -65,16 +66,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
+    const errorPayload =
+      typeof payload === "object" && payload !== null && "error" in payload
+        ? (payload as { error?: { message?: unknown } }).error
+        : null;
     const detail =
       typeof payload === "object" && payload !== null && "detail" in payload
         ? (payload as { detail?: unknown }).detail
         : null;
     const message =
-      typeof detail === "string"
-        ? detail
-        : response.status === 422
-          ? "The API rejected the submitted data. Check the required fields."
-          : `API request failed (${response.status}).`;
+      typeof errorPayload?.message === "string"
+        ? errorPayload.message
+        : typeof detail === "string"
+          ? detail
+          : response.status === 422
+            ? "The API rejected the submitted data. Check the required fields."
+            : `API request failed (${response.status}).`;
     throw new ApiError(message, response.status);
   }
 

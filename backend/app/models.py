@@ -35,7 +35,7 @@ class User(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
-    password_hash: Mapped[str] = mapped_column(String(512))
+    password_hash: Mapped[str | None] = mapped_column(String(512), nullable=True)
     role: Mapped[str] = mapped_column(String(20), default="user", index=True)
     is_active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -48,7 +48,7 @@ class CodeArtifact(Base):
     passport_id: Mapped[str] = mapped_column(
         String(48), unique=True, index=True, default=lambda: f"CP-{uuid.uuid4()}"
     )
-    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True, index=True)
     source_code: Mapped[str] = mapped_column(Text)
     language: Mapped[str] = mapped_column(String(80))
     authorship_type: Mapped[str] = mapped_column(String(32), index=True)

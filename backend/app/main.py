@@ -15,7 +15,7 @@ from app.db import get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
 from app.services.generation import GenerationService, UnconfiguredGenerationService
-from app.services.provenance import ProvenanceService, UnconfiguredProvenanceService
+from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService, UnconfiguredProvenanceService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.generation_service = generation_service or UnconfiguredGenerationService()
-    application.state.provenance_service = provenance_service or UnconfiguredProvenanceService()
+    application.state.provenance_service = provenance_service or Ed25519RekorProvenanceService(\n        rekor_enabled=settings.rekor_enabled,\n        rekor_url=settings.rekor_url,\n        trusted_rekor_public_key=settings.rekor_public_key,\n        rekor_origin=settings.rekor_origin,\n    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,

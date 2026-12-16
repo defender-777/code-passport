@@ -12,13 +12,13 @@ from crypto.offline import verify_offline_passport
 
 
 def _signed_note(private, origin, root):
-    raw_public = private.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
+    der_public = private.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
-    sig = hashlib.sha256(raw_public).digest()[:4] + private.sign(note.encode())
-    return note + f"\n- {origin} {base64.b64encode(sig).decode()}\n"
+    sig = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
+    return note + f"\n— {origin} {base64.b64encode(sig).decode()}\n"
 
 
 def _bundle():

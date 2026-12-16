@@ -38,7 +38,12 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.generation_service = generation_service or UnconfiguredGenerationService()
-    application.state.provenance_service = provenance_service or Ed25519RekorProvenanceService(\n        rekor_enabled=settings.rekor_enabled,\n        rekor_url=settings.rekor_url,\n        trusted_rekor_public_key=settings.rekor_public_key,\n        rekor_origin=settings.rekor_origin,\n    )
+    application.state.provenance_service = provenance_service or Ed25519RekorProvenanceService(
+        rekor_enabled=settings.rekor_enabled,
+        rekor_url=settings.rekor_url,
+        trusted_rekor_public_key=settings.rekor_public_key,
+        rekor_origin=settings.rekor_origin,
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,

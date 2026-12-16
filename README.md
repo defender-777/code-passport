@@ -1,5 +1,7 @@
 # Code Passport — AI Provenance & Cryptographic Attestation Modules
 
+[![CI](https://github.com/defender-777/code-passport/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/defender-777/code-passport/actions/workflows/ci.yml)
+
 Reusable Python modules that turn an artifact into a verifiable **Code Passport**:
 
 1. **AI Provenance Officer** (`agent/`) — declared authorship scenario, static (and optional LLM) security risk analysis, risk classification (LOW/MEDIUM/HIGH), model metadata processing, policy-based human-approval decisions, structured JSON.
@@ -42,9 +44,9 @@ requirements-dev.txt    Test dependencies
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt      # or requirements.txt for runtime only
+pip install -r requirements-dev.txt -r backend/requirements-dev.txt
 cp .env.example .env                     # fill in OPENROUTER_API_KEY if using generation
-pytest -q
+PYTHONPATH=backend python -m pytest -q tests backend/tests
 ```
 
 Python 3.10+ recommended (tested on 3.12).
@@ -210,7 +212,7 @@ python examples/verify_attestation.py \
 
 ## Tests
 
-`pytest -q` runs 45 tests covering:
+From the repository root, `PYTHONPATH=backend python -m pytest -q tests backend/tests` runs the complete root and backend suites. The root tests cover:
 
 - SHA-256 vectors, metadata canonical hashing, modification/tamper detection.
 - Ed25519 generation, 0600 key files, env/base64 key loading, private-key non-exposure.
@@ -230,3 +232,20 @@ OpenRouter live calls are not part of the test suite (no key required); Rekor te
 - The static analyzer is heuristic and intentionally explainable; it is not a replacement for a full SAST/security review. LLM review is optional and additive.
 - Rekor inclusion-proof verification is not implemented in depth; the client verifies the entry exists, matches the local payload hash and that the local signature verifies. Signed Entry Timestamp (SET) verification is not performed.
 - Authorship is declared, not proven. This system provides tamper-evident records of what was declared, generated and approved — not stylistic proof of human vs. machine authorship.
+
+
+## CI and development workflow
+
+GitHub Actions runs the Python test suite, import/startup checks, Ruff linting and changed-file formatting checks, dependency auditing, Bandit, Gitleaks, and CodeQL on branch pushes and pull requests targeting `main`. Actions are pinned to full commit SHAs, and Python CI dependencies are installed from a hash-locked Python 3.11 file. The Next.js frontend also receives a TypeScript check and npm dependency audit with lifecycle scripts disabled during installation. See [`docs/CI_CD_GUIDE.md`](docs/CI_CD_GUIDE.md) for scan behavior, lock maintenance, failure triage, and recommended branch protection. No Docker image is built because this repository does not currently define a Dockerfile.
+
+From the repository root, use Python 3.11+ to install both development dependency sets and run the full test suite:
+
+```bash
+python -m pip install -r requirements-dev.txt -r backend/requirements-dev.txt
+PYTHONPATH=backend python -m pytest -q tests backend/tests
+ruff check .
+```
+
+For the frontend checks, run `npm ci --ignore-scripts`, `npx tsc --noEmit`, and `npm audit --audit-level=high` from `frontend/`. For the exact Python versions used in CI, install `requirements-ci.lock` as shown in the CI guide.
+
+Before opening a pull request, run the dependency and Bandit scans documented in the CI guide; resolve failures and avoid committing credentials or unrelated formatting changes.

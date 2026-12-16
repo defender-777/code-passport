@@ -8,9 +8,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import get_db
-from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
+from app.models import ApprovalAuditLog, ArtifactApprovalStatus, Attestation, CodeArtifact, User
 from app.schemas import (
     ApiResponse,
+    ApprovalAuditRead,
+    ApprovalRequest,
     ArtifactCreate,
     ArtifactCreated,
     ArtifactList,
@@ -21,12 +23,19 @@ from app.schemas import (
     GenerationResultRead,
     PassportRead,
 )
+from app.security import get_current_user, require_roles
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+Reviewer = Annotated[User, Depends(require_roles("reviewer", "admin"))]
+
+
+def _can_read_artifact(artifact: CodeArtifact, user: User) -> bool:
+    return user.role in {"reviewer", "admin"} or artifact.owner_id == user.id
 
 
 @router.post(
@@ -34,9 +43,10 @@ DbSession = Annotated[Session, Depends(get_db)]
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
 )
-def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
+def create_artifact(payload: ArtifactCreate, db: DbSession, user: CurrentUser) -> ApiResponse[ArtifactCreated]:
     assessment = RiskAssessmentService().assess(payload.authorship_type)
     artifact = CodeArtifact(
+        owner_id=user.id,
         source_code=payload.source_code,
         language=payload.language,
         authorship_type=payload.authorship_type.value,
@@ -56,23 +66,28 @@ def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[Artif
 @router.get("/api/artifacts", response_model=ApiResponse[ArtifactList])
 def list_artifacts(
     db: DbSession,
+    user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ApiResponse[ArtifactList]:
-    total = db.scalar(select(func.count()).select_from(CodeArtifact)) or 0
+    statement = select(CodeArtifact)
+    count_statement = select(func.count()).select_from(CodeArtifact)
+    if user.role not in {"reviewer", "admin"}:
+        statement = statement.where(CodeArtifact.owner_id == user.id)
+        count_statement = count_statement.where(CodeArtifact.owner_id == user.id)
+    total = db.scalar(count_statement) or 0
     artifacts = db.scalars(
-        select(CodeArtifact)
-        .order_by(CodeArtifact.created_at.desc(), CodeArtifact.id)
-        .limit(limit)
-        .offset(offset)
+        statement.order_by(CodeArtifact.created_at.desc(), CodeArtifact.id).limit(limit).offset(offset)
     ).all()
     return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
 
 
 @router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])
-def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
+def get_artifact(artifact_id: UUID, db: DbSession, user: CurrentUser) -> ApiResponse[ArtifactRead]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    if not _can_read_artifact(artifact, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
     return ApiResponse(data=artifact)
 
@@ -81,16 +96,42 @@ def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
     "/api/artifacts/{artifact_id}/approve",
     response_model=ApiResponse[ApprovalResult],
 )
-def approve_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ApprovalResult]:
-    return _set_approval(artifact_id, db, ArtifactApprovalStatus.APPROVED)
+def approve_artifact(
+    artifact_id: UUID,
+    db: DbSession,
+    reviewer: Reviewer,
+    payload: ApprovalRequest | None = None,
+) -> ApiResponse[ApprovalResult]:
+    return _set_approval(artifact_id, db, reviewer, ArtifactApprovalStatus.APPROVED, payload)
 
 
 @router.post(
     "/api/artifacts/{artifact_id}/reject",
     response_model=ApiResponse[ApprovalResult],
 )
-def reject_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ApprovalResult]:
-    return _set_approval(artifact_id, db, ArtifactApprovalStatus.REJECTED)
+def reject_artifact(
+    artifact_id: UUID,
+    db: DbSession,
+    reviewer: Reviewer,
+    payload: ApprovalRequest | None = None,
+) -> ApiResponse[ApprovalResult]:
+    return _set_approval(artifact_id, db, reviewer, ArtifactApprovalStatus.REJECTED, payload)
+
+
+@router.get("/api/audit-logs", response_model=ApiResponse[list[ApprovalAuditRead]])
+def list_approval_audit_logs(
+    db: DbSession,
+    _reviewer: Reviewer,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ApiResponse[list[ApprovalAuditRead]]:
+    events = db.scalars(
+        select(ApprovalAuditLog)
+        .order_by(ApprovalAuditLog.created_at.desc(), ApprovalAuditLog.id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return ApiResponse(data=events)
 
 
 @router.post(
@@ -102,13 +143,14 @@ async def attest_artifact(
     artifact_id: UUID,
     db: DbSession,
     request: Request,
+    user: CurrentUser,
 ) -> ApiResponse[AttestationRead]:
     artifact = db.scalar(
         select(CodeArtifact)
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.id == artifact_id)
     )
-    if artifact is None:
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
     if artifact.approval_status in {
         ArtifactApprovalStatus.PENDING.value,
@@ -143,13 +185,13 @@ async def attest_artifact(
 
 
 @router.get("/api/passports/{passport_id}", response_model=ApiResponse[PassportRead])
-def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
+def get_passport(passport_id: str, db: DbSession, user: CurrentUser) -> ApiResponse[PassportRead]:
     artifact = db.scalar(
         select(CodeArtifact)
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.passport_id == passport_id)
     )
-    if artifact is None:
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found")
     return ApiResponse(
         data=PassportRead(
@@ -167,6 +209,7 @@ def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
 async def generate_code(
     payload: GenerationRequest,
     request: Request,
+    _user: CurrentUser,
 ) -> ApiResponse[GenerationResultRead]:
     service: GenerationService = request.app.state.generation_service
     try:
@@ -179,17 +222,34 @@ async def generate_code(
 def _set_approval(
     artifact_id: UUID,
     db: Session,
+    reviewer: User,
     decision: ArtifactApprovalStatus,
+    payload: ApprovalRequest | None,
 ) -> ApiResponse[ApprovalResult]:
-    artifact = db.get(CodeArtifact, artifact_id)
+    artifact = db.scalar(
+        select(CodeArtifact).where(CodeArtifact.id == artifact_id).with_for_update()
+    )
     if artifact is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    if artifact.owner_id == reviewer.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Independent review required: users cannot approve or reject their own artifacts",
+        )
     if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Artifact approval is already {artifact.approval_status}",
         )
     artifact.approval_status = decision.value
+    db.add(
+        ApprovalAuditLog(
+            artifact_id=artifact.id,
+            reviewer_id=reviewer.id,
+            decision=decision.value,
+            reason=payload.reason.strip() if payload and payload.reason else None,
+        )
+    )
     db.commit()
     db.refresh(artifact)
     return ApiResponse(data=ApprovalResult(artifact=artifact))

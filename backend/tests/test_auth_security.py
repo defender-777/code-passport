@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import select
 
 from app.models import User
@@ -117,3 +118,18 @@ def test_invalid_login_does_not_reveal_account_existence(client):
     })
     assert response.status_code == 401
     assert response.json()["error"]["message"] == "Invalid email or password"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "not-a-jwt",
+        "a.!!!!.b",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJub3QtdXVpZCIsImV4cCI6OTk5OTk5OTk5OSwiaXNzIjoiY29kZS1wYXNzcG9ydC1hcGkifQ.!!!!",
+    ],
+)
+def test_malformed_access_tokens_are_rejected_without_server_errors(token):
+    from app.security import _decode_access_token
+
+    with pytest.raises(ValueError, match="Invalid access token"):
+        _decode_access_token(token)

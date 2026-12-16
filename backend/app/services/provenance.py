@@ -55,7 +55,6 @@ class Ed25519RekorProvenanceService:
         try:
             from agent.passport_service import create_attestation
             from crypto.intoto import PREDICATE_TYPE
-            from crypto.keys import load_public_key, public_key_pem
             from crypto.rekor import RekorClient
             from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
 
@@ -101,6 +100,7 @@ class Ed25519RekorProvenanceService:
                                 "hashes": inclusion.get("hashes", []),
                                 "checkpoint": inclusion.get("checkpoint"),
                             }
+                            proof["canonicalized_entry_b64"] = canonical_body
                             verify_rekor_inclusion(
                                 canonicalized_entry=canonicalized,
                                 inclusion_proof=proof,

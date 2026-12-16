@@ -86,7 +86,13 @@ class AttestationRead(BaseModel):
     statement: dict
     dsse_envelope: dict
     signature: str
+    rekor_uuid: str | None
     rekor_log_index: int | None
+    rekor_integrated_time: int | None
+    rekor_log_id: str | None
+    rekor_entry_url: str | None
+    rekor_inclusion_proof: dict | None
+    rekor_verified: bool
     created_at: datetime
 
 

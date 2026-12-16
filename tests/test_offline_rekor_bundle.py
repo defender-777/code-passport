@@ -18,7 +18,7 @@ def _signed_note(private, origin, root):
     )
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     sig = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
-    return note + f"\n— {origin} {base64.b64encode(sig).decode()}\n"
+    return note + f"\n\n— {origin} {base64.b64encode(sig).decode()}\n"
 
 
 def _bundle():
@@ -44,8 +44,11 @@ def _bundle():
     origin = "rekor.test"
     checkpoint = _signed_note(log_private, origin, leaf)
     return source, pair, log_public, {
-        "dsse_envelope": sign_envelope(statement, load_private_key(pair["private_key_pem"])),
+        "dsse_envelope": sign_envelope(
+            statement, load_private_key(pair["private_key_pem"])
+        ),
         "rekor": {
+            "uuid": hashlib.sha256(entry).hexdigest(),
             "inclusion_proof": {
                 "logIndex": 0,
                 "treeSize": 1,
@@ -53,7 +56,7 @@ def _bundle():
                 "hashes": [],
                 "checkpoint": checkpoint,
                 "canonicalized_entry_b64": base64.b64encode(entry).decode(),
-            }
+            },
         },
     }
 
@@ -75,7 +78,9 @@ def test_bundle_verifies_dsse_content_and_rekor_proof_offline():
 
 def test_bundle_rejects_tampered_rekor_entry_bytes():
     source, pair, log_public, bundle = _bundle()
-    bundle["rekor"]["inclusion_proof"]["canonicalized_entry_b64"] = base64.b64encode(b"attacker").decode()
+    bundle["rekor"]["inclusion_proof"]["canonicalized_entry_b64"] = base64.b64encode(
+        b"attacker"
+    ).decode()
     result = verify_offline_passport(
         bundle,
         trusted_public_key_pem=pair["public_key_pem"],

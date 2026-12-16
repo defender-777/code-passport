@@ -116,3 +116,59 @@ def test_invalid_artifact_input_has_standard_error_shape(client):
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_portable_bundle_export_and_offline_verification(client):
+    import json
+
+    from crypto.dsse import sign_envelope
+    from crypto.intoto import build_statement
+    from crypto.keys import generate_keypair, load_private_key
+
+    pair = generate_keypair()
+
+    class SignedProvenanceService:
+        async def create_attestation(self, artifact):
+            statement = build_statement(
+                artifact_name=artifact.passport_id,
+                content_hash=artifact.content_hash,
+                authorship_type=artifact.authorship_type.upper(),
+                human_author=artifact.human_author,
+                ai_model=None,
+                prompt_hash=artifact.prompt_hash,
+                approval={"required": False, "status": "NOT_REQUIRED"},
+                risk={"level": "LOW"},
+            )
+            envelope = sign_envelope(
+                statement, load_private_key(pair["private_key_pem"])
+            )
+            return AttestationResult(
+                predicate_type=statement["predicateType"],
+                statement=statement,
+                dsse_envelope=envelope,
+                signature=json.dumps(envelope["signatures"]),
+                rekor_log_index=None,
+            )
+
+    client.app.state.provenance_service = SignedProvenanceService()
+    created = client.post(
+        "/api/artifacts",
+        json={
+            "source_code": "print('portable')",
+            "language": "python",
+            "authorship_type": "human_only",
+        },
+    ).json()["data"]
+    attested = client.post(f"/api/artifacts/{created['id']}/attest")
+    assert attested.status_code == 201
+
+    bundle_response = client.get(f"/api/passports/{created['passport_id']}/bundle")
+    assert bundle_response.status_code == 200
+    bundle = bundle_response.json()
+    verified = client.post(
+        "/api/passports/verify",
+        json={"bundle": bundle, "trusted_public_key_pem": pair["public_key_pem"]},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["data"]["valid"] is True
+    assert verified.json()["data"]["content_hash_valid"] is True

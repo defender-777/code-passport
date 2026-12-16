@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -53,7 +54,7 @@ def verify_password(password: str, encoded: str) -> bool:
             int(iterations),
         )
         return hmac.compare_digest(actual, _b64decode(expected))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, binascii.Error, UnicodeDecodeError):
         return False
 
 
@@ -101,7 +102,14 @@ def _decode_access_token(token: str) -> UUID:
         if payload.get("iss") != "code-passport-api" or int(payload["exp"]) <= now:
             raise ValueError("Expired or invalid token")
         return UUID(payload["sub"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+        binascii.Error,
+        UnicodeDecodeError,
+    ):
         raise ValueError("Invalid access token") from None
 
 

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { listArtifacts, type ApiArtifact } from "@/lib/api";
 import Navigation from "@/components/Navigation";
 import StatCard from "@/components/StatCard";
 import {
@@ -22,6 +23,17 @@ const statIcons: Readonly<Record<string, LucideIcon>> = {
 
 export default function Dashboard() {
   const [selectedRecord, setSelectedRecord] = useState<DemoPassportRecord | null>(null);
+  const [artifacts, setArtifacts] = useState<ApiArtifact[]>([]);
+  const [isLoadingArtifacts, setIsLoadingArtifacts] = useState(true);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    listArtifacts().then((result) => { if (active) setArtifacts(result.items); })
+      .catch((error: unknown) => { if (active) setArtifactError(error instanceof Error ? error.message : "Unable to load backend artifacts."); })
+      .finally(() => { if (active) setIsLoadingArtifacts(false); });
+    return () => { active = false; };
+  }, []);
 
   const downloadDemoReport = (): void => {
     const report = {
@@ -47,13 +59,29 @@ export default function Dashboard() {
       <Navigation />
 
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+        <section aria-labelledby="backend-artifacts-title" className="card mb-8">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div><h2 className="text-xl" id="backend-artifacts-title">Persisted Backend Artifacts</h2>
+              <p className="mt-1 text-sm text-gray-400">Records returned by the FastAPI artifact API.</p></div>
+            <span className="rounded bg-primary/10 px-3 py-1 text-xs text-primary">{artifacts.length} records loaded</span>
+          </div>
+          {isLoadingArtifacts ? <p className="text-sm text-gray-400" role="status">Loading artifacts from the backend…</p> :
+            artifactError ? <div className="rounded border border-warning/30 bg-warning/5 p-3 text-sm text-warning" role="alert">{artifactError}</div> :
+            artifacts.length === 0 ? <p className="text-sm text-gray-400">No persisted artifacts yet. Submit code from the workspace to create the first record.</p> :
+            <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b border-dark-border text-gray-400">
+              <th className="px-3 py-3" scope="col">Passport ID</th><th className="px-3 py-3" scope="col">Authorship</th><th className="px-3 py-3" scope="col">Risk</th><th className="px-3 py-3" scope="col">Approval</th><th className="px-3 py-3" scope="col">SHA-256</th>
+            </tr></thead><tbody>{artifacts.map((artifact) => <tr className="border-b border-dark-border" key={artifact.id}>
+              <td className="px-3 py-3 font-mono text-xs text-primary">{artifact.passport_id}</td><td className="px-3 py-3">{artifact.authorship_type.replace(/_/g, " ")}</td>
+              <td className="px-3 py-3 capitalize">{artifact.risk_class}</td><td className="px-3 py-3 capitalize">{artifact.approval_status.replace(/_/g, " ")}</td>
+              <td className="px-3 py-3 font-mono text-xs text-gray-400">{artifact.content_hash.slice(0, 16)}…</td></tr>)}</tbody></table></div>}
+        </section>
         <div className="mb-6 rounded-lg border border-warning/30 bg-warning/5 p-4 text-sm text-gray-200" role="note">
-          <strong className="text-warning">Demo dashboard:</strong> all values and records below are local sample data. No API, verification service, or Rekor connection is used.
+          <strong className="text-warning">Dashboard note:</strong> persisted backend artifacts are shown above. The sample metrics and sample records below remain illustrative and are not live backend data.
         </div>
 
         <div className="mb-12 flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="mb-2">Sample Dashboard</h1>
+            <h1 className="mb-2">Dashboard</h1>
             <p className="text-gray-400">Illustrative records and metrics for exploring the standalone UI.</p>
           </div>
           <Link className="btn btn-primary" href="/workspace">Open Demo Workspace</Link>

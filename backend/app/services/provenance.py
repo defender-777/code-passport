@@ -90,17 +90,20 @@ class Ed25519RekorProvenanceService:
                     verification = entry.get("verification") or {}
                     inclusion = verification.get("inclusionProof")
                     canonical_body = entry.get("body")
-                    if isinstance(inclusion, dict) and isinstance(canonical_body, str) and self.trusted_rekor_public_key:
+                    proof = None
+                    if isinstance(inclusion, dict):
+                        proof = {
+                            "logIndex": inclusion.get("logIndex"),
+                            "treeSize": inclusion.get("treeSize"),
+                            "rootHash": inclusion.get("rootHash"),
+                            "hashes": inclusion.get("hashes", []),
+                            "checkpoint": inclusion.get("checkpoint"),
+                        }
+                        if isinstance(canonical_body, str):
+                            proof["canonicalized_entry_b64"] = canonical_body
+                    if proof and isinstance(canonical_body, str) and self.trusted_rekor_public_key:
                         try:
                             canonicalized = base64.b64decode(canonical_body, validate=True)
-                            proof = {
-                                "logIndex": inclusion.get("logIndex"),
-                                "treeSize": inclusion.get("treeSize"),
-                                "rootHash": inclusion.get("rootHash"),
-                                "hashes": inclusion.get("hashes", []),
-                                "checkpoint": inclusion.get("checkpoint"),
-                            }
-                            proof["canonicalized_entry_b64"] = canonical_body
                             verify_rekor_inclusion(
                                 canonicalized_entry=canonicalized,
                                 inclusion_proof=proof,
@@ -110,7 +113,7 @@ class Ed25519RekorProvenanceService:
                             verified = True
                         except (RekorProofError, ValueError, TypeError):
                             verified = False
-                    rekor_data["inclusion_proof"] = proof if isinstance(inclusion, dict) else None
+                    rekor_data["inclusion_proof"] = proof
                     rekor_data["verified"] = verified
             return AttestationResult(
                 predicate_type=statement.get("predicateType", PREDICATE_TYPE),

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import os
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -7,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import get_settings
 from app.db import get_db
 from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
 from app.schemas import (
@@ -24,6 +28,8 @@ from app.schemas import (
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from crypto.offline import verify_offline_passport
+from crypto.rekor import RekorClient
+from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
@@ -286,3 +292,66 @@ def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
         expected_rekor_origin=payload.get("expected_rekor_origin"),
     )
     return {"data": result}
+
+
+@router.get("/api/passports/{passport_id}/rekor/verify")
+async def retrieve_and_verify_rekor_evidence(passport_id: str, db: DbSession) -> dict[str, Any]:
+    """Retrieve a stored Rekor entry and validate its signed checkpoint and inclusion path."""
+    artifact = db.scalar(
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.passport_id == passport_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Passport not found")
+    if not artifact.attestations or not artifact.attestations[0].rekor_uuid:
+        raise HTTPException(status_code=404, detail="Passport has no Rekor entry")
+    settings = get_settings()
+    if not settings.rekor_public_key:
+        raise HTTPException(status_code=503, detail="REKOR_PUBLIC_KEY trust anchor is not configured")
+    attestation = artifact.attestations[0]
+    client = RekorClient(base_url=settings.rekor_url, enabled=True)
+    fetched = await asyncio.to_thread(client.get_entry, attestation.rekor_uuid)
+    if not fetched.get("ok"):
+        raise HTTPException(status_code=502, detail=fetched.get("error", "Rekor retrieval failed"))
+    raw = fetched.get("raw") or {}
+    verification = raw.get("verification") or {}
+    inclusion = verification.get("inclusionProof")
+    encoded_body = raw.get("body")
+    if not isinstance(inclusion, dict) or not isinstance(encoded_body, str):
+        raise HTTPException(status_code=502, detail="Rekor response lacks inclusion evidence")
+    proof = {
+        "logIndex": inclusion.get("logIndex"),
+        "treeSize": inclusion.get("treeSize"),
+        "rootHash": inclusion.get("rootHash"),
+        "hashes": inclusion.get("hashes", []),
+        "checkpoint": inclusion.get("checkpoint"),
+        "canonicalized_entry_b64": encoded_body,
+    }
+    try:
+        canonicalized = base64.b64decode(encoded_body, validate=True)
+        verified = verify_rekor_inclusion(
+            canonicalized_entry=canonicalized,
+            inclusion_proof=proof,
+            trusted_log_public_key_pem=settings.rekor_public_key,
+            expected_origin=settings.rekor_origin,
+        )
+    except (RekorProofError, ValueError, TypeError) as exc:
+        attestation.rekor_verified = False
+        attestation.rekor_inclusion_proof = proof
+        db.commit()
+        return {"data": {"valid": False, "error": str(exc), "uuid": attestation.rekor_uuid}}
+    attestation.rekor_inclusion_proof = proof
+    attestation.rekor_verified = True
+    db.commit()
+    return {
+        "data": {
+            "valid": True,
+            "uuid": attestation.rekor_uuid,
+            "log_index": fetched.get("log_index"),
+            "integrated_time": fetched.get("integrated_time"),
+            "log_id": fetched.get("log_id"),
+            "entry_url": fetched.get("entry_url"),
+            "inclusion": verified,
+        }
+    }

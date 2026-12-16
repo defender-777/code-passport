@@ -203,7 +203,7 @@ export default function Workspace() {
           <section aria-labelledby="authorship-title">
             <h1 className="mb-2" id="authorship-title">Select a Declared Authorship Type</h1>
             <p className="mb-8 text-gray-400">
-              Choose a label for this local demo. The selection is not verified or recorded as provenance.
+              Choose the authorship type to declare for the backend artifact record. This declaration is user-provided and is not independently verified.
             </p>
             <div className="grid gap-6 md:grid-cols-3">
               {AUTHORSHIP_OPTIONS.map((option) => (
@@ -239,7 +239,7 @@ export default function Workspace() {
             <p className="mb-6 text-gray-400">
               {authorship === "ai-autonomous"
                 ? "Choose a display label and enter a note to step through the demo. The note does not affect the template."
-                : "Paste code to preview the local review flow. The code remains in this page and is not uploaded."}
+                : "Paste code to review it, then submit it to the backend for persistent storage."}
             </p>
 
             {authorship === "ai-autonomous" && (
@@ -299,7 +299,7 @@ export default function Workspace() {
               </select>
             </div>
 
-            <div className="flex flex-wrap gap-4>
+            <div className="flex flex-wrap gap-4">
               <button
                 className="btn btn-secondary"
                 disabled={isGenerating}

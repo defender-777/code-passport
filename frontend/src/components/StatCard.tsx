@@ -1,26 +1,23 @@
+import type { ReactNode } from "react";
+
 interface StatCardProps {
   readonly label: string;
   readonly value: string | number;
-  readonly icon: React.ReactNode;
+  readonly icon: ReactNode;
   readonly trend?: string;
 }
 
-export default function StatCard({
-  label,
-  value,
-  icon,
-  trend,
-}: StatCardProps) {
+export default function StatCard({ label, value, icon, trend }: StatCardProps) {
   return (
-    <div className="card">
-      <div className="flex justify-between items-start">
+    <article className="card">
+      <div className="flex items-start justify-between">
         <div>
-          <p className="text-sm text-gray-400 mb-2">{label}</p>
+          <p className="mb-2 text-sm text-gray-400">{label}</p>
           <p className="text-3xl font-bold">{value}</p>
-          {trend && <p className="text-xs text-success mt-2">{trend}</p>}
+          {trend && <p className="mt-2 text-xs text-gray-400">{trend}</p>}
         </div>
-        <div className="text-primary opacity-50">{icon}</div>
+        <div aria-hidden="true" className="text-primary opacity-50">{icon}</div>
       </div>
-    </div>
+    </article>
   );
 }

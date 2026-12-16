@@ -236,7 +236,7 @@ OpenRouter live calls are not part of the test suite (no key required); Rekor te
 
 ## CI and development workflow
 
-GitHub Actions runs the Python test suite, import/startup checks, Ruff linting and changed-file formatting checks, dependency auditing, Bandit, Gitleaks, and CodeQL on branch pushes and pull requests targeting `main`. Actions are pinned to full commit SHAs, and Python CI dependencies are installed from a hash-locked Python 3.11 file. The Next.js frontend also receives a TypeScript check and npm dependency audit with lifecycle scripts disabled during installation. See [`docs/CI_CD_GUIDE.md`](docs/CI_CD_GUIDE.md) for scan behavior, lock maintenance, failure triage, and recommended branch protection. No Docker image is built because this repository does not currently define a Dockerfile.
+GitHub Actions runs the Python test suite, import/startup checks, Ruff linting and changed-file formatting checks, dependency auditing, Bandit, Gitleaks, and CodeQL on branch pushes and pull requests targeting `main`. Actions are pinned to full commit SHAs, and Python CI dependencies are installed from a hash-locked Python 3.11 file. The Next.js frontend also receives lint, TypeScript, production-build, and full npm dependency-audit checks; lifecycle scripts are disabled during installation. See [`docs/CI_CD_GUIDE.md`](docs/CI_CD_GUIDE.md) for scan behavior, lock maintenance, failure triage, and recommended branch protection. No Docker image is built because this repository does not currently define a Dockerfile.
 
 From the repository root, use Python 3.11+ to install both development dependency sets and run the full test suite:
 
@@ -246,6 +246,6 @@ PYTHONPATH=backend python -m pytest -q tests backend/tests
 ruff check .
 ```
 
-For the frontend checks, run `npm ci --ignore-scripts`, `npx tsc --noEmit`, and `npm audit --audit-level=high` from `frontend/`. For the exact Python versions used in CI, install `requirements-ci.lock` as shown in the CI guide.
+For the frontend checks, run `npm ci --ignore-scripts`, `npm run lint`, `npx tsc --noEmit`, `npm run build`, and `npm audit` from `frontend/`. For the exact Python versions used in CI, install `requirements-ci.lock` as shown in the CI guide.
 
 Before opening a pull request, run the dependency and Bandit scans documented in the CI guide; resolve failures and avoid committing credentials or unrelated formatting changes.

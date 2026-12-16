@@ -1,6 +1,6 @@
 # Code Passport Frontend
 
-Standalone Next.js 15 / React / TypeScript UI prototype for exploring a software-provenance workflow. The frontend currently uses local page state and static sample data only. It does not call the FastAPI backend, an AI model, authentication, signing services, or Sigstore Rekor.
+Next.js 15 / React / TypeScript frontend for Code Passport. The workspace and backend-artifact dashboard connect to the FastAPI service for artifact creation, content-digest retrieval, passport lookup, and artifact listing. Sample dashboard metrics remain illustrative. AI generation, authenticated approvals, cryptographic attestation, and Sigstore Rekor publication are not enabled.
 
 ## Architecture
 
@@ -21,7 +21,7 @@ src/
     └── demoData.ts            # Sample templates, labels, metrics, and records
 ```
 
-`src/data/demoData.ts` keeps mock values separate from presentation components so a later, separately scoped integration can replace them.
+`src/data/demoData.ts` contains the clearly labeled sample dashboard metrics and fixed code templates. `src/lib/api.ts` contains the typed browser API client and shared HTTP error handling.
 
 ## Requirements and installation
 
@@ -33,6 +33,36 @@ npm ci
 ```
 
 No environment file or API key is required. The application currently reads no environment variables. Do not place secrets in `NEXT_PUBLIC_*` variables; Next.js exposes those values in browser bundles.
+
+## Backend integration (local development)
+
+Start the FastAPI service from the repository root in a separate terminal:
+
+```bash
+cd backend
+python -m pip install -r requirements-dev.txt
+uvicorn app.main:app --reload --app-dir .
+```
+
+The default backend database is SQLite for local development. The health endpoint is available at `http://localhost:8000/health`.
+
+Configure the frontend API origin:
+
+```bash
+cp .env.example .env.local
+```
+
+Set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `.env.local`, then start the frontend with `npm run dev`.
+
+The integrated flow currently:
+- Creates a persistent artifact through `POST /api/artifacts`.
+- Reads its passport record through `GET /api/passports/{passport_id}`.
+- Lists persisted artifacts through `GET /api/artifacts`.
+- Displays the backend-calculated SHA-256 content digest, risk class, and approval status.
+
+The frontend does not call `POST /api/generate` because the backend generation service is currently unconfigured. It does not call the approve/reject endpoints because those endpoints do not yet enforce authenticated reviewer identity or authorization. The attestation endpoint is also unavailable until a real signing service is configured.
+
+**Security boundary:** the current artifact creation and approval APIs do not provide user authentication. CORS is not authentication. Run this integration only in a trusted local/development environment; do not expose the API publicly or treat it as production-ready until authentication, authorization, rate limiting, and deployment security are implemented.
 
 ## Development and validation
 

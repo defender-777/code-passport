@@ -22,7 +22,8 @@ from app.schemas import (
     PassportRead,
 )
 from app.services.generation import GenerationService, GenerationUnavailableError
-from app.services.provenance import ProvenanceService, ProvenanceUnavailableError\nfrom crypto.offline import verify_offline_passport
+from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
+from crypto.offline import verify_offline_passport
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()

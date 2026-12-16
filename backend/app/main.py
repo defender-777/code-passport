@@ -15,7 +15,7 @@ from app.db import get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
 from app.services.generation import GenerationService, UnconfiguredGenerationService
-from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService, UnconfiguredProvenanceService
+from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)

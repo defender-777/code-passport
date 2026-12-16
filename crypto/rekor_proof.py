@@ -75,7 +75,8 @@ def verify_signed_checkpoint(checkpoint: str, *,
         lines = note_text.splitlines()
         if len(lines) < 3:
             raise RekorProofError("checkpoint body is incomplete")
-        origin = lines[0].strip()
+        checkpoint_origin = lines[0].strip()
+        origin = checkpoint_origin.split(" - ", 1)[0].strip()
         tree_size = int(lines[1].strip())
         root = base64.b64decode(lines[2].strip(), validate=True)
         if tree_size < 1 or len(root) != 32:

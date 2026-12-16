@@ -53,7 +53,7 @@ def verify_merkle_inclusion(*, leaf_hash: bytes, log_index: int, tree_size: int,
 def verify_signed_checkpoint(checkpoint: str, *,
                              trusted_log_public_key_pem: str | bytes,
                              expected_origin: str | None = None) -> dict[str, Any]:
-    """Verify Go sumdb/note signed checkpoint using an out-of-band Ed25519 key."""
+    """Verify a Rekor signed note using an out-of-band Ed25519 log key."""
     try:
         split = checkpoint.rfind("\\n\\n")
         if split < 0:
@@ -82,7 +82,7 @@ def verify_signed_checkpoint(checkpoint: str, *,
         expected_key_hash = hashlib.sha256(raw_public).digest()[:4]
         verified = False
         for line in signature_lines:
-            if not line.startswith("— "):
+            if not line.startswith("- "):
                 continue
             parts = line.split()
             if len(parts) != 3 or parts[1] != origin:
@@ -105,7 +105,7 @@ def verify_rekor_inclusion(*, canonicalized_entry: bytes,
                            inclusion_proof: dict[str, Any],
                            trusted_log_public_key_pem: str | bytes,
                            expected_origin: str | None = None) -> dict[str, Any]:
-    """Verify the signed checkpoint and the entry's RFC 6962 Merkle path."""
+    """Verify signed checkpoint and RFC 6962 inclusion path for canonical entry."""
     if not isinstance(inclusion_proof, dict):
         raise RekorProofError("inclusion proof must be an object")
     checkpoint = verify_signed_checkpoint(
@@ -113,10 +113,8 @@ def verify_rekor_inclusion(*, canonicalized_entry: bytes,
         trusted_log_public_key_pem=trusted_log_public_key_pem,
         expected_origin=expected_origin,
     )
-    index = inclusion_proof.get("logIndex")
-    size = inclusion_proof.get("treeSize")
-    root = inclusion_proof.get("rootHash")
-    hashes = inclusion_proof.get("hashes")
+    index, size = inclusion_proof.get("logIndex"), inclusion_proof.get("treeSize")
+    root, hashes = inclusion_proof.get("rootHash"), inclusion_proof.get("hashes")
     if (not isinstance(index, int) or size != checkpoint["tree_size"]
             or root != checkpoint["root_hash"] or not isinstance(hashes, list)):
         raise RekorProofError("proof metadata does not match signed checkpoint")

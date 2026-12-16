@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertCircle, ArrowRight, Copy, ShieldCheck, Zap } from "lucide-react";
 import Navigation from "@/components/Navigation";
+import { createArtifact, getPassport, type ApiPassport } from "@/lib/api";
 import {
   AUTHORSHIP_OPTIONS,
   DEMO_CODE_TEMPLATES,
@@ -46,6 +47,8 @@ export default function Workspace() {
   const [demoAcknowledged, setDemoAcknowledged] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [savedPassport, setSavedPassport] = useState<ApiPassport | null>(null);
   const generationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -101,22 +104,45 @@ export default function Workspace() {
     setStep("output");
   };
 
-  const handleApprovalAction = (action: ApprovalAction): void => {
+  const handleApprovalAction = async (action: ApprovalAction): Promise<void> => {
     setErrorMessage(null);
 
-    if (action === "approve") {
-      if (!qualityConfirmed || !demoAcknowledged) {
-        setErrorMessage("Confirm both demo-only statements before recording this simulated approval.");
-        return;
-      }
-      setStep("passport");
+    if (action === "reject") {
+      setQualityConfirmed(false);
+      setDemoAcknowledged(false);
+      setGeneratedCode("");
+      setStep("code");
       return;
     }
 
-    setQualityConfirmed(false);
-    setDemoAcknowledged(false);
-    setGeneratedCode("");
-    setStep("code");
+    if (!qualityConfirmed || !demoAcknowledged || !authorship) {
+      setErrorMessage("Confirm both review statements before submitting the artifact.");
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      const created = await createArtifact({
+        source_code: generatedCode,
+        language: "text",
+        authorship_type:
+          authorship === "human"
+            ? "human_only"
+            : authorship === "ai-assisted"
+              ? "ai_assisted"
+              : "ai_autonomous",
+        human_author: null,
+        // The autonomous option currently uses a local sample template, not an AI provider.
+        ai_model: null,
+      });
+      const passport = await getPassport(created.passport_id);
+      setSavedPassport(passport);
+      setStep("passport");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Unable to save this artifact.");
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const copyToClipboard = async (): Promise<void> => {
@@ -136,8 +162,8 @@ export default function Workspace() {
   const inputLabel = authorship === "ai-autonomous" ? "Demo note (not processed)" : "Code sample";
   const inputHelp =
     authorship === "ai-autonomous"
-      ? "This text is kept only in this page state. It is not sent to a model or used to create the fixed sample template."
-      : "This standalone demo does not upload or save the code you enter.";
+      ? "This note is kept in page state. The selected code is a local sample template; no AI model is called."
+      : "Code is kept in this page until you submit it to the backend for persistent artifact storage.";
   const inputHasValue = inputValue.trim().length > 0;
   const continueDisabled = !inputHasValue || isGenerating;
   const currentStepIndex = workflowSteps.findIndex((item) => item.id === step);
@@ -148,7 +174,7 @@ export default function Workspace() {
 
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
         <div className="mb-4 rounded-lg border border-warning/30 bg-warning/5 p-4 text-sm text-gray-200" role="note">
-          <strong className="text-warning">Standalone demo:</strong> this workflow uses local sample templates and page state only. It does not call an AI model, save a passport, create a signature, or submit anything to Rekor.
+          <strong className="text-warning">Backend-connected prototype:</strong> submitted code is stored by the FastAPI backend and receives a persistent passport ID and SHA-256 content digest. AI generation, authenticated approval, signing, and Rekor publication are not enabled.
         </div>
 
         {errorMessage && (
@@ -294,7 +320,7 @@ export default function Workspace() {
           <section aria-labelledby="output-title">
             <h1 className="mb-2" id="output-title">Code Sample Review</h1>
             <p className="mb-6 text-sm text-warning">
-              Review preview only — no risk scan, model generation, or attestation is performed here.
+              Review the code before submitting it to the backend. No AI model call or cryptographic attestation is performed.
             </p>
             <div className="grid gap-6 lg:grid-cols-2">
               <div className="card flex flex-col overflow-hidden p-0">
@@ -343,7 +369,7 @@ export default function Workspace() {
                     <div>
                       <h2 className="mb-1 text-lg font-semibold">Not a security or provenance result</h2>
                       <p className="text-sm text-gray-300">
-                        This page does not analyze risk, create a hash, or verify who wrote the code. Continue only to explore the simulated approval UI.
+                        The backend calculates a SHA-256 content digest and assigns a risk class from the declared authorship type. It does not verify who wrote the code.
                       </p>
                     </div>
                   </div>
@@ -370,7 +396,7 @@ export default function Workspace() {
           <section aria-labelledby="approval-title">
             <h1 className="mb-2" id="approval-title">Simulated Approval</h1>
             <p className="mb-6 text-sm text-warning">
-              This is a local UI demonstration, not a real authorization or security decision.
+              This screen records a review intention only. Backend approval endpoints are not called because authentication and reviewer authorization are not yet implemented.
             </p>
             <div className="grid gap-6 lg:grid-cols-3">
               <div className="card flex flex-col overflow-hidden p-0 lg:col-span-2">
@@ -415,18 +441,18 @@ export default function Workspace() {
                 <div className="flex gap-3">
                   <button
                     className="btn btn-secondary flex-1"
-                    onClick={() => handleApprovalAction("reject")}
+                    onClick={() => { void handleApprovalAction("reject"); }}
                     type="button"
                   >
                     Reject sample
                   </button>
                   <button
                     className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50"
-                    disabled={!qualityConfirmed || !demoAcknowledged}
-                    onClick={() => handleApprovalAction("approve")}
+                    disabled={!qualityConfirmed || !demoAcknowledged || isSaving}
+                    onClick={() => { void handleApprovalAction("approve"); }}
                     type="button"
                   >
-                    Approve in demo
+                    {isSaving ? "Saving artifact…" : "Submit artifact"}
                   </button>
                 </div>
               </div>
@@ -438,27 +464,27 @@ export default function Workspace() {
           <section aria-labelledby="passport-title">
             <h1 className="mb-2" id="passport-title">Demo Passport Preview</h1>
             <p className="mb-6 rounded border border-warning/30 bg-warning/5 p-4 text-sm text-warning" role="note">
-              Preview only. No passport was issued, no hash or signature was created, and no Rekor record exists.
+              This record is persisted by the backend. A content digest and passport ID are available; no cryptographic signature or Rekor entry is created yet.
             </p>
             <div className="grid gap-6 lg:grid-cols-2">
               <div className="card border-primary/30 bg-gradient-to-br from-dark-card to-dark-bg p-8">
                 <div className="mb-8 flex items-center gap-3">
                   <Zap aria-hidden="true" className="h-8 w-8 text-primary" />
-                  <h2 className="text-2xl">Illustrative Passport</h2>
+                  <h2 className="text-2xl">Code Passport Record</h2>
                 </div>
                 <dl className="space-y-6">
                   <div>
                     <dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Passport ID</dt>
-                    <dd className="break-all font-mono text-primary">Not issued — demo preview</dd>
+                    <dd className="break-all font-mono text-primary">{savedPassport?.passport_id ?? "Not available"}</dd>
                   </div>
                   <div className="grid grid-cols-2 gap-4">
                     <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Declared author type</dt><dd className="font-medium">{authorDisplayName}</dd></div>
                     <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Template label</dt><dd className="font-medium">{authorship === "ai-autonomous" ? `${modelDisplayName} (not called)` : "Not applicable"}</dd></div>
                   </div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Approval status</dt><dd className="font-medium text-success">Approved in this local simulation only</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">SHA-256 hash</dt><dd className="font-mono text-sm text-gray-400">Not calculated</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Cryptographic signature</dt><dd className="font-medium text-gray-300">Not created</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Rekor reference</dt><dd className="font-mono text-sm text-gray-400">No submission or entry</dd></div>
+                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Approval status</dt><dd className="font-medium">{savedPassport?.artifact.approval_status.replace(/_/g, " ") ?? "Not saved"}</dd></div>
+                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">SHA-256 hash</dt><dd className="break-all font-mono text-sm text-gray-300">{savedPassport?.artifact.content_hash ?? "Not calculated"}</dd></div>
+                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Cryptographic signature</dt><dd className="font-medium text-gray-300">{savedPassport?.attestations.length ? "Attestation available" : "Not configured"}</dd></div>
+                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Rekor reference</dt><dd className="font-mono text-sm text-gray-400">{savedPassport?.attestations[0]?.rekor_log_index ?? "Not submitted"}</dd></div>
                 </dl>
                 <button
                   aria-describedby="download-explanation"
@@ -477,27 +503,27 @@ export default function Workspace() {
                 <div className="card">
                   <h2 className="mb-4 text-xl">Verification Status</h2>
                   <ul className="space-y-3 text-sm">
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Provenance statement: not created</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />DSSE envelope: not signed</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Rekor submission: not performed</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Independent verification: not available</li>
+                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Provenance statement: {savedPassport?.attestations.length ? "created" : "not configured"}</li>
+                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />DSSE envelope: {savedPassport?.attestations.length ? "available" : "not signed"}</li>
+                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Rekor submission: {savedPassport?.attestations[0]?.rekor_log_index ? "recorded" : "not performed"}</li>
+                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Independent verification: not configured</li>
                   </ul>
                 </div>
                 <div className="card">
                   <h2 className="mb-3 text-xl">Sample Metadata</h2>
                   <dl className="space-y-3 text-sm">
                     <div><dt className="text-gray-400">Lines in preview</dt><dd className="font-medium">{generatedCode.split("\n").length}</dd></div>
-                    <div><dt className="text-gray-400">Artifact language</dt><dd className="font-medium">Illustrative text only</dd></div>
-                    <div><dt className="text-gray-400">Persistence</dt><dd className="font-medium">Not saved</dd></div>
+                    <div><dt className="text-gray-400">Artifact language</dt><dd className="font-medium">{savedPassport?.artifact.language ?? "Unknown"}</dd></div>
+                    <div><dt className="text-gray-400">Persistence</dt><dd className="font-medium">{savedPassport ? "Persisted in backend" : "Not saved"}</dd></div>
                   </dl>
                 </div>
                 <div className="card border-success/30 bg-success/5">
                   <div className="mb-3 flex items-center gap-2 text-success">
                     <ShieldCheck aria-hidden="true" className="h-5 w-5" />
-                    <h2 className="text-lg font-semibold">Demo complete</h2>
+                    <h2 className="text-lg font-semibold">Artifact saved</h2>
                   </div>
                   <p className="mb-4 text-sm text-gray-300">
-                    The displayed approval is only local page state and has no authorization or verification effect.
+                    The backend has stored this artifact. Its approval status reflects the backend policy; no authenticated human approval or signature is implied.
                   </p>
                   <Link className="text-sm text-primary hover:text-accent" href="/dashboard">
                     View the sample dashboard →

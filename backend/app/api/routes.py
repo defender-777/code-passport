@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 from typing import Annotated, Any
 from uuid import UUID
 

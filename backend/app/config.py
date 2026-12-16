@@ -7,12 +7,12 @@ class Settings(BaseSettings):
     app_env: str = "development"
     database_url: str = "sqlite:///./code_passport.db"
     cors_origins: str = "http://localhost:3000"
+    rekor_enabled: bool = False
+    rekor_url: str = "https://rekor.sigstore.dev"
+    rekor_public_key: str | None = None
+    rekor_origin: str | None = None
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @property
     def cors_origin_list(self) -> list[str]:

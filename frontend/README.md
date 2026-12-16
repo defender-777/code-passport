@@ -41,6 +41,7 @@ Start the FastAPI service from the repository root in a separate terminal:
 ```bash
 cd backend
 python -m pip install -r requirements-dev.txt
+alembic upgrade head
 uvicorn app.main:app --reload --app-dir .
 ```
 
@@ -55,7 +56,7 @@ cp .env.example .env.local
 Set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `.env.local`, then start the frontend with `npm run dev`.
 
 The integrated flow currently:
-- Creates a persistent artifact through `POST /api/artifacts`.
+- Lets the user select a language and creates a persistent artifact through `POST /api/artifacts`.
 - Reads its passport record through `GET /api/passports/{passport_id}`.
 - Lists persisted artifacts through `GET /api/artifacts`.
 - Displays the backend-calculated SHA-256 content digest, risk class, and approval status.

@@ -35,6 +35,9 @@ class User(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(512))
+    role: Mapped[str] = mapped_column(String(20), default="user", index=True)
+    is_active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -45,6 +48,7 @@ class CodeArtifact(Base):
     passport_id: Mapped[str] = mapped_column(
         String(48), unique=True, index=True, default=lambda: f"CP-{uuid.uuid4()}"
     )
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True)
     source_code: Mapped[str] = mapped_column(Text)
     language: Mapped[str] = mapped_column(String(80))
     authorship_type: Mapped[str] = mapped_column(String(32), index=True)
@@ -61,6 +65,7 @@ class CodeArtifact(Base):
         cascade="all, delete-orphan",
         order_by="Attestation.created_at",
     )
+    approval_events: Mapped[list[ApprovalAuditLog]] = relationship(back_populates="artifact")
 
 
 class Attestation(Base):
@@ -78,3 +83,19 @@ class Attestation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     artifact: Mapped[CodeArtifact] = relationship(back_populates="attestations")
+
+
+class ApprovalAuditLog(Base):
+    """Append-only decision record. No API exposes update or delete operations."""
+
+    __tablename__ = "approval_audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    artifact_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("code_artifacts.id"), index=True)
+    reviewer_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True)
+    decision: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    artifact: Mapped[CodeArtifact] = relationship(back_populates="approval_events")
+    reviewer: Mapped[User] = relationship()

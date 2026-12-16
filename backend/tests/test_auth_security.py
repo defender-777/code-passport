@@ -1,6 +1,6 @@
 from sqlalchemy import select
 
-from app.models import ApprovalAuditLog, User
+from app.models import User
 
 def register(client, email="author@example.com", username="author"):
     response = client.post("/api/auth/register", json={
@@ -64,7 +64,6 @@ def test_registration_never_accepts_privileged_role(client):
 
 
 def test_user_can_only_read_own_artifacts(client):
-    author_token = login(client) if False else None
     register(client)
     author_token = login(client)
     register(client, "other@example.com", "other")

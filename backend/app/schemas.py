@@ -49,7 +49,7 @@ class ArtifactRead(BaseModel):
 
     id: UUID
     passport_id: str
-    owner_id: UUID
+    owner_id: UUID | None
     source_code: str
     language: str
     authorship_type: AuthorshipType

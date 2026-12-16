@@ -3,9 +3,8 @@ import base64
 import hashlib
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from crypto.rekor_proof import (
@@ -17,11 +16,12 @@ from crypto.rekor_proof import (
 
 def _fixture():
     private = Ed25519PrivateKey.generate()
-    public_pem = private.public_key().public_bytes(
+    public = private.public_key()
+    public_pem = public.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     ).decode()
-    der_public = private.public_key().public_bytes(
+    der_public = public.public_bytes(
         encoding=serialization.Encoding.DER,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
@@ -30,7 +30,7 @@ def _fixture():
     origin = "rekor.example.test"
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
-    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    checkpoint = note + "\n\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
     proof = {
         "logIndex": 0,
         "treeSize": 1,
@@ -67,9 +67,7 @@ def test_rejects_invalid_checkpoint_signature():
     public, _entry, proof = _fixture()
     proof["checkpoint"] = proof["checkpoint"].replace("rekor.example.test", "attacker.test", 1)
     with pytest.raises(RekorProofError):
-        verify_signed_checkpoint(
-            proof["checkpoint"], trusted_log_public_key_pem=public
-        )
+        verify_signed_checkpoint(proof["checkpoint"], trusted_log_public_key_pem=public)
 
 
 def test_rejects_checkpoint_signed_by_wrong_key():
@@ -79,9 +77,7 @@ def test_rejects_checkpoint_signed_by_wrong_key():
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     with pytest.raises(RekorProofError):
-        verify_signed_checkpoint(
-            proof["checkpoint"], trusted_log_public_key_pem=wrong
-        )
+        verify_signed_checkpoint(proof["checkpoint"], trusted_log_public_key_pem=wrong)
 
 
 def test_accepts_ecdsa_sigstore_checkpoint_key():
@@ -92,18 +88,16 @@ def test_accepts_ecdsa_sigstore_checkpoint_key():
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     entry = b"canonical-entry"
-    root = hashlib.sha256(b"\\x00" + entry).digest()
+    root = hashlib.sha256(b"\x00" + entry).digest()
     origin = "rekor.example.test"
-    note = f"{origin}\\n1\\n{base64.b64encode(root).decode()}\\n"
+    note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(
         note.encode(), ec.ECDSA(hashes.SHA256())
     )
-    checkpoint = note + f"\\n— {origin} {base64.b64encode(signature).decode()}\\n"
+    checkpoint = note + "\n\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
     public_pem = public.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    result = verify_signed_checkpoint(
-        checkpoint, trusted_log_public_key_pem=public_pem
-    )
+    result = verify_signed_checkpoint(checkpoint, trusted_log_public_key_pem=public_pem)
     assert result["valid"] is True

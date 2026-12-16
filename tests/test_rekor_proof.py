@@ -30,7 +30,7 @@ def _fixture():
     origin = "rekor.example.test"
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
-    checkpoint = note + "\n\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
     proof = {
         "logIndex": 0,
         "treeSize": 1,
@@ -94,7 +94,7 @@ def test_accepts_ecdsa_sigstore_checkpoint_key():
     signature = hashlib.sha256(der_public).digest()[:4] + private.sign(
         note.encode(), ec.ECDSA(hashes.SHA256())
     )
-    checkpoint = note + "\n\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
     public_pem = public.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,

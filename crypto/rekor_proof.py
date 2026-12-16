@@ -6,8 +6,8 @@ import hashlib
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
 
 class RekorProofError(ValueError):
@@ -50,10 +50,22 @@ def verify_merkle_inclusion(*, leaf_hash: bytes, log_index: int, tree_size: int,
     return sn == 0 and value == root
 
 
+def _verify_note_signature(key: Any, signature: bytes, message: bytes) -> None:
+    """Verify Sigstore signed-note signature using the trusted log key type."""
+    if isinstance(key, ed25519.Ed25519PublicKey):
+        key.verify(signature, message)
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        key.verify(signature, message, ec.ECDSA(hashes.SHA256()))
+    elif isinstance(key, rsa.RSAPublicKey):
+        key.verify(signature, message, padding.PKCS1v15(), hashes.SHA256())
+    else:
+        raise RekorProofError("unsupported Rekor checkpoint public-key algorithm")
+
+
 def verify_signed_checkpoint(checkpoint: str, *,
                              trusted_log_public_key_pem: str | bytes,
                              expected_origin: str | None = None) -> dict[str, Any]:
-    """Verify a Rekor signed note using an out-of-band Ed25519 log key."""
+    """Verify Sigstore's signed-note checkpoint using an out-of-band Rekor key."""
     try:
         split = checkpoint.rfind("\n\n")
         if split < 0:
@@ -73,24 +85,22 @@ def verify_signed_checkpoint(checkpoint: str, *,
         raw_key = trusted_log_public_key_pem.encode() if isinstance(
             trusted_log_public_key_pem, str) else trusted_log_public_key_pem
         key = serialization.load_pem_public_key(raw_key)
-        if not isinstance(key, Ed25519PublicKey):
-            raise RekorProofError("trusted checkpoint key must be Ed25519")
-        raw_public = key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
+        der_key = key.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
-        expected_key_hash = hashlib.sha256(raw_public).digest()[:4]
+        expected_key_hash = hashlib.sha256(der_key).digest()[:4]
         verified = False
         for line in signature_lines:
-            if not line.startswith("- "):
+            if not line.startswith("— "):
                 continue
             parts = line.split()
             if len(parts) != 3 or parts[1] != origin:
                 continue
             blob = base64.b64decode(parts[2], validate=True)
-            if len(blob) != 68 or blob[:4] != expected_key_hash:
+            if len(blob) <= 4 or blob[:4] != expected_key_hash:
                 continue
-            key.verify(blob[4:], note_text.encode("utf-8"))
+            _verify_note_signature(key, blob[4:], note_text.encode("utf-8"))
             verified = True
             break
         if not verified:

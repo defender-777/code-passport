@@ -15,11 +15,11 @@ class RekorProofError(ValueError):
 
 
 def _leaf_hash(data: bytes) -> bytes:
-    return hashlib.sha256(b"\\x00" + data).digest()
+    return hashlib.sha256(b"\x00" + data).digest()
 
 
 def _node_hash(left: bytes, right: bytes) -> bytes:
-    return hashlib.sha256(b"\\x01" + left + right).digest()
+    return hashlib.sha256(b"\x01" + left + right).digest()
 
 
 def verify_merkle_inclusion(*, leaf_hash: bytes, log_index: int, tree_size: int,
@@ -55,7 +55,7 @@ def verify_signed_checkpoint(checkpoint: str, *,
                              expected_origin: str | None = None) -> dict[str, Any]:
     """Verify a Rekor signed note using an out-of-band Ed25519 log key."""
     try:
-        split = checkpoint.rfind("\\n\\n")
+        split = checkpoint.rfind("\n\n")
         if split < 0:
             raise RekorProofError("checkpoint signature separator is missing")
         note_text = checkpoint[:split + 1]

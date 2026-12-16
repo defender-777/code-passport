@@ -68,6 +68,9 @@ def verify_offline_passport(
             if not isinstance(encoded_entry, str):
                 raise RekorProofError("bundle does not contain canonicalized Rekor entry bytes")
             canonical_entry = base64.b64decode(encoded_entry, validate=True)
+            expected_uuid = rekor.get("uuid")
+            if expected_uuid and hashlib.sha256(canonical_entry).hexdigest() != expected_uuid:
+                raise RekorProofError("canonicalized entry digest does not match Rekor UUID")
             rekor_result = verify_rekor_inclusion(
                 canonicalized_entry=canonical_entry,
                 inclusion_proof=proof,

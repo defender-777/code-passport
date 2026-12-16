@@ -1,0 +1,116 @@
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
+
+export type ApiAuthorshipType = "human_only" | "ai_assisted" | "ai_autonomous";
+export type ApprovalStatus = "not_required" | "pending" | "approved" | "rejected";
+export type RiskClass = "low" | "medium" | "high";
+
+export interface ApiArtifact {
+  id: string;
+  passport_id: string;
+  source_code: string;
+  language: string;
+  authorship_type: ApiAuthorshipType;
+  human_author: string | null;
+  ai_model: string | null;
+  prompt_hash: string | null;
+  content_hash: string;
+  risk_class: RiskClass;
+  approval_status: ApprovalStatus;
+  created_at: string;
+}
+
+export interface ApiPassport {
+  passport_id: string;
+  artifact: ApiArtifact;
+  attestations: Array<{
+    id: string;
+    predicate_type: string;
+    rekor_log_index: number | null;
+    created_at: string;
+  }>;
+}
+
+interface ApiEnvelope<T> {
+  data: T;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...init?.headers,
+      },
+      cache: "no-store",
+    });
+  } catch {
+    throw new ApiError(
+      "Cannot reach the Code Passport API. Start the FastAPI server and check NEXT_PUBLIC_API_URL.",
+      0,
+    );
+  }
+
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail =
+      typeof payload === "object" && payload !== null && "detail" in payload
+        ? (payload as { detail?: unknown }).detail
+        : null;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : response.status === 422
+          ? "The API rejected the submitted data. Check the required fields."
+          : `API request failed (${response.status}).`;
+    throw new ApiError(message, response.status);
+  }
+
+  if (typeof payload !== "object" || payload === null || !("data" in payload)) {
+    throw new ApiError("The API returned an unexpected response.", response.status);
+  }
+  return (payload as ApiEnvelope<T>).data;
+}
+
+export async function checkApiHealth(): Promise<boolean> {
+  const result = await request<{ status: string; database: string }>("/health");
+  return result.status === "ok" && result.database === "ok";
+}
+
+export async function createArtifact(input: {
+  source_code: string;
+  language: string;
+  authorship_type: ApiAuthorshipType;
+  human_author?: string | null;
+  ai_model?: string | null;
+}): Promise<{ id: string; passport_id: string }> {
+  return request("/api/artifacts", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function listArtifacts(limit = 50): Promise<{
+  items: ApiArtifact[];
+  total: number;
+  limit: number;
+  offset: number;
+}> {
+  return request(`/api/artifacts?limit=${limit}&offset=0`);
+}
+
+export async function getPassport(passportId: string): Promise<ApiPassport> {
+  return request(`/api/passports/${encodeURIComponent(passportId)}`);
+}

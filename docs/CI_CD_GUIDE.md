@@ -115,6 +115,7 @@ Check names are set in the workflow job `name` fields above; select the exact na
 
 - **Backend import errors**: run tests from the repository root with `PYTHONPATH=backend`; the backend has its own `app` package and tests use an in-memory SQLite database.
 - **Dependency audit failures**: update the appropriate root or backend manifest, regenerate `requirements-ci.lock` as documented above, and verify that the locked environment is free of the reported advisory before opening a PR.
+- **Vulnerable runner tooling**: the development manifest requires `setuptools>=84.1` because the hosted Python image may contain an older setuptools release; the hash-locked install upgrades that copy before `pip-audit` scans the environment. Do not lower the floor without re-running the audit against the runner image.
 - **Frontend audit**: the high/critical npm gate passes with the PostCSS security override. The current lockfile still reports five moderate advisories in the legacy ESLint/rimraf/glob development-tool chain; review those reports and schedule compatible upgrades rather than using a breaking `--force` update without testing.
 - **Bandit failure**: inspect the uploaded JSON report or rerun Bandit with a lower severity threshold to see informational findings. Add narrowly scoped suppressions only with an explanation when a finding is demonstrably safe.
 - **Gitleaks/CodeQL failures**: handle actual credential exposure or security findings before merge; avoid printing secret values in CI logs.

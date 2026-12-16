@@ -186,7 +186,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   frontend:
-    name: Frontend TypeScript and dependency audit
+    name: Frontend quality, build, and dependency audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -204,10 +204,18 @@ jobs:
         working-directory: frontend
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint
+
       - name: Type-check frontend
         working-directory: frontend
         run: ./node_modules/.bin/tsc --noEmit
 
+      - name: Build frontend for production
+        working-directory: frontend
+        run: npm run build
+
       - name: Audit frontend dependencies
         working-directory: frontend
-        run: npm audit --audit-level=high
+        run: npm audit

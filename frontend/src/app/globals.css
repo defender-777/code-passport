@@ -26,7 +26,7 @@
 
 @layer components {
   .btn {
-    @apply px-4 py-2 rounded font-medium transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-dark-bg;
+    @apply rounded px-4 py-2 font-medium transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-dark-bg;
   }
 
   .btn-primary {
@@ -34,7 +34,7 @@
   }
 
   .btn-secondary {
-    @apply btn bg-dark-card border border-dark-border text-gray-100 hover:bg-dark-border focus:ring-primary;
+    @apply btn border border-dark-border bg-dark-card text-gray-100 hover:bg-dark-border focus:ring-primary;
   }
 
   .btn-accent {
@@ -42,15 +42,15 @@
   }
 
   .card {
-    @apply bg-dark-card border border-dark-border rounded-lg p-6;
+    @apply rounded-lg border border-dark-border bg-dark-card p-6;
   }
 
   .input {
-    @apply w-full px-4 py-2 bg-dark-bg border border-dark-border rounded text-gray-100 placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent;
+    @apply w-full rounded border border-dark-border bg-dark-bg px-4 py-2 text-gray-100 placeholder-gray-500 focus:border-transparent focus:outline-none focus:ring-2 focus:ring-primary;
   }
 
   .select {
-    @apply input appearance-none cursor-pointer;
+    @apply input cursor-pointer appearance-none;
   }
 
   .textarea {
@@ -58,12 +58,10 @@
   }
 }
 
-/* Smooth scrolling */
 html {
   scroll-behavior: smooth;
 }
 
-/* Scrollbar styling */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -74,10 +72,21 @@ html {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 217, 255, 0.5);
   border-radius: 4px;
+  background: rgba(0, 217, 255, 0.5);
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 217, 255, 0.8);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -26,13 +26,19 @@ def _b64encode(value: bytes) -> str:
 
 
 def _b64decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    padding = "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value + padding)
 
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
-    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS)
-    return f"pbkdf2_sha256\u0024{_PASSWORD_ITERATIONS}\u0024{_b64encode(salt)}\u0024{_b64encode(derived)}"
+    derived = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS
+    )
+    return (
+        f"pbkdf2_sha256\u0024{_PASSWORD_ITERATIONS}"
+        f"\u0024{_b64encode(salt)}\u0024{_b64encode(derived)}"
+    )
 
 
 def verify_password(password: str, encoded: str) -> bool:
@@ -41,7 +47,10 @@ def verify_password(password: str, encoded: str) -> bool:
         if algorithm != "pbkdf2_sha256":
             return False
         actual = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), _b64decode(salt), int(iterations)
+            "sha256",
+            password.encode("utf-8"),
+            _b64decode(salt),
+            int(iterations),
         )
         return hmac.compare_digest(actual, _b64decode(expected))
     except (ValueError, TypeError):
@@ -55,11 +64,19 @@ def create_access_token(user: User) -> str:
     payload = {
         "sub": str(user.id),
         "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
+        "exp": int(
+            (now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()
+        ),
         "iss": "code-passport-api",
     }
-    signing_input = f"{_b64encode(json.dumps(header, separators=(',', ':')).encode())}.{_b64encode(json.dumps(payload, separators=(',', ':')).encode())}"
-    signature = hmac.new(settings.auth_secret_key.encode(), signing_input.encode(), hashlib.sha256).digest()
+    encoded_header = _b64encode(json.dumps(header, separators=(",", ":")).encode())
+    encoded_payload = _b64encode(json.dumps(payload, separators=(",", ":")).encode())
+    signing_input = f"{encoded_header}.{encoded_payload}"
+    signature = hmac.new(
+        settings.auth_secret_key.encode(),
+        signing_input.encode(),
+        hashlib.sha256,
+    ).digest()
     return f"{signing_input}.{_b64encode(signature)}"
 
 
@@ -68,9 +85,14 @@ def _decode_access_token(token: str) -> UUID:
     try:
         encoded_header, encoded_payload, encoded_signature = token.split(".")
         signing_input = f"{encoded_header}.{encoded_payload}"
-        expected = hmac.new(settings.auth_secret_key.encode(), signing_input.encode(), hashlib.sha256).digest()
+        expected = hmac.new(
+            settings.auth_secret_key.encode(),
+            signing_input.encode(),
+            hashlib.sha256,
+        ).digest()
         if not hmac.compare_digest(expected, _b64decode(encoded_signature)):
             raise ValueError("Invalid signature")
+
         header = json.loads(_b64decode(encoded_header))
         payload = json.loads(_b64decode(encoded_payload))
         now = int(datetime.now(timezone.utc).timestamp())
@@ -84,7 +106,9 @@ def _decode_access_token(token: str) -> UUID:
 
 
 def get_current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(bearer_scheme)
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> User:
     unauthorized = HTTPException(
@@ -98,6 +122,7 @@ def get_current_user(
         user_id = _decode_access_token(credentials.credentials)
     except ValueError:
         raise unauthorized from None
+
     user = db.get(User, user_id)
     if user is None or not user.is_active:
         raise unauthorized
@@ -105,8 +130,14 @@ def get_current_user(
 
 
 def require_roles(*roles: str):
-    def role_dependency(user: Annotated[User, Depends(get_current_user)]) -> User:
+    def role_dependency(
+        user: Annotated[User, Depends(get_current_user)],
+    ) -> User:
         if user.role not in roles:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
         return user
+
     return role_dependency

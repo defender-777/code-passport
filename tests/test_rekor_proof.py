@@ -19,16 +19,16 @@ def _fixture():
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     ).decode()
-    raw_public = private.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
+    der_public = private.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     entry = b'{"kind":"dsse","spec":{}}'
     root = hashlib.sha256(b"\x00" + entry).digest()
     origin = "rekor.example.test"
     note = f"{origin}\n1\n{base64.b64encode(root).decode()}\n"
-    signature = hashlib.sha256(raw_public).digest()[:4] + private.sign(note.encode())
-    checkpoint = note + "\n- " + origin + " " + base64.b64encode(signature).decode() + "\n"
+    signature = hashlib.sha256(der_public).digest()[:4] + private.sign(note.encode())
+    checkpoint = note + "\n— " + origin + " " + base64.b64encode(signature).decode() + "\n"
     proof = {
         "logIndex": 0,
         "treeSize": 1,

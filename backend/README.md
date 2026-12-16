@@ -20,7 +20,7 @@ The development database defaults to SQLite. Use a persistent database URL for d
 - `POST /api/auth/register`: public self-registration; always creates a standard `user`. Role assignment is not accepted.
 - `POST /api/auth/login`: verifies the password hash and returns a short-lived JWT access token.
 - Send the token as `Authorization: Bearer <access_token>`.
-- Passwords are hashed with Argon2 via pwdlib. JWTs use HS256, an issuer claim, and a 30-minute default expiry.
+- Passwords are hashed with PBKDF2-HMAC-SHA256 using 600,000 iterations and a unique random salt. JWTs use HS256, an issuer claim, and a 30-minute default expiry.
 - Roles: `user`, `reviewer`, `admin`. Role authorization is resolved from the database on every request; a role claim in a token cannot grant privileges.
 - Provision reviewer/admin accounts only from a trusted shell: `python -m app.security_cli --email reviewer@example.com --username reviewer --role reviewer`. The password is prompted securely and is not accepted as a command-line argument.
 

@@ -110,7 +110,7 @@ class Ed25519RekorProvenanceService:
                             verified = True
                         except (RekorProofError, ValueError, TypeError):
                             verified = False
-                    rekor_data["inclusion_proof"] = inclusion
+                    rekor_data["inclusion_proof"] = proof if isinstance(inclusion, dict) else None
                     rekor_data["verified"] = verified
             return AttestationResult(
                 predicate_type=statement.get("predicateType", PREDICATE_TYPE),

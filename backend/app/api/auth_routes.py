@@ -17,17 +17,24 @@ router = APIRouter(prefix="/api/auth", tags=["authentication"])
 DbSession = Annotated[Session, Depends(get_db)]
 
 
-@router.post("/register", response_model=ApiResponse[UserRead], status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=ApiResponse[UserRead],
+    status_code=status.HTTP_201_CREATED,
+)
 def register(payload: RegisterRequest, db: DbSession) -> ApiResponse[UserRead]:
     normalized_email = str(payload.email).lower()
     existing = db.scalar(
-        select(User).where(or_(User.email == normalized_email, User.username == payload.username))
+        select(User).where(
+            or_(User.email == normalized_email, User.username == payload.username)
+        )
     )
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email or username is already registered",
         )
+
     user = User(
         email=normalized_email,
         username=payload.username,
@@ -50,7 +57,8 @@ def register(payload: RegisterRequest, db: DbSession) -> ApiResponse[UserRead]:
 
 @router.post("/login", response_model=ApiResponse[AuthToken])
 def login(payload: LoginRequest, db: DbSession) -> ApiResponse[AuthToken]:
-    user = db.scalar(select(User).where(User.email == str(payload.email).lower()))
+    normalized_email = str(payload.email).lower()
+    user = db.scalar(select(User).where(User.email == normalized_email))
     if (
         user is None
         or not user.is_active
@@ -62,9 +70,11 @@ def login(payload: LoginRequest, db: DbSession) -> ApiResponse[AuthToken]:
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    token = create_access_token(user)
     return ApiResponse(
         data=AuthToken(
-            access_token=create_access_token(user),
+            access_token=token,
             expires_in=get_settings().access_token_expire_minutes * 60,
         )
     )

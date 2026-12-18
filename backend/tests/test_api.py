@@ -116,3 +116,41 @@ def test_invalid_artifact_input_has_standard_error_shape(client):
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_provenance_analysis_never_guesses_from_source_style(client):
+    response = client.post(
+        "/api/provenance/analyze",
+        json={"source_code": "def calculate_total(items):\n    return sum(items)"},
+    )
+    assert response.status_code == 200
+    result = response.json()["data"]
+    assert result["attribution"] == "inconclusive"
+    assert result["confidence"] == 0.0
+    assert result["basis"] == "no_server_verified_origin_evidence"
+    assert len(result["content_hash"]) == 64
+    assert result["limitations"]
+
+
+def test_client_supplied_verified_claim_is_not_trusted(client):
+    response = client.post(
+        "/api/provenance/analyze",
+        json={
+            "source_code": "print('hello')",
+            "evidence": [{"kind": "ai_generation", "verified": True}],
+        },
+    )
+    assert response.status_code == 200
+    evidence = response.json()["data"]["evidence"]
+    assert evidence[0]["status"] == "unverified"
+
+
+def test_artifact_creation_defaults_to_inconclusive_attribution(client):
+    response = client.post(
+        "/api/artifacts",
+        json={"source_code": "print('unknown origin')", "language": "python"},
+    )
+    assert response.status_code == 201
+    artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()["data"]
+    assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["approval_status"] == "pending"

@@ -10,7 +10,9 @@ import hashlib
 from typing import Any
 
 
-def analyze_provenance(source_code: str, evidence: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def analyze_provenance(
+    source_code: str, evidence: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     if not source_code.strip():
         raise ValueError("source_code must not be blank")
     # Client-provided evidence is metadata only; never trust a client-supplied

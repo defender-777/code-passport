@@ -1,6 +1,6 @@
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
 
-export type ApiAuthorshipType = "human_only" | "ai_assisted" | "ai_autonomous";
+export type ApiAuthorshipType = "human_only" | "ai_assisted" | "ai_autonomous" | "inconclusive";
 export type ApprovalStatus = "not_required" | "pending" | "approved" | "rejected";
 export type RiskClass = "low" | "medium" | "high";
 

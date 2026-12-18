@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import get_db
-from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
+from app.models import ArtifactApprovalStatus, Attestation, AuthorshipType, CodeArtifact
 from app.schemas import (
     ApiResponse,
     ArtifactCreate,
@@ -46,7 +46,8 @@ def analyze_artifact_provenance(
     status_code=status.HTTP_201_CREATED,
 )
 def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
-    assessment = RiskAssessmentService().assess(payload.authorship_type)
+    # Client declarations are not provenance evidence. Require review until trusted origin evidence is verified.
+    assessment = RiskAssessmentService().assess(AuthorshipType.INCONCLUSIVE)
     artifact = CodeArtifact(
         source_code=payload.source_code,
         language=payload.language,

@@ -51,7 +51,7 @@ def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[Artif
     artifact = CodeArtifact(
         source_code=payload.source_code,
         language=payload.language,
-        authorship_type=payload.authorship_type.value,
+        authorship_type=AuthorshipType.INCONCLUSIVE.value,
         human_author=payload.human_author,
         ai_model=payload.ai_model,
         prompt_hash=payload.prompt_hash,

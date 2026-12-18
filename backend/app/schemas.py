@@ -122,6 +122,8 @@ class GenerationResultRead(BaseModel):
     source_code: str
     language: str
     ai_model: str | None
+    prompt_hash: str
+    content_hash: str
 
 
 class HealthRead(BaseModel):

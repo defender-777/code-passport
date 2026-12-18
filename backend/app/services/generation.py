@@ -96,5 +96,7 @@ class OpenRouterGenerationService:
             language=request.language,
             ai_model=str(returned_model),
             prompt_hash=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
-            content_hash=hashlib.sha256(source_code.strip().encode("utf-8")).hexdigest(),
+            content_hash=hashlib.sha256(
+                source_code.strip().encode("utf-8")
+            ).hexdigest(),
         )

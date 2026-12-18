@@ -21,7 +21,9 @@ from app.services.generation import (
 )
 from app.services.provenance import ProvenanceService, UnconfiguredProvenanceService
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -49,8 +51,12 @@ def create_app(
         if settings.openrouter_api_key
         else UnconfiguredGenerationService()
     )
-    application.state.generation_service = generation_service or configured_generation_service
-    application.state.provenance_service = provenance_service or UnconfiguredProvenanceService()
+    application.state.generation_service = (
+        generation_service or configured_generation_service
+    )
+    application.state.provenance_service = (
+        provenance_service or UnconfiguredProvenanceService()
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
@@ -67,7 +73,9 @@ def create_app(
             db.execute(text("SELECT 1"))
         except SQLAlchemyError as exc:
             logger.exception("Database health check failed", exc_info=exc)
-            raise StarletteHTTPException(status_code=503, detail="Database unavailable") from exc
+            raise StarletteHTTPException(
+                status_code=503, detail="Database unavailable"
+            ) from exc
         return ApiResponse(data=HealthRead(status="ok", database="ok"))
 
     return application

@@ -19,7 +19,7 @@ class ApiResponse(BaseModel, Generic[T]):
 class ArtifactCreate(BaseModel):
     source_code: str = Field(min_length=1)
     language: str = Field(min_length=1, max_length=80)
-    authorship_type: AuthorshipType
+    authorship_type: AuthorshipType = AuthorshipType.INCONCLUSIVE
     human_author: str | None = Field(default=None, max_length=255)
     ai_model: str | None = Field(default=None, max_length=255)
     prompt: str | None = None

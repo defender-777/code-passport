@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Annotated
+import asyncio
+import base64
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import get_settings
 from app.db import get_db
 from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
 from app.schemas import (
@@ -23,6 +26,9 @@ from app.schemas import (
 )
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
+from crypto.offline import verify_offline_passport
+from crypto.rekor import RekorClient
+from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
@@ -34,7 +40,9 @@ DbSession = Annotated[Session, Depends(get_db)]
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
 )
-def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
+def create_artifact(
+    payload: ArtifactCreate, db: DbSession
+) -> ApiResponse[ArtifactCreated]:
     assessment = RiskAssessmentService().assess(payload.authorship_type)
     artifact = CodeArtifact(
         source_code=payload.source_code,
@@ -50,7 +58,9 @@ def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[Artif
     db.add(artifact)
     db.commit()
     db.refresh(artifact)
-    return ApiResponse(data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id))
+    return ApiResponse(
+        data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id)
+    )
 
 
 @router.get("/api/artifacts", response_model=ApiResponse[ArtifactList])
@@ -66,14 +76,18 @@ def list_artifacts(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
+    return ApiResponse(
+        data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset)
+    )
 
 
 @router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])
 def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     return ApiResponse(data=artifact)
 
 
@@ -109,7 +123,9 @@ async def attest_artifact(
         .where(CodeArtifact.id == artifact_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status in {
         ArtifactApprovalStatus.PENDING.value,
         ArtifactApprovalStatus.REJECTED.value,
@@ -127,14 +143,22 @@ async def attest_artifact(
     try:
         result = await service.create_attestation(artifact)
     except ProvenanceUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     attestation = Attestation(
         artifact_id=artifact.id,
         predicate_type=result.predicate_type,
         statement=result.statement,
         dsse_envelope=result.dsse_envelope,
         signature=result.signature,
+        rekor_uuid=result.rekor_uuid,
         rekor_log_index=result.rekor_log_index,
+        rekor_integrated_time=result.rekor_integrated_time,
+        rekor_log_id=result.rekor_log_id,
+        rekor_entry_url=result.rekor_entry_url,
+        rekor_inclusion_proof=result.rekor_inclusion_proof,
+        rekor_verified=result.rekor_verified,
     )
     db.add(attestation)
     db.commit()
@@ -150,7 +174,9 @@ def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
         .where(CodeArtifact.passport_id == passport_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found"
+        )
     return ApiResponse(
         data=PassportRead(
             passport_id=artifact.passport_id,
@@ -172,7 +198,9 @@ async def generate_code(
     try:
         result = await service.generate(payload)
     except GenerationUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return ApiResponse(data=GenerationResultRead.model_validate(result))
 
 
@@ -183,7 +211,9 @@ def _set_approval(
 ) -> ApiResponse[ApprovalResult]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -193,3 +223,148 @@ def _set_approval(
     db.commit()
     db.refresh(artifact)
     return ApiResponse(data=ApprovalResult(artifact=artifact))
+
+
+@router.get("/api/passports/{passport_id}/bundle")
+def export_passport_bundle(passport_id: str, db: DbSession) -> dict[str, Any]:
+    """Export a portable JSON bundle; embedded keys are informational only."""
+    artifact = db.scalar(
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.passport_id == passport_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Passport not found")
+    if not artifact.attestations:
+        raise HTTPException(
+            status_code=404, detail="Passport has no signed attestation"
+        )
+    attestation = artifact.attestations[0]
+    return {
+        "schema_version": "code-passport.bundle.v1",
+        "passport_id": artifact.passport_id,
+        "artifact": {
+            "language": artifact.language,
+            "authorship_type": artifact.authorship_type,
+            "content_hash": artifact.content_hash,
+            "source_code": artifact.source_code,
+            "created_at": artifact.created_at.isoformat()
+            if artifact.created_at
+            else None,
+        },
+        "attestation": {
+            "predicate_type": attestation.predicate_type,
+            "statement": attestation.statement,
+            "dsse_envelope": attestation.dsse_envelope,
+            "rekor": {
+                "uuid": attestation.rekor_uuid,
+                "log_index": attestation.rekor_log_index,
+                "integrated_time": attestation.rekor_integrated_time,
+                "log_id": attestation.rekor_log_id,
+                "entry_url": attestation.rekor_entry_url,
+                "inclusion_proof": attestation.rekor_inclusion_proof,
+                "verified_at_creation": attestation.rekor_verified,
+            },
+        },
+    }
+
+
+@router.post("/api/passports/verify")
+def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
+    """Verify an imported bundle offline with caller-supplied trust anchors."""
+    bundle = payload.get("bundle")
+    trusted_key = payload.get("trusted_public_key_pem")
+    if not isinstance(bundle, dict) or not isinstance(trusted_key, (str, bytes)):
+        raise HTTPException(
+            status_code=422, detail="bundle and trusted_public_key_pem are required"
+        )
+    artifact = bundle.get("artifact") or {}
+    attestation = bundle.get("attestation") or {}
+    result = verify_offline_passport(
+        {
+            "dsse_envelope": attestation.get("dsse_envelope"),
+            "rekor": (attestation.get("rekor") or {}),
+        },
+        trusted_public_key_pem=trusted_key,
+        source_code=artifact.get("source_code"),
+        trusted_rekor_public_key_pem=payload.get("trusted_rekor_public_key_pem"),
+        expected_rekor_origin=payload.get("expected_rekor_origin"),
+    )
+    return {"data": result}
+
+
+@router.get("/api/passports/{passport_id}/rekor/verify")
+async def retrieve_and_verify_rekor_evidence(
+    passport_id: str, db: DbSession
+) -> dict[str, Any]:
+    """Retrieve a stored Rekor entry and validate its signed checkpoint and inclusion path."""
+    artifact = db.scalar(
+        select(CodeArtifact)
+        .options(selectinload(CodeArtifact.attestations))
+        .where(CodeArtifact.passport_id == passport_id)
+    )
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Passport not found")
+    if not artifact.attestations or not artifact.attestations[0].rekor_uuid:
+        raise HTTPException(status_code=404, detail="Passport has no Rekor entry")
+    settings = get_settings()
+    if not settings.rekor_public_key:
+        raise HTTPException(
+            status_code=503, detail="REKOR_PUBLIC_KEY trust anchor is not configured"
+        )
+    attestation = artifact.attestations[0]
+    client = RekorClient(base_url=settings.rekor_url, enabled=True)
+    fetched = await asyncio.to_thread(client.get_entry, attestation.rekor_uuid)
+    if not fetched.get("ok"):
+        raise HTTPException(
+            status_code=502, detail=fetched.get("error", "Rekor retrieval failed")
+        )
+    raw = fetched.get("raw") or {}
+    verification = raw.get("verification") or {}
+    inclusion = verification.get("inclusionProof")
+    encoded_body = raw.get("body")
+    if not isinstance(inclusion, dict) or not isinstance(encoded_body, str):
+        raise HTTPException(
+            status_code=502, detail="Rekor response lacks inclusion evidence"
+        )
+    proof = {
+        "logIndex": inclusion.get("logIndex"),
+        "treeSize": inclusion.get("treeSize"),
+        "rootHash": inclusion.get("rootHash"),
+        "hashes": inclusion.get("hashes", []),
+        "checkpoint": inclusion.get("checkpoint"),
+        "canonicalized_entry_b64": encoded_body,
+    }
+    try:
+        canonicalized = base64.b64decode(encoded_body, validate=True)
+        verified = verify_rekor_inclusion(
+            canonicalized_entry=canonicalized,
+            inclusion_proof=proof,
+            trusted_log_public_key_pem=settings.rekor_public_key,
+            expected_origin=settings.rekor_origin,
+        )
+    except (RekorProofError, ValueError, TypeError) as exc:
+        attestation.rekor_verified = False
+        attestation.rekor_inclusion_proof = proof
+        db.commit()
+        return {
+            "data": {
+                "valid": False,
+                "error": str(exc),
+                "uuid": attestation.rekor_uuid,
+            }
+        }
+    attestation.rekor_inclusion_proof = proof
+    attestation.rekor_verified = True
+    db.commit()
+    return {
+        "data": {
+            "valid": True,
+            "uuid": attestation.rekor_uuid,
+            "log_index": fetched.get("log_index"),
+            "integrated_time": fetched.get("integrated_time"),
+            "log_id": fetched.get("log_id"),
+            "entry_url": fetched.get("entry_url"),
+            "inclusion": verified,
+        }
+    }

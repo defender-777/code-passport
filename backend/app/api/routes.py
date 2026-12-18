@@ -294,7 +294,9 @@ def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/api/passports/{passport_id}/rekor/verify")
-async def retrieve_and_verify_rekor_evidence(passport_id: str, db: DbSession) -> dict[str, Any]:
+async def retrieve_and_verify_rekor_evidence(
+    passport_id: str, db: DbSession
+) -> dict[str, Any]:
     """Retrieve a stored Rekor entry and validate its signed checkpoint and inclusion path."""
     artifact = db.scalar(
         select(CodeArtifact)
@@ -307,18 +309,24 @@ async def retrieve_and_verify_rekor_evidence(passport_id: str, db: DbSession) ->
         raise HTTPException(status_code=404, detail="Passport has no Rekor entry")
     settings = get_settings()
     if not settings.rekor_public_key:
-        raise HTTPException(status_code=503, detail="REKOR_PUBLIC_KEY trust anchor is not configured")
+        raise HTTPException(
+            status_code=503, detail="REKOR_PUBLIC_KEY trust anchor is not configured"
+        )
     attestation = artifact.attestations[0]
     client = RekorClient(base_url=settings.rekor_url, enabled=True)
     fetched = await asyncio.to_thread(client.get_entry, attestation.rekor_uuid)
     if not fetched.get("ok"):
-        raise HTTPException(status_code=502, detail=fetched.get("error", "Rekor retrieval failed"))
+        raise HTTPException(
+            status_code=502, detail=fetched.get("error", "Rekor retrieval failed")
+        )
     raw = fetched.get("raw") or {}
     verification = raw.get("verification") or {}
     inclusion = verification.get("inclusionProof")
     encoded_body = raw.get("body")
     if not isinstance(inclusion, dict) or not isinstance(encoded_body, str):
-        raise HTTPException(status_code=502, detail="Rekor response lacks inclusion evidence")
+        raise HTTPException(
+            status_code=502, detail="Rekor response lacks inclusion evidence"
+        )
     proof = {
         "logIndex": inclusion.get("logIndex"),
         "treeSize": inclusion.get("treeSize"),
@@ -339,7 +347,13 @@ async def retrieve_and_verify_rekor_evidence(passport_id: str, db: DbSession) ->
         attestation.rekor_verified = False
         attestation.rekor_inclusion_proof = proof
         db.commit()
-        return {"data": {"valid": False, "error": str(exc), "uuid": attestation.rekor_uuid}}
+        return {
+            "data": {
+                "valid": False,
+                "error": str(exc),
+                "uuid": attestation.rekor_uuid,
+            }
+        }
     attestation.rekor_inclusion_proof = proof
     attestation.rekor_verified = True
     db.commit()

@@ -50,7 +50,7 @@ def test_artifact_lifecycle_and_passport(client):
     assert listing.json()["data"]["items"][0]["id"] == ids["id"]
 
 
-def test_human_only_needs_no_approval(client):
+def test_client_human_only_claim_is_not_accepted_as_proof(client):
     response = client.post(
         "/api/artifacts",
         json={
@@ -63,8 +63,9 @@ def test_human_only_needs_no_approval(client):
     artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()[
         "data"
     ]
-    assert artifact["risk_class"] == "low"
-    assert artifact["approval_status"] == "not_required"
+    assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["risk_class"] == "medium"
+    assert artifact["approval_status"] == "pending"
 
 
 def test_generation_is_explicitly_unavailable_until_integrated(client):

@@ -4,6 +4,7 @@ Source style is not reliable proof of authorship. Until a trusted generation
 receipt or repository/IDE attestation is verified server-side, attribution is
 intentionally inconclusive rather than guessed.
 """
+
 from __future__ import annotations
 
 import hashlib

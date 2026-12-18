@@ -27,6 +27,7 @@ def client():
 
     application = create_app()
     application.dependency_overrides[get_db] = override_get_db
+    application.state.test_session = TestingSessionLocal
     with TestClient(application) as test_client:
         yield test_client
     Base.metadata.drop_all(test_engine)

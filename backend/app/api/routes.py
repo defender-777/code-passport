@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import get_db
-from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
+from app.models import ArtifactApprovalStatus, Attestation, AuthorshipType, CodeArtifact
 from app.schemas import (
     ApiResponse,
     ArtifactCreate,
@@ -20,7 +20,10 @@ from app.schemas import (
     GenerationRequest,
     GenerationResultRead,
     PassportRead,
+    ProvenanceAnalyzeRequest,
+    ProvenanceAnalyzeResult,
 )
+from app.services.attribution import analyze_provenance
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from app.services.risk import RiskAssessmentService
@@ -30,16 +33,29 @@ DbSession = Annotated[Session, Depends(get_db)]
 
 
 @router.post(
+    "/api/provenance/analyze", response_model=ApiResponse[ProvenanceAnalyzeResult]
+)
+def analyze_artifact_provenance(
+    payload: ProvenanceAnalyzeRequest,
+) -> ApiResponse[ProvenanceAnalyzeResult]:
+    result = analyze_provenance(payload.source_code, payload.evidence)
+    return ApiResponse(data=ProvenanceAnalyzeResult.model_validate(result))
+
+
+@router.post(
     "/api/artifacts",
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
 )
-def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
-    assessment = RiskAssessmentService().assess(payload.authorship_type)
+def create_artifact(
+    payload: ArtifactCreate, db: DbSession
+) -> ApiResponse[ArtifactCreated]:
+    # Client declarations are not provenance evidence. Require review until trusted origin evidence is verified.
+    assessment = RiskAssessmentService().assess(AuthorshipType.INCONCLUSIVE)
     artifact = CodeArtifact(
         source_code=payload.source_code,
         language=payload.language,
-        authorship_type=payload.authorship_type.value,
+        authorship_type=AuthorshipType.INCONCLUSIVE.value,
         human_author=payload.human_author,
         ai_model=payload.ai_model,
         prompt_hash=payload.prompt_hash,
@@ -50,7 +66,9 @@ def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[Artif
     db.add(artifact)
     db.commit()
     db.refresh(artifact)
-    return ApiResponse(data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id))
+    return ApiResponse(
+        data=ArtifactCreated(id=artifact.id, passport_id=artifact.passport_id)
+    )
 
 
 @router.get("/api/artifacts", response_model=ApiResponse[ArtifactList])
@@ -66,14 +84,18 @@ def list_artifacts(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
+    return ApiResponse(
+        data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset)
+    )
 
 
 @router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])
 def get_artifact(artifact_id: UUID, db: DbSession) -> ApiResponse[ArtifactRead]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     return ApiResponse(data=artifact)
 
 
@@ -109,7 +131,9 @@ async def attest_artifact(
         .where(CodeArtifact.id == artifact_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status in {
         ArtifactApprovalStatus.PENDING.value,
         ArtifactApprovalStatus.REJECTED.value,
@@ -127,7 +151,9 @@ async def attest_artifact(
     try:
         result = await service.create_attestation(artifact)
     except ProvenanceUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     attestation = Attestation(
         artifact_id=artifact.id,
         predicate_type=result.predicate_type,
@@ -150,7 +176,9 @@ def get_passport(passport_id: str, db: DbSession) -> ApiResponse[PassportRead]:
         .where(CodeArtifact.passport_id == passport_id)
     )
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found"
+        )
     return ApiResponse(
         data=PassportRead(
             passport_id=artifact.passport_id,
@@ -172,7 +200,9 @@ async def generate_code(
     try:
         result = await service.generate(payload)
     except GenerationUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return ApiResponse(data=GenerationResultRead.model_validate(result))
 
 
@@ -183,7 +213,9 @@ def _set_approval(
 ) -> ApiResponse[ApprovalResult]:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
     if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

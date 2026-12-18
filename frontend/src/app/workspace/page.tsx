@@ -1,543 +1,265 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { AlertCircle, ArrowRight, Copy, ShieldCheck, Zap } from "lucide-react";
 import Navigation from "@/components/Navigation";
-import { createArtifact, getPassport, type ApiPassport } from "@/lib/api";
 import {
-  AUTHORSHIP_OPTIONS,
-  DEMO_CODE_TEMPLATES,
-  DEMO_MODELS,
-  type AuthorshipType,
-} from "@/data/demoData";
+  analyzeProvenance,
+  createArtifact,
+  generateCode,
+  getPassport,
+  type ApiPassport,
+} from "@/lib/api";
 
-type WorkflowStep = "authorship" | "code" | "output" | "approval" | "passport";
-type ApprovalAction = "approve" | "reject";
+type Stage = "create" | "review" | "passport";
+type Mode = "generate" | "import";
 
-const workflowSteps: readonly { readonly id: WorkflowStep; readonly label: string }[] = [
-  { id: "authorship", label: "Authorship" },
-  { id: "code", label: "Code" },
-  { id: "output", label: "Output" },
-  { id: "approval", label: "Approval" },
-  { id: "passport", label: "Preview" },
-];
+const MODELS = [
+  { id: "openai/gpt-4o-mini", name: "GPT-4o mini" },
+  { id: "openai/gpt-4o", name: "GPT-4o" },
+  { id: "anthropic/claude-3.5-sonnet", name: "Claude 3.5 Sonnet" },
+  { id: "google/gemini-2.0-flash-001", name: "Gemini 2.0 Flash" },
+  { id: "meta-llama/llama-3.3-70b-instruct", name: "Llama 3.3 70B" },
+  { id: "x-ai/grok-2", name: "Grok 2" },
+] as const;
 
-const getAuthorDisplayName = (authorship: AuthorshipType | null): string => {
-  if (authorship === "ai-autonomous") return "Declared AI-autonomous (demo)";
-  if (authorship === "ai-assisted") return "Declared AI-assisted (demo)";
-  return "Declared human-only (demo)";
-};
-
-const getStepProgressClassName = (index: number, currentStepIndex: number): string => {
-  if (index === currentStepIndex) return "bg-primary";
-  if (index < currentStepIndex) return "bg-success";
-  return "bg-dark-border";
-};
+const LANGUAGES = ["python", "javascript", "typescript", "java", "c", "cpp", "sql", "go", "rust", "text"];
 
 export default function Workspace() {
-  const [step, setStep] = useState<WorkflowStep>("authorship");
-  const [authorship, setAuthorship] = useState<AuthorshipType | null>(null);
+  const [stage, setStage] = useState<Stage>("create");
+  const [mode, setMode] = useState<Mode>("generate");
   const [prompt, setPrompt] = useState("");
   const [code, setCode] = useState("");
-  const [language, setLanguage] = useState("text");
-  const [model, setModel] = useState(DEMO_MODELS[0].id);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [generatedCode, setGeneratedCode] = useState("");
-  const [qualityConfirmed, setQualityConfirmed] = useState(false);
-  const [demoAcknowledged, setDemoAcknowledged] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [copyMessage, setCopyMessage] = useState<string | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
-  const [savedPassport, setSavedPassport] = useState<ApiPassport | null>(null);
-  const generationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [language, setLanguage] = useState("python");
+  const [model, setModel] = useState<string>(MODELS[0].id);
+  const [isBusy, setIsBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [analysis, setAnalysis] = useState<Awaited<ReturnType<typeof analyzeProvenance>> | null>(null);
+  const [generation, setGeneration] = useState<Awaited<ReturnType<typeof generateCode>> | null>(null);
+  const [passport, setPassport] = useState<ApiPassport | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (generationTimer.current) clearTimeout(generationTimer.current);
-    };
-  }, []);
-
-  const selectedModel = DEMO_MODELS.find((item) => item.id === model);
-  const modelDisplayName = selectedModel?.name ?? "Sample template";
-  const authorDisplayName = getAuthorDisplayName(authorship);
-
-  const handleGenerateSample = (): void => {
-    if (!prompt.trim()) {
-      setErrorMessage("Enter a demo note before continuing.");
-      return;
-    }
-    if (generationTimer.current) return;
-
-    setErrorMessage(null);
-    setCopyMessage(null);
-    setIsGenerating(true);
-    generationTimer.current = setTimeout(() => {
-      const template = DEMO_CODE_TEMPLATES[model];
-      generationTimer.current = null;
-      setIsGenerating(false);
-
-      if (!template) {
-        setErrorMessage("The selected sample template is unavailable. Choose another template and retry.");
-        return;
+  const runCreate = async (): Promise<void> => {
+    setError(null);
+    setNotice(null);
+    setIsBusy(true);
+    try {
+      let source = code;
+      if (mode === "generate") {
+        if (!prompt.trim()) throw new Error("Enter a prompt before generating code.");
+        const result = await generateCode({ prompt, language, ai_model: model });
+        setGeneration(result);
+        source = result.source_code;
+        setCode(source);
+        setNotice(`Generated by ${result.ai_model ?? model}. Prompt and output hashes were computed by the server.`);
+      } else if (!source.trim()) {
+        throw new Error("Paste source code before running provenance analysis.");
       }
-
-      setGeneratedCode(template);
-      setStep("output");
-    }, 400);
+      const result = await analyzeProvenance(source);
+      setAnalysis(result);
+      setStage("review");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to process this code.");
+    } finally {
+      setIsBusy(false);
+    }
   };
 
-  const handleContinue = (): void => {
-    setErrorMessage(null);
-    setCopyMessage(null);
-
-    if (authorship === "ai-autonomous") {
-      handleGenerateSample();
-      return;
-    }
-
-    if (!code.trim()) {
-      setErrorMessage("Enter code before continuing.");
-      return;
-    }
-
-    setGeneratedCode(code);
-    setStep("output");
-  };
-
-  const handleApprovalAction = async (action: ApprovalAction): Promise<void> => {
-    setErrorMessage(null);
-
-    if (action === "reject") {
-      setQualityConfirmed(false);
-      setDemoAcknowledged(false);
-      setGeneratedCode("");
-      setStep("code");
-      return;
-    }
-
-    if (!qualityConfirmed || !demoAcknowledged || !authorship) {
-      setErrorMessage("Confirm both review statements before submitting the artifact.");
-      return;
-    }
-
-    setIsSaving(true);
+  const savePassport = async (): Promise<void> => {
+    setError(null);
+    setIsBusy(true);
     try {
       const created = await createArtifact({
-        source_code: generatedCode,
+        source_code: code,
         language,
-        authorship_type:
-          authorship === "human"
-            ? "human_only"
-            : authorship === "ai-assisted"
-              ? "ai_assisted"
-              : "ai_autonomous",
-        human_author: null,
-        // The autonomous option currently uses a local sample template, not an AI provider.
-        ai_model: null,
+        authorship_type: "inconclusive",
+        ai_model: generation?.ai_model ?? null,
+        prompt: mode === "generate" ? prompt : null,
       });
-      const passport = await getPassport(created.passport_id);
-      setSavedPassport(passport);
-      setStep("passport");
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Unable to save this artifact.");
+      const record = await getPassport(created.passport_id);
+      setPassport(record);
+      setStage("passport");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to save the passport.");
     } finally {
-      setIsSaving(false);
+      setIsBusy(false);
     }
   };
 
-  const copyToClipboard = async (): Promise<void> => {
-    setCopyMessage(null);
+  const copyCode = async (): Promise<void> => {
     try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error("Clipboard access is not available in this browser.");
-      }
-      await navigator.clipboard.writeText(generatedCode);
-      setCopyMessage("Sample code copied to the clipboard.");
+      await navigator.clipboard.writeText(code);
+      setNotice("Code copied.");
     } catch {
-      setCopyMessage("Clipboard access was unavailable or denied. Select and copy the code manually.");
+      setNotice("Clipboard access is unavailable. Select the code and copy it manually.");
     }
   };
 
-  const inputValue = authorship === "ai-autonomous" ? prompt : code;
-  const inputLabel = authorship === "ai-autonomous" ? "Demo note (not processed)" : "Code sample";
-  const inputHelp =
-    authorship === "ai-autonomous"
-      ? "This note is kept in page state. The selected code is a local sample template; no AI model is called."
-      : "Code is kept in this page until you submit it to the backend for persistent artifact storage.";
-  const inputHasValue = inputValue.trim().length > 0;
-  const continueDisabled = !inputHasValue || isGenerating;
-  const currentStepIndex = workflowSteps.findIndex((item) => item.id === step);
+  const currentStage = stage === "create" ? 0 : stage === "review" ? 1 : 2;
 
   return (
     <main className="min-h-screen bg-dark-bg">
       <Navigation />
-
-      <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
-        <div className="mb-4 rounded-lg border border-warning/30 bg-warning/5 p-4 text-sm text-gray-200" role="note">
-          <strong className="text-warning">Backend-connected prototype:</strong> submitted code is stored by the FastAPI backend and receives a persistent passport ID and SHA-256 content digest. AI generation, authenticated approval, signing, and Rekor publication are not enabled.
-        </div>
-
-        {errorMessage && (
-          <p className="mb-6 flex items-start gap-2 rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200" role="alert">
-            <AlertCircle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
-            {errorMessage}
+      <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+        <header className="mb-10">
+          <div className="mb-3 flex items-center gap-2 text-primary">
+            <Zap aria-hidden="true" className="h-5 w-5" />
+            <span className="text-xs font-semibold uppercase tracking-[0.22em]">Code Passport Workspace</span>
+          </div>
+          <h1 className="mb-3 text-3xl font-bold text-white sm:text-4xl">Create a verifiable code record</h1>
+          <p className="max-w-3xl text-gray-400">
+            Generate code through a configured AI provider or submit existing source. Code Passport hashes the prompt and output, evaluates available provenance evidence, and records the artifact without guessing who wrote it.
           </p>
-        )}
+        </header>
 
-        <nav aria-label="Demo workflow progress" className="mb-12 flex justify-between">
-          {workflowSteps.map((item, index) => (
-            <div className="flex-1 px-1 text-center" key={item.id}>
-              <div
-                aria-current={step === item.id ? "step" : undefined}
-                className={`mb-2 h-1 rounded ${getStepProgressClassName(index, currentStepIndex)}`}
-              />
-              <span className={`text-xs ${step === item.id ? "text-primary" : "text-gray-500"}`}>
-                {item.label}
-              </span>
+        <nav aria-label="Workflow progress" className="mb-10 grid grid-cols-3 gap-3">
+          {["Create", "Review evidence", "Passport"].map((label, index) => (
+            <div key={label} className="min-w-0">
+              <div className={`mb-2 h-1 rounded ${index <= currentStage ? "bg-primary" : "bg-dark-border"}`} />
+              <span className={`text-xs ${index === currentStage ? "text-primary" : "text-gray-500"}`}>{label}</span>
             </div>
           ))}
         </nav>
 
-        {step === "authorship" && (
-          <section aria-labelledby="authorship-title">
-            <h1 className="mb-2" id="authorship-title">Select a Declared Authorship Type</h1>
-            <p className="mb-8 text-gray-400">
-              Choose the authorship type to declare for the backend artifact record. This declaration is user-provided and is not independently verified.
-            </p>
-            <div className="grid gap-6 md:grid-cols-3">
-              {AUTHORSHIP_OPTIONS.map((option) => (
-                <button
-                  aria-pressed={authorship === option.id}
-                  className={`card cursor-pointer border-2 text-center transition-colors ${
-                    authorship === option.id
-                      ? "border-primary bg-primary/5"
-                      : "border-dark-border hover:border-primary/50"
-                  }`}
-                  key={option.id}
-                  onClick={() => {
-                    setAuthorship(option.id);
-                    setErrorMessage(null);
-                    setStep("code");
-                  }}
-                  type="button"
-                >
-                  <span aria-hidden="true" className="mb-4 block text-4xl">{option.icon}</span>
-                  <span className="mb-2 block text-xl font-semibold">{option.title}</span>
-                  <span className="block text-sm text-gray-400">{option.description}</span>
-                </button>
-              ))}
-            </div>
-          </section>
+        {error && (
+          <div role="alert" className="mb-6 flex gap-3 rounded-lg border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-200">
+            <AlertCircle className="h-5 w-5 shrink-0" aria-hidden="true" />{error}
+          </div>
         )}
+        {notice && <p role="status" className="mb-6 rounded-lg border border-primary/30 bg-primary/5 p-3 text-sm text-gray-300">{notice}</p>}
 
-        {step === "code" && authorship && (
-          <section aria-labelledby="code-title">
-            <h1 className="mb-2" id="code-title">
-              {authorship === "ai-autonomous" ? "Explore a Sample Template" : "Submit a Code Sample"}
-            </h1>
-            <p className="mb-6 text-gray-400">
-              {authorship === "ai-autonomous"
-                ? "Choose a display label and enter a note to step through the demo. The note does not affect the template."
-                : "Paste code to review it, then submit it to the backend for persistent storage."}
-            </p>
-
-            {authorship === "ai-autonomous" && (
-              <div className="mb-6 max-w-xl">
-                <label className="mb-3 block text-sm font-medium" htmlFor="sample-template-select">
-                  Sample template label
-                </label>
-                <select
-                  className="select"
-                  disabled={isGenerating}
-                  id="sample-template-select"
-                  onChange={(event) => setModel(event.target.value)}
-                  value={model}
-                >
-                  {DEMO_MODELS.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name} — display label only
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-2 text-xs text-gray-400" id="sample-template-help">
-                  Provider names are illustrative labels; no provider is contacted.
-                </p>
+        {stage === "create" && (
+          <section className="grid gap-6 lg:grid-cols-[minmax(0,1.5fr)_minmax(280px,0.8fr)]">
+            <div className="card">
+              <h2 className="mb-5 text-xl font-semibold text-white">Source configuration</h2>
+              <div className="mb-6 grid grid-cols-2 gap-3">
+                <button type="button" aria-pressed={mode === "generate"} onClick={() => setMode("generate")} className={`rounded-lg border p-4 text-left transition-colors ${mode === "generate" ? "border-primary bg-primary/10" : "border-dark-border"}`}>
+                  <span className="mb-1 block font-semibold text-white">AI generation</span>
+                  <span className="text-xs text-gray-400">Generate through a server-configured provider</span>
+                </button>
+                <button type="button" aria-pressed={mode === "import"} onClick={() => setMode("import")} className={`rounded-lg border p-4 text-left transition-colors ${mode === "import" ? "border-primary bg-primary/10" : "border-dark-border"}`}>
+                  <span className="mb-1 block font-semibold text-white">Existing code</span>
+                  <span className="text-xs text-gray-400">Submit code for evidence analysis</span>
+                </button>
               </div>
-            )}
 
-            <label className="mb-3 block text-sm font-medium" htmlFor="code-input">
-              {inputLabel}
-            </label>
-            <textarea
-              aria-describedby={
-                authorship === "ai-autonomous"
-                  ? "code-input-help sample-template-help"
-                  : "code-input-help"
-              }
-              className="textarea mb-2 h-64"
-              disabled={isGenerating}
-              id="code-input"
-              onChange={(event) => {
-                if (authorship === "ai-autonomous") setPrompt(event.target.value);
-                else setCode(event.target.value);
-              }}
-              placeholder={
-                authorship === "ai-autonomous"
-                  ? "Enter a demo note (not sent to an AI model)..."
-                  : "Paste your code sample here..."
-              }
-              required
-              value={inputValue}
-            />
-            <p className="mb-6 text-xs text-gray-400" id="code-input-help">{inputHelp}</p>
+              {mode === "generate" ? (
+                <>
+                  <label className="mb-2 block text-sm font-medium text-gray-200" htmlFor="model">AI model</label>
+                  <select id="model" className="select mb-5 w-full" value={model} onChange={(event) => setModel(event.target.value)}>
+                    {MODELS.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  </select>
+                  <label className="mb-2 block text-sm font-medium text-gray-200" htmlFor="prompt">Generation prompt</label>
+                  <textarea id="prompt" className="textarea mb-5 min-h-44 w-full" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Describe the code you want to generate…" />
+                </>
+              ) : (
+                <>
+                  <label className="mb-2 block text-sm font-medium text-gray-200" htmlFor="source-code">Source code</label>
+                  <textarea id="source-code" className="textarea mb-5 min-h-64 w-full font-mono text-sm" value={code} onChange={(event) => setCode(event.target.value)} placeholder="Paste your source code here…" />
+                </>
+              )}
 
-            <div className="mb-6 max-w-sm">
-              <label className="mb-2 block text-sm font-medium" htmlFor="artifact-language">Artifact language</label>
-              <select className="select" id="artifact-language" onChange={(event) => setLanguage(event.target.value)} value={language}>
-                {["text", "python", "javascript", "typescript", "java", "c", "cpp", "sql", "other"].map((item) => <option key={item} value={item}>{item}</option>)}
+              <label className="mb-2 block text-sm font-medium text-gray-200" htmlFor="language">Programming language</label>
+              <select id="language" className="select mb-6 w-full" value={language} onChange={(event) => setLanguage(event.target.value)}>
+                {LANGUAGES.map((item) => <option key={item} value={item}>{item}</option>)}
               </select>
-            </div>
-
-            <div className="flex flex-wrap gap-4">
-              <button
-                className="btn btn-secondary"
-                disabled={isGenerating}
-                onClick={() => {
-                  setErrorMessage(null);
-                  setStep("authorship");
-                }}
-                type="button"
-              >
-                Back
-              </button>
-              <button
-                className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={continueDisabled}
-                onClick={handleContinue}
-                type="button"
-              >
-                {isGenerating ? "Loading sample…" : "Continue to review"}
-                {!isGenerating && <ArrowRight aria-hidden="true" className="ml-2 inline h-4 w-4" />}
+              <button type="button" onClick={() => { void runCreate(); }} disabled={isBusy} className="btn btn-primary w-full disabled:cursor-not-allowed disabled:opacity-50">
+                {isBusy ? "Processing…" : mode === "generate" ? "Generate & analyze provenance" : "Analyze provenance"}
+                {!isBusy && <ArrowRight aria-hidden="true" className="ml-2 inline h-4 w-4" />}
               </button>
             </div>
+
+            <aside className="space-y-4">
+              <div className="card">
+                <h2 className="mb-3 text-lg font-semibold text-white">Evidence-first attribution</h2>
+                <p className="mb-4 text-sm text-gray-400">No manual human/AI authorship declaration is accepted as proof. Unknown origin remains inconclusive until a trusted source integration supplies verifiable evidence.</p>
+                <ul className="space-y-3 text-sm text-gray-300">
+                  <li className="flex gap-2"><ShieldCheck className="h-4 w-4 shrink-0 text-primary" />Server-computed SHA-256 digests</li>
+                  <li className="flex gap-2"><ShieldCheck className="h-4 w-4 shrink-0 text-primary" />Client evidence flags are not trusted</li>
+                  <li className="flex gap-2"><ShieldCheck className="h-4 w-4 shrink-0 text-primary" />Unknown origin requires review</li>
+                </ul>
+              </div>
+              <div className="card border-warning/30 bg-warning/5">
+                <h2 className="mb-2 font-semibold text-warning">Provider configuration</h2>
+                <p className="text-sm text-gray-300">AI generation requires <code>OPENROUTER_API_KEY</code> in the backend environment. The key is never sent to the browser. If it is not configured, generation returns a clear service-unavailable response.</p>
+              </div>
+            </aside>
           </section>
         )}
 
-        {step === "output" && (
-          <section aria-labelledby="output-title">
-            <h1 className="mb-2" id="output-title">Code Sample Review</h1>
-            <p className="mb-6 text-sm text-warning">
-              Review the code before submitting it to the backend. No AI model call or cryptographic attestation is performed.
-            </p>
-            <div className="grid gap-6 lg:grid-cols-2">
-              <div className="card flex flex-col overflow-hidden p-0">
-                <div className="flex items-center justify-between border-b border-dark-border bg-dark-bg px-6 py-4">
-                  <span className="font-mono text-sm text-gray-400">demo-sample.txt</span>
-                  <button
-                    aria-label="Copy displayed sample code"
-                    className="inline-flex items-center gap-1 text-sm text-primary transition-colors hover:text-accent"
-                    onClick={() => { void copyToClipboard(); }}
-                    type="button"
-                  >
-                    <Copy aria-hidden="true" className="h-4 w-4" />
-                    Copy
-                  </button>
+        {stage === "review" && (
+          <section className="grid gap-6 lg:grid-cols-[minmax(0,1.5fr)_minmax(280px,0.8fr)]">
+            <div className="card overflow-hidden p-0">
+              <div className="flex items-center justify-between border-b border-dark-border px-5 py-4">
+                <div>
+                  <h2 className="font-semibold text-white">Generated / submitted source</h2>
+                  <p className="text-xs text-gray-500">{language} · {code.split("\n").length} lines</p>
                 </div>
-                <pre className="flex-1 overflow-auto p-6 font-mono text-sm text-gray-300">
-                  <code>{generatedCode}</code>
-                </pre>
-                {copyMessage && <p className="px-6 pb-4 text-sm text-gray-300" role="status">{copyMessage}</p>}
+                <button type="button" onClick={() => { void copyCode(); }} className="inline-flex items-center gap-2 text-sm text-primary"><Copy className="h-4 w-4" />Copy</button>
               </div>
-
-              <div className="space-y-4">
-                <div className="card">
-                  <h2 className="mb-4 text-xl">Artifact Metadata</h2>
-                  <dl className="space-y-3 text-sm">
-                    <div>
-                      <dt className="text-gray-400">Declared authorship</dt>
-                      <dd className="font-medium">{authorship ? authorship.replace(/-/g, " ") : "Not selected"}</dd>
-                    </div>
-                    {authorship === "ai-autonomous" && (
-                      <div>
-                        <dt className="text-gray-400">Sample template label</dt>
-                        <dd className="font-medium">{modelDisplayName} (not called)</dd>
-                      </div>
-                    )}
-                    <div>
-                      <dt className="text-gray-400">Lines in preview</dt>
-                      <dd className="font-medium">{generatedCode.split("\n").length}</dd>
-                    </div>
-                  </dl>
-                </div>
-
-                <div className="card border-warning/30 bg-warning/5">
-                  <div className="flex gap-3">
-                    <AlertCircle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-                    <div>
-                      <h2 className="mb-1 text-lg font-semibold">Not a security or provenance result</h2>
-                      <p className="text-sm text-gray-300">
-                        The backend calculates a SHA-256 content digest and assigns a risk class from the declared authorship type. It does not verify who wrote the code.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  className="btn btn-primary w-full"
-                  onClick={() => {
-                    setQualityConfirmed(false);
-                    setDemoAcknowledged(false);
-                    setErrorMessage(null);
-                    setStep("approval");
-                  }}
-                  type="button"
-                >
-                  Continue to review
-                </button>
-              </div>
+              <pre className="max-h-[620px] overflow-auto p-5 text-sm text-gray-300"><code>{code}</code></pre>
             </div>
-          </section>
-        )}
-
-        {step === "approval" && (
-          <section aria-labelledby="approval-title">
-            <h1 className="mb-2" id="approval-title">Review & Submit Artifact</h1>
-            <p className="mb-6 text-sm text-warning">
-              This screen records a review intention only. Backend approval endpoints are not called because authentication and reviewer authorization are not yet implemented.
-            </p>
-            <div className="grid gap-6 lg:grid-cols-3">
-              <div className="card flex flex-col overflow-hidden p-0 lg:col-span-2">
-                <div className="border-b border-dark-border bg-dark-bg px-6 py-4">
-                  <span className="font-mono text-sm text-gray-400">Sample for review</span>
+            <div className="space-y-4">
+              <div className="card">
+                <h2 className="mb-4 text-lg font-semibold text-white">Provenance analysis</h2>
+                <div className="mb-4 rounded-lg border border-warning/30 bg-warning/5 p-3">
+                  <p className="text-xs uppercase tracking-wider text-warning">Attribution</p>
+                  <p className="mt-1 text-xl font-semibold text-white">{analysis?.attribution ?? "Inconclusive"}</p>
+                  <p className="mt-1 text-xs text-gray-400">Confidence: {((analysis?.confidence ?? 0) * 100).toFixed(0)}%</p>
                 </div>
-                <pre className="flex-1 overflow-auto p-6 font-mono text-sm text-gray-300">
-                  <code>{generatedCode}</code>
-                </pre>
-              </div>
-
-              <div className="space-y-4">
-                <div className="card">
-                  <h2 className="mb-4 text-xl">Demo Review</h2>
-                  <dl className="mb-4 space-y-3 text-sm">
-                    <div><dt className="text-gray-400">Local UI state</dt><dd>Awaiting your choice</dd></div>
-                    <div><dt className="text-gray-400">Risk analysis</dt><dd>Not performed</dd></div>
-                    <div><dt className="text-gray-400">Sample template</dt><dd>{authorship === "ai-autonomous" ? modelDisplayName : "Not applicable"}</dd></div>
-                  </dl>
-                  <label className="mb-4 flex cursor-pointer items-start gap-3 border-t border-dark-border pt-4 text-xs text-gray-300" htmlFor="quality-checkbox">
-                    <input
-                      checked={qualityConfirmed}
-                      className="mt-0.5 cursor-pointer"
-                      id="quality-checkbox"
-                      onChange={(event) => setQualityConfirmed(event.target.checked)}
-                      type="checkbox"
-                    />
-                    <span>I reviewed the code sample and want to submit it for backend record creation.</span>
-                  </label>
-                  <label className="flex cursor-pointer items-start gap-3 text-xs text-gray-300" htmlFor="demo-checkbox">
-                    <input
-                      checked={demoAcknowledged}
-                      className="mt-0.5 cursor-pointer"
-                      id="demo-checkbox"
-                      onChange={(event) => setDemoAcknowledged(event.target.checked)}
-                      type="checkbox"
-                    />
-                    <span>I understand this does not sign code, create provenance, or submit anything to Rekor.</span>
-                  </label>
-                </div>
-
-                <div className="flex gap-3">
-                  <button
-                    className="btn btn-secondary flex-1"
-                    onClick={() => { void handleApprovalAction("reject"); }}
-                    type="button"
-                  >
-                    Discard draft
-                  </button>
-                  <button
-                    className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50"
-                    disabled={!qualityConfirmed || !demoAcknowledged || isSaving}
-                    onClick={() => { void handleApprovalAction("approve"); }}
-                    type="button"
-                  >
-                    {isSaving ? "Saving artifact…" : "Submit artifact"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {step === "passport" && (
-          <section aria-labelledby="passport-title">
-            <h1 className="mb-2" id="passport-title">Persisted Passport Record</h1>
-            <p className="mb-6 rounded border border-warning/30 bg-warning/5 p-4 text-sm text-warning" role="note">
-              This record is persisted by the backend. A content digest and passport ID are available; no cryptographic signature or Rekor entry is created yet.
-            </p>
-            <div className="grid gap-6 lg:grid-cols-2">
-              <div className="card border-primary/30 bg-gradient-to-br from-dark-card to-dark-bg p-8">
-                <div className="mb-8 flex items-center gap-3">
-                  <Zap aria-hidden="true" className="h-8 w-8 text-primary" />
-                  <h2 className="text-2xl">Code Passport Record</h2>
-                </div>
-                <dl className="space-y-6">
-                  <div>
-                    <dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Passport ID</dt>
-                    <dd className="break-all font-mono text-primary">{savedPassport?.passport_id ?? "Not available"}</dd>
-                  </div>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Declared author type</dt><dd className="font-medium">{authorDisplayName}</dd></div>
-                    <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Template label</dt><dd className="font-medium">{authorship === "ai-autonomous" ? `${modelDisplayName} (not called)` : "Not applicable"}</dd></div>
-                  </div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Approval status</dt><dd className="font-medium">{savedPassport?.artifact.approval_status.replace(/_/g, " ") ?? "Not saved"}</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">SHA-256 hash</dt><dd className="break-all font-mono text-sm text-gray-300">{savedPassport?.artifact.content_hash ?? "Not calculated"}</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Cryptographic signature</dt><dd className="font-medium text-gray-300">{savedPassport?.attestations.length ? "Attestation available" : "Not configured"}</dd></div>
-                  <div><dt className="mb-2 text-xs uppercase tracking-wider text-gray-500">Rekor reference</dt><dd className="font-mono text-sm text-gray-400">{savedPassport?.attestations[0]?.rekor_log_index ?? "Not submitted"}</dd></div>
+                <dl className="space-y-3 break-all text-xs">
+                  <div><dt className="mb-1 text-gray-500">Analysis basis</dt><dd className="text-gray-300">{analysis?.basis}</dd></div>
+                  <div><dt className="mb-1 text-gray-500">Content SHA-256</dt><dd className="font-mono text-gray-300">{analysis?.content_hash}</dd></div>
+                  {generation && <div><dt className="mb-1 text-gray-500">Prompt SHA-256</dt><dd className="font-mono text-gray-300">{generation.prompt_hash}</dd></div>}
+                  {generation && <div><dt className="mb-1 text-gray-500">Provider model</dt><dd className="text-gray-300">{generation.ai_model}</dd></div>}
                 </dl>
-                <button
-                  aria-describedby="download-explanation"
-                  className="btn btn-secondary mt-8 w-full cursor-not-allowed opacity-60"
-                  disabled
-                  type="button"
-                >
-                  Signed download not available
-                </button>
-                <p className="mt-2 text-xs text-gray-400" id="download-explanation">
-                  The artifact record is persisted. A signed attestation and downloadable verification bundle are not available yet.
-                </p>
               </div>
+              <div className="card">
+                <h3 className="mb-2 font-semibold text-white">Evidence limitations</h3>
+                <ul className="list-disc space-y-2 pl-5 text-xs text-gray-400">
+                  {(analysis?.limitations ?? ["No trusted origin evidence was supplied."]).map((item) => <li key={item}>{item}</li>)}
+                </ul>
+                <p className="mt-4 text-xs text-gray-400">This analysis does not create a signature or Rekor entry. Cryptographic provenance requires a configured signing identity and verified transparency-log inclusion.</p>
+              </div>
+              <button type="button" disabled={isBusy || !code.trim()} onClick={() => { void savePassport(); }} className="btn btn-primary w-full disabled:opacity-50">
+                {isBusy ? "Saving…" : "Create passport record"}
+              </button>
+              <button type="button" onClick={() => setStage("create")} className="btn btn-secondary w-full">Back to source</button>
+            </div>
+          </section>
+        )}
 
-              <div className="space-y-4">
-                <div className="card">
-                  <h2 className="mb-4 text-xl">Verification Status</h2>
-                  <ul className="space-y-3 text-sm">
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Provenance statement: {savedPassport?.attestations.length ? "created" : "not configured"}</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />DSSE envelope: {savedPassport?.attestations.length ? "available" : "not signed"}</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Rekor submission: {savedPassport?.attestations[0]?.rekor_log_index ? "recorded" : "not performed"}</li>
-                    <li className="flex items-center gap-3"><span aria-hidden="true" className="h-3 w-3 rounded-full bg-gray-500" />Independent verification: not configured</li>
-                  </ul>
-                </div>
-                <div className="card">
-                  <h2 className="mb-3 text-xl">Artifact Metadata</h2>
-                  <dl className="space-y-3 text-sm">
-                    <div><dt className="text-gray-400">Lines in preview</dt><dd className="font-medium">{generatedCode.split("\n").length}</dd></div>
-                    <div><dt className="text-gray-400">Artifact language</dt><dd className="font-medium">{savedPassport?.artifact.language ?? "Unknown"}</dd></div>
-                    <div><dt className="text-gray-400">Persistence</dt><dd className="font-medium">{savedPassport ? "Persisted in backend" : "Not saved"}</dd></div>
-                  </dl>
-                </div>
-                <div className="card border-success/30 bg-success/5">
-                  <div className="mb-3 flex items-center gap-2 text-success">
-                    <ShieldCheck aria-hidden="true" className="h-5 w-5" />
-                    <h2 className="text-lg font-semibold">Artifact saved</h2>
-                  </div>
-                  <p className="mb-4 text-sm text-gray-300">
-                    The backend has stored this artifact. Its approval status reflects the backend policy; no authenticated human approval or signature is implied.
-                  </p>
-                  <Link className="text-sm text-primary hover:text-accent" href="/dashboard">
-                    View backend dashboard →
-                  </Link>
-                </div>
+        {stage === "passport" && (
+          <section className="grid gap-6 lg:grid-cols-2">
+            <div className="card border-primary/30 bg-gradient-to-br from-dark-card to-dark-bg p-8">
+              <div className="mb-8 flex items-center gap-3"><Zap className="h-8 w-8 text-primary" /><h2 className="text-2xl font-semibold text-white">Code Passport</h2></div>
+              <dl className="space-y-5 text-sm">
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">Passport ID</dt><dd className="break-all font-mono text-primary">{passport?.passport_id}</dd></div>
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">Attribution</dt><dd className="font-medium text-white">{passport?.artifact.authorship_type}</dd></div>
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">Review status</dt><dd className="font-medium text-white">{passport?.artifact.approval_status.replace(/_/g, " ")}</dd></div>
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">Content SHA-256</dt><dd className="break-all font-mono text-xs text-gray-300">{passport?.artifact.content_hash}</dd></div>
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">Prompt SHA-256</dt><dd className="break-all font-mono text-xs text-gray-300">{passport?.artifact.prompt_hash ?? "Not applicable"}</dd></div>
+                <div><dt className="mb-1 text-xs uppercase tracking-wider text-gray-500">AI model</dt><dd className="text-gray-300">{passport?.artifact.ai_model ?? "Not recorded"}</dd></div>
+              </dl>
+            </div>
+            <div className="space-y-4">
+              <div className="card">
+                <h2 className="mb-4 text-lg font-semibold text-white">Verification state</h2>
+                <ul className="space-y-3 text-sm text-gray-300">
+                  <li>Artifact persisted: <span className="text-success">Yes</span></li>
+                  <li>Content digest: <span className="text-success">Computed</span></li>
+                  <li>Attribution: <span className="text-warning">Inconclusive</span></li>
+                  <li>DSSE signature: {passport?.attestations.length ? "Present" : "Not configured"}</li>
+                  <li>Rekor evidence: {passport?.attestations[0]?.rekor_log_index ?? "Not published"}</li>
+                </ul>
               </div>
+              <div className="card border-warning/30 bg-warning/5">
+                <h2 className="mb-2 font-semibold text-warning">Not yet cryptographically verified</h2>
+                <p className="text-sm text-gray-300">This passport is a persisted artifact record. It must not be represented as signed or Rekor-verified until the signing service and trusted Rekor proof validation are configured.</p>
+              </div>
+              <Link href="/dashboard" className="text-sm text-primary hover:text-accent">Return to dashboard</Link>
+              <button type="button" className="btn btn-secondary w-full" onClick={() => { setStage("create"); setCode(""); setPrompt(""); setAnalysis(null); setGeneration(null); setPassport(null); setNotice(null); }}>Create another passport</button>
             </div>
           </section>
         )}

@@ -20,13 +20,22 @@ from app.schemas import (
     GenerationRequest,
     GenerationResultRead,
     PassportRead,
+    ProvenanceAnalyzeRequest,
+    ProvenanceAnalyzeResult,
 )
+from app.services.attribution import analyze_provenance
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
+
+
+@router.post("/api/provenance/analyze", response_model=ApiResponse[ProvenanceAnalyzeResult])
+def analyze_artifact_provenance(payload: ProvenanceAnalyzeRequest) -> ApiResponse[ProvenanceAnalyzeResult]:
+    result = analyze_provenance(payload.source_code, payload.evidence)
+    return ApiResponse(data=ProvenanceAnalyzeResult.model_validate(result))
 
 
 @router.post(

@@ -102,6 +102,7 @@ export async function createArtifact(input: {
   authorship_type: ApiAuthorshipType;
   human_author?: string | null;
   ai_model?: string | null;
+  prompt?: string | null;
 }): Promise<{ id: string; passport_id: string }> {
   return request("/api/artifacts", {
     method: "POST",
@@ -120,4 +121,39 @@ export async function listArtifacts(limit = 50): Promise<{
 
 export async function getPassport(passportId: string): Promise<ApiPassport> {
   return request(`/api/passports/${encodeURIComponent(passportId)}`);
+}
+
+
+export interface GeneratedCodeResult {
+  source_code: string;
+  language: string;
+  ai_model: string | null;
+  prompt_hash: string;
+  content_hash: string;
+}
+
+export async function generateCode(input: {
+  prompt: string;
+  language: string;
+  ai_model: string;
+}): Promise<GeneratedCodeResult> {
+  return request("/api/generate", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function analyzeProvenance(source_code: string): Promise<{
+  attribution: string;
+  confidence: number;
+  basis: string;
+  content_hash: string;
+  evidence: Array<{ kind: string; status: string; note: string }>;
+  limitations: string[];
+  next_evidence_required: string[];
+}> {
+  return request("/api/provenance/analyze", {
+    method: "POST",
+    body: JSON.stringify({ source_code }),
+  });
 }

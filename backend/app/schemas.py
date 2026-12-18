@@ -134,3 +134,25 @@ class UserRead(BaseModel):
     email: EmailStr
     username: str
     created_at: datetime
+
+
+class ProvenanceAnalyzeRequest(BaseModel):
+    source_code: str = Field(min_length=1)
+    evidence: list[dict] = Field(default_factory=list, max_length=50)
+
+    @field_validator("source_code")
+    @classmethod
+    def reject_blank_source(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+class ProvenanceAnalyzeResult(BaseModel):
+    attribution: str
+    confidence: float
+    basis: str
+    content_hash: str
+    evidence: list[dict]
+    limitations: list[str]
+    next_evidence_required: list[str]

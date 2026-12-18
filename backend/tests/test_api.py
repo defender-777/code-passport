@@ -101,6 +101,8 @@ def test_configured_provenance_service_creates_passport_attestation(client):
         },
     ).json()["data"]
 
+    approved = client.post(f"/api/artifacts/{created['id']}/approve")
+    assert approved.status_code == 200
     attested = client.post(f"/api/artifacts/{created['id']}/attest")
     assert attested.status_code == 201
     assert attested.json()["data"]["rekor_log_index"] == 42

@@ -14,7 +14,11 @@ from app.config import get_settings
 from app.db import get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
-from app.services.generation import GenerationService, UnconfiguredGenerationService
+from app.services.generation import (
+    GenerationService,
+    OpenRouterGenerationService,
+    UnconfiguredGenerationService,
+)
 from app.services.provenance import ProvenanceService, UnconfiguredProvenanceService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -37,7 +41,15 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
-    application.state.generation_service = generation_service or UnconfiguredGenerationService()
+    configured_generation_service = (
+        OpenRouterGenerationService(
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+        )
+        if settings.openrouter_api_key
+        else UnconfiguredGenerationService()
+    )
+    application.state.generation_service = generation_service or configured_generation_service
     application.state.provenance_service = provenance_service or UnconfiguredProvenanceService()
     application.add_middleware(
         CORSMiddleware,

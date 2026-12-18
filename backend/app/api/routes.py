@@ -32,7 +32,9 @@ router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
 
 
-@router.post("/api/provenance/analyze", response_model=ApiResponse[ProvenanceAnalyzeResult])
+@router.post(
+    "/api/provenance/analyze", response_model=ApiResponse[ProvenanceAnalyzeResult]
+)
 def analyze_artifact_provenance(
     payload: ProvenanceAnalyzeRequest,
 ) -> ApiResponse[ProvenanceAnalyzeResult]:
@@ -45,7 +47,9 @@ def analyze_artifact_provenance(
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
 )
-def create_artifact(payload: ArtifactCreate, db: DbSession) -> ApiResponse[ArtifactCreated]:
+def create_artifact(
+    payload: ArtifactCreate, db: DbSession
+) -> ApiResponse[ArtifactCreated]:
     # Client declarations are not provenance evidence. Require review until trusted origin evidence is verified.
     assessment = RiskAssessmentService().assess(AuthorshipType.INCONCLUSIVE)
     artifact = CodeArtifact(
@@ -80,7 +84,9 @@ def list_artifacts(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ApiResponse(data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset))
+    return ApiResponse(
+        data=ArtifactList(items=artifacts, total=total, limit=limit, offset=offset)
+    )
 
 
 @router.get("/api/artifacts/{artifact_id}", response_model=ApiResponse[ArtifactRead])

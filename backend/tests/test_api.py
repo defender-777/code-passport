@@ -50,7 +50,7 @@ def test_artifact_lifecycle_and_passport(client):
     assert listing.json()["data"]["items"][0]["id"] == ids["id"]
 
 
-def test_human_only_needs_no_approval(client):
+def test_client_human_only_claim_is_not_accepted_as_proof(client):
     response = client.post(
         "/api/artifacts",
         json={
@@ -63,8 +63,9 @@ def test_human_only_needs_no_approval(client):
     artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()[
         "data"
     ]
-    assert artifact["risk_class"] == "low"
-    assert artifact["approval_status"] == "not_required"
+    assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["risk_class"] == "medium"
+    assert artifact["approval_status"] == "pending"
 
 
 def test_generation_is_explicitly_unavailable_until_integrated(client):
@@ -100,6 +101,8 @@ def test_configured_provenance_service_creates_passport_attestation(client):
         },
     ).json()["data"]
 
+    approved = client.post(f"/api/artifacts/{created['id']}/approve")
+    assert approved.status_code == 200
     attested = client.post(f"/api/artifacts/{created['id']}/attest")
     assert attested.status_code == 201
     assert attested.json()["data"]["rekor_log_index"] == 42
@@ -187,3 +190,43 @@ def test_portable_bundle_export_and_offline_verification(client):
     assert verified.status_code == 200
     assert verified.json()["data"]["valid"] is True
     assert verified.json()["data"]["content_hash_valid"] is True
+
+
+def test_provenance_analysis_never_guesses_from_source_style(client):
+    response = client.post(
+        "/api/provenance/analyze",
+        json={"source_code": "def calculate_total(items):\n    return sum(items)"},
+    )
+    assert response.status_code == 200
+    result = response.json()["data"]
+    assert result["attribution"] == "inconclusive"
+    assert result["confidence"] == 0.0
+    assert result["basis"] == "no_server_verified_origin_evidence"
+    assert len(result["content_hash"]) == 64
+    assert result["limitations"]
+
+
+def test_client_supplied_verified_claim_is_not_trusted(client):
+    response = client.post(
+        "/api/provenance/analyze",
+        json={
+            "source_code": "print('hello')",
+            "evidence": [{"kind": "ai_generation", "verified": True}],
+        },
+    )
+    assert response.status_code == 200
+    evidence = response.json()["data"]["evidence"]
+    assert evidence[0]["status"] == "unverified"
+
+
+def test_artifact_creation_defaults_to_inconclusive_attribution(client):
+    response = client.post(
+        "/api/artifacts",
+        json={"source_code": "print('unknown origin')", "language": "python"},
+    )
+    assert response.status_code == 201
+    artifact = client.get(f"/api/artifacts/{response.json()['data']['id']}").json()[
+        "data"
+    ]
+    assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["approval_status"] == "pending"

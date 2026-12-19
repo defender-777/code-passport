@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.db import get_db
-from app.models import ArtifactApprovalStatus, Attestation, CodeArtifact
+from app.models import ArtifactApprovalStatus, Attestation, AuthorshipType, CodeArtifact
 from app.schemas import (
     ApiResponse,
     ArtifactCreate,
@@ -23,7 +23,10 @@ from app.schemas import (
     GenerationRequest,
     GenerationResultRead,
     PassportRead,
+    ProvenanceAnalyzeRequest,
+    ProvenanceAnalyzeResult,
 )
+from app.services.attribution import analyze_provenance
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from crypto.offline import verify_offline_passport
@@ -36,6 +39,16 @@ DbSession = Annotated[Session, Depends(get_db)]
 
 
 @router.post(
+    "/api/provenance/analyze", response_model=ApiResponse[ProvenanceAnalyzeResult]
+)
+def analyze_artifact_provenance(
+    payload: ProvenanceAnalyzeRequest,
+) -> ApiResponse[ProvenanceAnalyzeResult]:
+    result = analyze_provenance(payload.source_code, payload.evidence)
+    return ApiResponse(data=ProvenanceAnalyzeResult.model_validate(result))
+
+
+@router.post(
     "/api/artifacts",
     response_model=ApiResponse[ArtifactCreated],
     status_code=status.HTTP_201_CREATED,
@@ -43,11 +56,12 @@ DbSession = Annotated[Session, Depends(get_db)]
 def create_artifact(
     payload: ArtifactCreate, db: DbSession
 ) -> ApiResponse[ArtifactCreated]:
-    assessment = RiskAssessmentService().assess(payload.authorship_type)
+    # Client declarations are not provenance evidence. Require review until trusted origin evidence is verified.
+    assessment = RiskAssessmentService().assess(AuthorshipType.INCONCLUSIVE)
     artifact = CodeArtifact(
         source_code=payload.source_code,
         language=payload.language,
-        authorship_type=payload.authorship_type.value,
+        authorship_type=AuthorshipType.INCONCLUSIVE.value,
         human_author=payload.human_author,
         ai_model=payload.ai_model,
         prompt_hash=payload.prompt_hash,

@@ -14,7 +14,11 @@ from app.config import get_settings
 from app.db import get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
-from app.services.generation import GenerationService, UnconfiguredGenerationService
+from app.services.generation import (
+    GenerationService,
+    OpenRouterGenerationService,
+    UnconfiguredGenerationService,
+)
 from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService
 
 logging.basicConfig(
@@ -39,8 +43,17 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    configured_generation_service = (
+        OpenRouterGenerationService(
+            api_key=settings.openrouter_api_key or "",
+            base_url=settings.openrouter_base_url,
+            default_model=settings.openrouter_model,
+        )
+        if settings.openrouter_api_key
+        else UnconfiguredGenerationService()
+    )
     application.state.generation_service = (
-        generation_service or UnconfiguredGenerationService()
+        generation_service or configured_generation_service
     )
     application.state.provenance_service = (
         provenance_service

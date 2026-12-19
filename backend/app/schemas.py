@@ -26,7 +26,7 @@ class ApiResponse(BaseModel, Generic[T]):
 class ArtifactCreate(BaseModel):
     source_code: str = Field(min_length=1)
     language: str = Field(min_length=1, max_length=80)
-    authorship_type: AuthorshipType
+    authorship_type: AuthorshipType = AuthorshipType.INCONCLUSIVE
     human_author: str | None = Field(default=None, max_length=255)
     ai_model: str | None = Field(default=None, max_length=255)
     prompt: str | None = None
@@ -112,7 +112,6 @@ class PassportRead(BaseModel):
 class GenerationRequest(BaseModel):
     prompt: str = Field(min_length=1)
     language: str = Field(min_length=1, max_length=80)
-    ai_model: str | None = Field(default=None, max_length=255)
 
     @field_validator("prompt", "language")
     @classmethod
@@ -128,6 +127,8 @@ class GenerationResultRead(BaseModel):
     source_code: str
     language: str
     ai_model: str | None
+    prompt_hash: str
+    content_hash: str
 
 
 class HealthRead(BaseModel):
@@ -147,3 +148,25 @@ class UserRead(BaseModel):
     email: EmailStr
     username: str
     created_at: datetime
+
+
+class ProvenanceAnalyzeRequest(BaseModel):
+    source_code: str = Field(min_length=1)
+    evidence: list[dict] = Field(default_factory=list, max_length=50)
+
+    @field_validator("source_code")
+    @classmethod
+    def reject_blank_source(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+class ProvenanceAnalyzeResult(BaseModel):
+    attribution: str
+    confidence: float
+    basis: str
+    content_hash: str
+    evidence: list[dict]
+    limitations: list[str]
+    next_evidence_required: list[str]

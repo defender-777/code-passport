@@ -14,6 +14,7 @@ class AuthorshipType(str, enum.Enum):
     HUMAN_ONLY = "human_only"
     AI_ASSISTED = "ai_assisted"
     AI_AUTONOMOUS = "ai_autonomous"
+    INCONCLUSIVE = "inconclusive"
 
 
 class RiskClass(str, enum.Enum):

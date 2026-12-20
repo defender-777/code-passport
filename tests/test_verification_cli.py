@@ -109,6 +109,7 @@ def test_cli_execution_errors_exit_3(tmp_path, capsys):
 
 
 def test_cli_bad_trust_policy_file_exit_3(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     install_env_keys(monkeypatch)
     created = make_bundle(tmp_path)
     bad_policy = tmp_path / "policy.json"
@@ -138,6 +139,7 @@ def test_cli_bad_trust_policy_file_exit_3(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_trust_policy_options(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     pair = install_env_keys(monkeypatch)
     created = make_bundle(tmp_path)
     policy_path = tmp_path / "policy.json"
@@ -178,6 +180,25 @@ def test_cli_trust_policy_options(tmp_path, monkeypatch, capsys):
         main(["verify", str(created["zip"]), "--trusted-key-pem", str(pem_path)])
         == EXIT_VALID
     )
+
+
+def test_cli_rejects_optional_files_outside_working_directory(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    install_env_keys(monkeypatch)
+    created = make_bundle(tmp_path)
+    outside_file = tmp_path.parent / f"{tmp_path.name}-outside.pem"
+    outside_file.write_text("not a trusted key", encoding="utf-8")
+    try:
+        code = main(
+            ["verify", str(created["zip"]), "--trusted-key-pem", str(outside_file)]
+        )
+        captured = capsys.readouterr()
+        assert code == EXIT_ERROR
+        assert "inside the current working directory" in captured.err
+    finally:
+        outside_file.unlink(missing_ok=True)
 
 
 def test_cli_inspect(tmp_path, monkeypatch, capsys):

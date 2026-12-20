@@ -331,7 +331,7 @@ Status: VALID (mode: offline)
 Artifact: greeting.py
 Artifact SHA-256: 7d180e1afb7777ad22495996b5c0d3fa3cf8df9e420f400e2dc7782dcfaec91b
 Passport ID: 61aa01dc13162c4a76dc6aebed33c022dd5a5db3b5ea699555a7975eacb448b2
-Signer key id: 1121e17ace02df38ad22ee36b889effd3b1bdd6161bbefa2baf0a4bda7240810
+Signer key id: <example-sha256-key-id>
 Attestation Type: AI_ASSISTED
 Checks:
 [PASS] Artifact digest

@@ -192,10 +192,47 @@ def _resolve_policy(args: argparse.Namespace) -> TrustPolicy:
         raise _CliError(f"invalid trust policy: {exc}") from exc
 
 
+def _safe_cli_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Return only fixed, non-sensitive verification fields for terminal output.
+
+    Bundle metadata and diagnostic strings can be attacker-controlled and may
+    contain credentials or other sensitive values. Keep those in the
+    programmatic report API, but never echo them from the CLI.
+    """
+    checks: dict[str, dict[str, str]] = {}
+    for check_id, label in (
+        ("artifact_digest", "Artifact digest"),
+        ("dsse_signature", "DSSE signature"),
+        ("intoto_statement", "in-toto statement"),
+        ("subject_binding", "Subject binding"),
+        ("bundle_integrity", "Bundle integrity"),
+        ("rekor_inclusion", "Rekor inclusion"),
+    ):
+        raw = report.get("checks", {}).get(check_id, {})
+        status = raw.get("status", "NOT CHECKED")
+        checks[check_id] = {
+            "label": label,
+            "status": status if status in {"PASS", "FAIL", "NOT CHECKED"} else "NOT CHECKED",
+        }
+        code = raw.get("error_code")
+        if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum():
+            checks[check_id]["error_code"] = code
+    trust = report.get("trust") or {}
+    trust_status = trust.get("status", "NOT CHECKED")
+    if trust_status not in {"PASS", "FAIL", "NOT CHECKED"}:
+        trust_status = "NOT CHECKED"
+    return {
+        "status": report.get("status") if report.get("status") in {VALID, INVALID, INCOMPLETE} else "UNKNOWN",
+        "mode": report.get("mode") if report.get("mode") in {"offline", "online"} else "unknown",
+        "checks": checks,
+        "trust": {"status": trust_status},
+    }
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     bundle_path = Path(args.bundle)
     if not bundle_path.exists():
-        raise _CliError(f"bundle path does not exist: {bundle_path}")
+        raise _CliError("bundle path does not exist")
     policy = _resolve_policy(args)
     mode = "online" if args.online else "offline"
     try:
@@ -207,11 +244,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             timeout=args.timeout,
         )
     except (BundleLoadError, TrustPolicyError, ValueError) as exc:
-        raise _CliError(str(exc)) from exc
+        raise _CliError("verification could not be completed") from exc
+    safe_report = _safe_cli_report(report)
     if args.json:
-        print(format_json(report))
+        print(format_json(safe_report))
     else:
-        print(format_human(report))
+        print(format_human(safe_report))
     return EXIT_BY_STATUS.get(report.get("status"), EXIT_ERROR)
 
 

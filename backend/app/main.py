@@ -44,13 +44,14 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    openrouter_api_key = (settings.openrouter_api_key or "").strip()
     configured_generation_service = (
         OpenRouterGenerationService(
-            api_key=settings.openrouter_api_key or "",
+            api_key=openrouter_api_key,
             base_url=settings.openrouter_base_url,
             default_model=settings.openrouter_model,
         )
-        if settings.openrouter_api_key
+        if openrouter_api_key
         else UnconfiguredGenerationService()
     )
     application.state.generation_service = (

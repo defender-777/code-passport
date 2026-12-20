@@ -1,6 +1,16 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import {
   ApiError,
   clearAccessToken,
@@ -32,7 +42,42 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 function createSessionId(): string {
-  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const browserCrypto = globalThis.crypto;
+  if (typeof browserCrypto.randomUUID === "function") {
+    return browserCrypto.randomUUID();
+  }
+  const randomBytes = browserCrypto.getRandomValues(new Uint8Array(16));
+  return Array.from(randomBytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function enrichSession(
+  sessionId: string,
+  knownUser: ApiUser | undefined,
+  setSession: Dispatch<SetStateAction<AuthSession | null>>,
+): Promise<void> {
+  try {
+    const profile = await getCurrentUser();
+    setSession((current) =>
+      current?.id === sessionId
+        ? { ...current, user: profile, role: profile.role }
+        : current,
+    );
+    return;
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401) throw cause;
+  }
+
+  if (knownUser) return;
+  try {
+    const hasReviewerAccess = await probeReviewerAccess();
+    if (hasReviewerAccess) {
+      setSession((current) =>
+        current?.id === sessionId ? { ...current, role: "reviewer" } : current,
+      );
+    }
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401) throw cause;
+  }
 }
 
 export function AuthProvider({ children }: { readonly children: ReactNode }) {
@@ -43,33 +88,30 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     setSession(null);
   }, []);
 
-  const authenticate = useCallback(async (email: string, password: string, knownUser?: ApiUser) => {
-    const tokenResponse = await loginAccount({ email, password });
-    setAccessToken(tokenResponse.access_token, tokenResponse.expires_in);
-    const sessionId = createSessionId();
-    const expiresAt = Date.now() + tokenResponse.expires_in * 1000;
-    setSession({ id: sessionId, user: knownUser ?? null, role: knownUser?.role ?? null, expiresAt });
+  const authenticate = useCallback(
+    async (email: string, password: string, knownUser?: ApiUser) => {
+      const tokenResponse = await loginAccount({ email, password });
+      setAccessToken(tokenResponse.access_token, tokenResponse.expires_in);
+      const sessionId = createSessionId();
+      const expiresAt = Date.now() + tokenResponse.expires_in * 1000;
+      setSession({
+        id: sessionId,
+        user: knownUser ?? null,
+        role: knownUser?.role ?? null,
+        expiresAt,
+      });
+      await enrichSession(sessionId, knownUser, setSession);
+    },
+    [],
+  );
 
-    try {
-      const profile = await getCurrentUser();
-      setSession((current) => current?.id === sessionId ? { ...current, user: profile, role: profile.role } : current);
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 401) throw cause;
-      if (!knownUser) {
-        try {
-          const hasReviewerAccess = await probeReviewerAccess();
-          if (hasReviewerAccess) setSession((current) => current?.id === sessionId ? { ...current, role: "reviewer" } : current);
-        } catch (probeError) {
-          if (probeError instanceof ApiError && probeError.status === 401) throw probeError;
-        }
-      }
-    }
-  }, []);
-
-  const register = useCallback(async (email: string, username: string, password: string) => {
-    const user = await registerAccount({ email, username, password });
-    await authenticate(email, password, user);
-  }, [authenticate]);
+  const register = useCallback(
+    async (email: string, username: string, password: string) => {
+      const user = await registerAccount({ email, username, password });
+      await authenticate(email, password, user);
+    },
+    [authenticate],
+  );
 
   useEffect(() => subscribeToSessionExpiry(() => setSession(null)), []);
   useEffect(() => {
@@ -78,13 +120,16 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     return () => window.clearTimeout(timeout);
   }, [session, signOut]);
 
-  const value = useMemo<AuthContextValue>(() => ({
-    session,
-    isAuthenticated: session !== null,
-    authenticate,
-    register,
-    signOut,
-  }), [session, authenticate, register, signOut]);
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      session,
+      isAuthenticated: session !== null,
+      authenticate,
+      register,
+      signOut,
+    }),
+    [session, authenticate, register, signOut],
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

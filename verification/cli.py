@@ -212,7 +212,9 @@ def _safe_cli_report(report: dict[str, Any]) -> dict[str, Any]:
         status = raw.get("status", "NOT CHECKED")
         checks[check_id] = {
             "label": label,
-            "status": status if status in {"PASS", "FAIL", "NOT CHECKED"} else "NOT CHECKED",
+            "status": status
+            if status in {"PASS", "FAIL", "NOT CHECKED"}
+            else "NOT CHECKED",
         }
         code = raw.get("error_code")
         if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum():
@@ -222,8 +224,12 @@ def _safe_cli_report(report: dict[str, Any]) -> dict[str, Any]:
     if trust_status not in {"PASS", "FAIL", "NOT CHECKED"}:
         trust_status = "NOT CHECKED"
     return {
-        "status": report.get("status") if report.get("status") in {VALID, INVALID, INCOMPLETE} else "UNKNOWN",
-        "mode": report.get("mode") if report.get("mode") in {"offline", "online"} else "unknown",
+        "status": report.get("status")
+        if report.get("status") in {VALID, INVALID, INCOMPLETE}
+        else "UNKNOWN",
+        "mode": report.get("mode")
+        if report.get("mode") in {"offline", "online"}
+        else "unknown",
         "checks": checks,
         "trust": {"status": trust_status},
     }

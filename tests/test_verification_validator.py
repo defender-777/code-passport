@@ -42,6 +42,7 @@ def _base_bundle(tmp_path, monkeypatch, **kwargs):
 # Happy path and round trip
 # ---------------------------------------------------------------------------
 
+
 def test_valid_bundle_verifies_offline_from_dir_and_zip(tmp_path, monkeypatch):
     created = _base_bundle(tmp_path, monkeypatch)
     for target in (created["zip"], created["dir"]):
@@ -53,7 +54,9 @@ def test_valid_bundle_verifies_offline_from_dir_and_zip(tmp_path, monkeypatch):
         assert check_status(report, "subject_binding") == PASS
         assert check_status(report, "bundle_integrity") == PASS
         assert check_status(report, "rekor_inclusion") == NOT_CHECKED
-        assert report["checks"]["rekor_inclusion"]["details"]["evidence_present"] is False
+        assert (
+            report["checks"]["rekor_inclusion"]["details"]["evidence_present"] is False
+        )
         assert report["bundle"]["artifact_name"] == "add.py"
         assert report["bundle"]["attestation_type"] == "HUMAN_ONLY"
         assert report["trust"]["status"] == NOT_CHECKED
@@ -77,6 +80,7 @@ def test_export_import_roundtrip(tmp_path, monkeypatch):
 # Tamper detection
 # ---------------------------------------------------------------------------
 
+
 def test_modified_artifact_detected(tmp_path, monkeypatch):
     created = _base_bundle(tmp_path, monkeypatch)
     path = tmp_path / "tampered.zip"
@@ -92,7 +96,9 @@ def test_modified_artifact_detected(tmp_path, monkeypatch):
     report = validate_bundle(path)
     assert report["status"] == INVALID
     assert check_status(report, "artifact_digest") == FAIL
-    assert report["checks"]["artifact_digest"]["error_code"] == "artifact_digest_mismatch"
+    assert (
+        report["checks"]["artifact_digest"]["error_code"] == "artifact_digest_mismatch"
+    )
     assert check_status(report, "subject_binding") == FAIL
     assert check_status(report, "dsse_signature") == PASS
     assert check_status(report, "bundle_integrity") == PASS
@@ -107,14 +113,19 @@ def test_modified_dsse_envelope_detected(tmp_path, monkeypatch):
     envelope["payload"] = base64.b64encode(
         json.dumps(payload, sort_keys=True).encode("utf-8")
     ).decode("ascii")
-    files["attestation/envelope.json"] = json.dumps(envelope, sort_keys=True, indent=2).encode()
+    files["attestation/envelope.json"] = json.dumps(
+        envelope, sort_keys=True, indent=2
+    ).encode()
     refresh_manifest(files)
     path = rewrite_zip_from_files(tmp_path / "tampered-envelope.zip", files)
     report = validate_bundle(path)
     assert report["status"] == INVALID
     assert check_status(report, "dsse_signature") == FAIL
     assert check_status(report, "intoto_statement") == FAIL
-    assert report["checks"]["intoto_statement"]["error_code"] == "statement_envelope_mismatch"
+    assert (
+        report["checks"]["intoto_statement"]["error_code"]
+        == "statement_envelope_mismatch"
+    )
 
 
 def test_invalid_signature_detected(tmp_path, monkeypatch):
@@ -124,7 +135,9 @@ def test_invalid_signature_detected(tmp_path, monkeypatch):
     sig = envelope["signatures"][0]["sig"]
     flipped = ("A" if sig[0] != "A" else "B") + sig[1:]
     envelope["signatures"][0]["sig"] = flipped
-    files["attestation/envelope.json"] = json.dumps(envelope, sort_keys=True, indent=2).encode()
+    files["attestation/envelope.json"] = json.dumps(
+        envelope, sort_keys=True, indent=2
+    ).encode()
     refresh_manifest(files)
     path = rewrite_zip_from_files(tmp_path / "bad-sig.zip", files)
     report = validate_bundle(path)
@@ -173,12 +186,15 @@ def test_invalid_in_toto_subject_digest_detected(tmp_path, monkeypatch):
     assert check_status(report, "dsse_signature") == PASS
     assert check_status(report, "intoto_statement") == PASS
     assert check_status(report, "subject_binding") == FAIL
-    assert report["checks"]["subject_binding"]["error_code"] == "subject_digest_mismatch"
+    assert (
+        report["checks"]["subject_binding"]["error_code"] == "subject_digest_mismatch"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Bundle completeness, manifest, malformed input
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     "removed,expected_code",
@@ -338,7 +354,9 @@ def test_manifest_modification_detected(tmp_path, monkeypatch):
     created = _base_bundle(tmp_path, monkeypatch)
     # editing a file without updating the manifest
     files = load_bundle(created["zip"])["files"]
-    files["passport.json"] = files["passport.json"].replace(b'"HUMAN_ONLY"', b'"HUMAN_ONLY" ')
+    files["passport.json"] = files["passport.json"].replace(
+        b'"HUMAN_ONLY"', b'"HUMAN_ONLY" '
+    )
     files["artifact/add.py"] += b"\n"
     path = rewrite_zip_from_files(tmp_path / "manifest-mismatch.zip", files)
     report = validate_bundle(path)
@@ -352,7 +370,9 @@ def test_manifest_modification_detected(tmp_path, monkeypatch):
     files = load_bundle(created["zip"])["files"]
     manifest = json.loads(files["verification/manifest.json"])
     manifest["files"][0]["sha256"] = "0" * 64
-    files["verification/manifest.json"] = json.dumps(manifest, sort_keys=True, indent=2).encode()
+    files["verification/manifest.json"] = json.dumps(
+        manifest, sort_keys=True, indent=2
+    ).encode()
     path = rewrite_zip_from_files(tmp_path / "manifest-tampered.zip", files)
     report = validate_bundle(path)
     assert report["status"] == INVALID
@@ -364,6 +384,7 @@ def test_manifest_modification_detected(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Trust policy
 # ---------------------------------------------------------------------------
+
 
 def test_trusted_signer_policy(tmp_path, monkeypatch):
     pair = install_env_keys(monkeypatch)
@@ -410,6 +431,7 @@ def test_trust_policy_validation_errors():
 # ---------------------------------------------------------------------------
 # Rekor evidence (offline)
 # ---------------------------------------------------------------------------
+
 
 def test_missing_rekor_evidence_is_optional_offline(tmp_path, monkeypatch):
     created = _base_bundle(tmp_path, monkeypatch)
@@ -485,7 +507,10 @@ def test_invalid_rekor_evidence_bad_checkpoint_signature(tmp_path, monkeypatch):
     report = validate_bundle(created["zip"], trust_policy=policy)
     assert report["status"] == INVALID
     assert check_status(report, "rekor_inclusion") == FAIL
-    assert report["checks"]["rekor_inclusion"]["error_code"] == "rekor_checkpoint_signature_invalid"
+    assert (
+        report["checks"]["rekor_inclusion"]["error_code"]
+        == "rekor_checkpoint_signature_invalid"
+    )
 
 
 def test_invalid_rekor_evidence_wrong_log_key(tmp_path, monkeypatch):

@@ -26,13 +26,17 @@ from verification.report import format_human  # noqa: E402
 from verification.validator import load_bundle, validate_bundle  # noqa: E402
 
 ARTIFACT_NAME = "greeting.py"
-CODE = '''def greet(name: str) -> str:
+CODE = """def greet(name: str) -> str:
     return f"Hello, {name}!"
-'''
+"""
 
 
 def main() -> int:
-    out_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="code-passport-bundle-"))
+    out_dir = (
+        Path(sys.argv[1]).resolve()
+        if len(sys.argv) > 1
+        else Path(tempfile.mkdtemp(prefix="code-passport-bundle-"))
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Ephemeral generated keys for this demo only.
@@ -91,7 +95,15 @@ def main() -> int:
     print("\n=== 4. CLI exit codes (0=VALID, 1=INVALID, 2=INCOMPLETE, 3=ERROR) ===")
     for path in (zip_path, tampered_artifact):
         proc = subprocess.run(
-            [sys.executable, "-m", "verification.cli", "verify", str(path), "--offline", "--json"],
+            [
+                sys.executable,
+                "-m",
+                "verification.cli",
+                "verify",
+                str(path),
+                "--offline",
+                "--json",
+            ],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

@@ -45,7 +45,9 @@ class RekorClient:
         self.base_url = (
             base_url or os.getenv("REKOR_URL") or DEFAULT_REKOR_URL
         ).rstrip("/")
-        self.timeout = timeout if timeout is not None else float(os.getenv("REKOR_TIMEOUT", "15"))
+        self.timeout = (
+            timeout if timeout is not None else float(os.getenv("REKOR_TIMEOUT", "15"))
+        )
         if enabled is None:
             env_enabled = os.getenv("REKOR_ENABLED", "true").strip().lower()
             enabled = env_enabled not in {"0", "false", "no", "off"}
@@ -56,7 +58,9 @@ class RekorClient:
         return httpx.Client(timeout=self.timeout, transport=self._transport)
 
     @staticmethod
-    def _unavailable(exc: Exception | str, *, code: str = "rekor_unavailable") -> dict[str, Any]:
+    def _unavailable(
+        exc: Exception | str, *, code: str = "rekor_unavailable"
+    ) -> dict[str, Any]:
         return {
             "ok": False,
             "rekor_available": False,
@@ -87,10 +91,14 @@ class RekorClient:
             }
         if public_key_pem is None:
             try:
-                public_key_pem = load_public_key().public_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
-                ).decode("utf-8")
+                public_key_pem = (
+                    load_public_key()
+                    .public_bytes(
+                        encoding=serialization.Encoding.PEM,
+                        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                    )
+                    .decode("utf-8")
+                )
             except KeyConfigError as exc:
                 return {
                     "ok": False,
@@ -104,8 +112,12 @@ class RekorClient:
             "apiVersion": "0.0.1",
             "spec": {
                 "proposedContent": {
-                    "envelope": json.dumps(envelope, separators=(",", ":"), sort_keys=True),
-                    "verifiers": [base64.b64encode(public_key_pem.encode("utf-8")).decode("ascii")],
+                    "envelope": json.dumps(
+                        envelope, separators=(",", ":"), sort_keys=True
+                    ),
+                    "verifiers": [
+                        base64.b64encode(public_key_pem.encode("utf-8")).decode("ascii")
+                    ],
                 }
             },
         }
@@ -114,12 +126,17 @@ class RekorClient:
                 response = client.post(
                     f"{self.base_url}/api/v1/log/entries",
                     json=entry,
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
                 )
         except httpx.TimeoutException:
             return self._unavailable("Rekor request timed out", code="rekor_timeout")
         except httpx.HTTPError as exc:
-            return self._unavailable(f"Rekor request failed: {exc}", code="rekor_network_error")
+            return self._unavailable(
+                f"Rekor request failed: {exc}", code="rekor_network_error"
+            )
 
         if response.status_code >= 400:
             detail: Any
@@ -142,9 +159,14 @@ class RekorClient:
         try:
             body = response.json()
         except Exception as exc:  # noqa: BLE001
-            return self._unavailable(f"Rekor returned non-JSON response: {exc}", code="rekor_invalid_response")
+            return self._unavailable(
+                f"Rekor returned non-JSON response: {exc}",
+                code="rekor_invalid_response",
+            )
         if not isinstance(body, dict) or not body:
-            return self._unavailable("Rekor returned an empty entry response", code="rekor_invalid_response")
+            return self._unavailable(
+                "Rekor returned an empty entry response", code="rekor_invalid_response"
+            )
 
         uuid = next(iter(body.keys()))
         record = body[uuid] if isinstance(body[uuid], dict) else {}
@@ -164,7 +186,12 @@ class RekorClient:
     def get_entry(self, uuid: str) -> dict[str, Any]:
         """Retrieve a transparency log entry by UUID."""
         if not uuid:
-            return {"ok": False, "rekor_available": True, "error": "uuid is required", "code": "invalid_request"}
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": "uuid is required",
+                "code": "invalid_request",
+            }
         if not self.enabled:
             return {
                 "ok": False,
@@ -182,7 +209,9 @@ class RekorClient:
         except httpx.TimeoutException:
             return self._unavailable("Rekor request timed out", code="rekor_timeout")
         except httpx.HTTPError as exc:
-            return self._unavailable(f"Rekor request failed: {exc}", code="rekor_network_error")
+            return self._unavailable(
+                f"Rekor request failed: {exc}", code="rekor_network_error"
+            )
 
         if response.status_code == 404:
             return {
@@ -203,12 +232,17 @@ class RekorClient:
         try:
             body = response.json()
         except Exception as exc:  # noqa: BLE001
-            return self._unavailable(f"Rekor returned non-JSON response: {exc}", code="rekor_invalid_response")
+            return self._unavailable(
+                f"Rekor returned non-JSON response: {exc}",
+                code="rekor_invalid_response",
+            )
         record = body.get(uuid) if isinstance(body, dict) and uuid in body else None
         if record is None and isinstance(body, dict) and len(body) == 1:
             record = next(val for val in body.values() if isinstance(val, dict))
         if not isinstance(record, dict):
-            return self._unavailable("Rekor response did not contain an entry", code="rekor_invalid_response")
+            return self._unavailable(
+                "Rekor response did not contain an entry", code="rekor_invalid_response"
+            )
         decoded = self._decode_record(record)
         return {
             "ok": True,
@@ -325,12 +359,13 @@ def verify_entry(
 # Pure helpers for offline/online verification of Rekor evidence
 # ---------------------------------------------------------------------------
 
+
 def envelope_hash_candidates(envelope: dict[str, Any]) -> set[str]:
     """Return SHA-256 hashes Rekor may record for a DSSE envelope."""
     payload_bytes = decode_payload(envelope)
-    envelope_bytes = json.dumps(
-        envelope, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
+    envelope_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8"
+    )
     return {
         _sha256_hex(payload_bytes),
         _sha256_hex(str(envelope["payload"]).encode("ascii")),
@@ -417,11 +452,15 @@ def entry_binds_envelope(
     result["bound"] = bound
     if not bound:
         if hash_match is False:
-            result["reason"] = "Rekor entry payload/envelope hash does not match the local envelope"
+            result["reason"] = (
+                "Rekor entry payload/envelope hash does not match the local envelope"
+            )
         elif sig_match is False:
             result["reason"] = "Rekor entry signature does not match the local envelope"
         else:
-            result["reason"] = "Rekor entry does not record a matching hash or signature for this envelope"
+            result["reason"] = (
+                "Rekor entry does not record a matching hash or signature for this envelope"
+            )
     return result
 
 
@@ -656,7 +695,9 @@ def verify_signed_checkpoint(
             continue
         loaded.append(key)
     if not loaded:
-        result["error"] = "configured Rekor public keys are not valid Ed25519 public keys"
+        result["error"] = (
+            "configured Rekor public keys are not valid Ed25519 public keys"
+        )
         return result
     verified_signers: list[str] = []
     for sig in parsed["signatures"]:
@@ -671,5 +712,7 @@ def verify_signed_checkpoint(
     if verified_signers:
         result["valid"] = True
     else:
-        result["error"] = "no checkpoint signature verified with the trusted Rekor public key"
+        result["error"] = (
+            "no checkpoint signature verified with the trusted Rekor public key"
+        )
     return result

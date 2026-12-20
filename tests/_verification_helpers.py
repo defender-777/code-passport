@@ -40,7 +40,9 @@ def make_attestation(artifact_name="add.py", code=SAMPLE_CODE, **kwargs):
     )
 
 
-def sign_checkpoint(keypair: dict[str, str], *, origin: str, tree_size: int, root_hash_hex: str) -> str:
+def sign_checkpoint(
+    keypair: dict[str, str], *, origin: str, tree_size: int, root_hash_hex: str
+) -> str:
     private_key = serialization.load_pem_private_key(
         keypair["private_key_pem"].encode("utf-8"), password=None
     )
@@ -71,7 +73,9 @@ def make_rekor_record(
     """Build a Rekor-API-shaped record for a signed DSSE envelope."""
     payload = base64.b64decode(envelope["payload"])
     payload_hash = hashlib.sha256(payload).hexdigest()
-    envelope_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    envelope_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8"
+    )
     envelope_hash = hashlib.sha256(envelope_bytes).hexdigest()
     body = {
         "apiVersion": "0.0.1",
@@ -82,7 +86,9 @@ def make_rekor_record(
             "signatures": [
                 {
                     "signature": envelope["signatures"][0]["sig"],
-                    "verifier": base64.b64encode(public_key_pem.encode("utf-8")).decode("ascii"),
+                    "verifier": base64.b64encode(public_key_pem.encode("utf-8")).decode(
+                        "ascii"
+                    ),
                 }
             ],
         },
@@ -177,7 +183,12 @@ def make_bundle(
     result = bundle_mod.create_bundle_from_attestation(
         base / "bundle", attestation, code, **kwargs
     )
-    return {"attestation": attestation, "result": result, "zip": zip_path, "dir": base / "bundle"}
+    return {
+        "attestation": attestation,
+        "result": result,
+        "zip": zip_path,
+        "dir": base / "bundle",
+    }
 
 
 def read_files_from_bundle_dir(bundle_dir: Path) -> dict[str, bytes]:
@@ -226,7 +237,9 @@ def refresh_manifest(files: dict[str, bytes]) -> None:
     ).encode("utf-8")
 
 
-def resign_statement(files: dict[str, bytes], statement: dict[str, Any], private_key_pem: str) -> None:
+def resign_statement(
+    files: dict[str, bytes], statement: dict[str, Any], private_key_pem: str
+) -> None:
     """Replace statement.json + signed envelope with a re-signed statement."""
     private_key = serialization.load_pem_private_key(
         private_key_pem.encode("utf-8"), password=None

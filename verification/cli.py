@@ -52,25 +52,79 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", parser_class=_Parser)
 
     verify = sub.add_parser("verify", help="verify a bundle directory or ZIP archive")
-    verify.add_argument("bundle", help="path to a verification bundle (.zip or directory)")
+    verify.add_argument(
+        "bundle", help="path to a verification bundle (.zip or directory)"
+    )
     mode = verify.add_mutually_exclusive_group()
-    mode.add_argument("--offline", action="store_true", help="offline verification (default)")
-    mode.add_argument("--online", action="store_true", help="also check Rekor transparency evidence online")
-    verify.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    mode.add_argument(
+        "--offline", action="store_true", help="offline verification (default)"
+    )
+    mode.add_argument(
+        "--online",
+        action="store_true",
+        help="also check Rekor transparency evidence online",
+    )
+    verify.add_argument(
+        "--json", action="store_true", help="emit machine-readable JSON"
+    )
     verify.add_argument("--trust-policy", help="path to a trust policy JSON file")
-    verify.add_argument("--trusted-key-id", action="append", default=[], help="trusted signer key id (repeatable)")
-    verify.add_argument("--trusted-key-pem", action="append", default=[], help="path to a trusted signer public key PEM (repeatable)")
-    verify.add_argument("--require-trusted-signer", action="store_true", help="fail when no trusted signer matches")
-    verify.add_argument("--trusted-rekor-key", action="append", default=[], help="path to a trusted Rekor checkpoint public key PEM (repeatable)")
-    verify.add_argument("--trusted-rekor-origin", action="append", default=[], help="trusted checkpoint origin (repeatable)")
-    verify.add_argument("--allowed-rekor-log-id", action="append", default=[], help="allowed Rekor log id (repeatable)")
-    verify.add_argument("--no-require-rekor-checkpoint", action="store_true", help="allow inclusion pass without a verified checkpoint signature")
-    verify.add_argument("--rekor-url", help="override the Rekor base URL for online checks")
-    verify.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds for online checks")
+    verify.add_argument(
+        "--trusted-key-id",
+        action="append",
+        default=[],
+        help="trusted signer key id (repeatable)",
+    )
+    verify.add_argument(
+        "--trusted-key-pem",
+        action="append",
+        default=[],
+        help="path to a trusted signer public key PEM (repeatable)",
+    )
+    verify.add_argument(
+        "--require-trusted-signer",
+        action="store_true",
+        help="fail when no trusted signer matches",
+    )
+    verify.add_argument(
+        "--trusted-rekor-key",
+        action="append",
+        default=[],
+        help="path to a trusted Rekor checkpoint public key PEM (repeatable)",
+    )
+    verify.add_argument(
+        "--trusted-rekor-origin",
+        action="append",
+        default=[],
+        help="trusted checkpoint origin (repeatable)",
+    )
+    verify.add_argument(
+        "--allowed-rekor-log-id",
+        action="append",
+        default=[],
+        help="allowed Rekor log id (repeatable)",
+    )
+    verify.add_argument(
+        "--no-require-rekor-checkpoint",
+        action="store_true",
+        help="allow inclusion pass without a verified checkpoint signature",
+    )
+    verify.add_argument(
+        "--rekor-url", help="override the Rekor base URL for online checks"
+    )
+    verify.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="HTTP timeout in seconds for online checks",
+    )
 
     inspect = sub.add_parser("inspect", help="list bundle contents without verifying")
-    inspect.add_argument("bundle", help="path to a verification bundle (.zip or directory)")
-    inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    inspect.add_argument(
+        "bundle", help="path to a verification bundle (.zip or directory)"
+    )
+    inspect.add_argument(
+        "--json", action="store_true", help="emit machine-readable JSON"
+    )
     return parser
 
 
@@ -89,7 +143,9 @@ def _resolve_policy(args: argparse.Namespace) -> TrustPolicy:
     data: dict[str, Any] = {}
     if args.trust_policy:
         try:
-            data.update(json.loads(_read_optional_file(args.trust_policy, "trust policy")))
+            data.update(
+                json.loads(_read_optional_file(args.trust_policy, "trust policy"))
+            )
         except json.JSONDecodeError as exc:
             raise _CliError(f"trust policy file is not valid JSON: {exc}") from exc
         if not isinstance(data, dict):
@@ -155,14 +211,18 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         summary = inspect_bundle(bundle_path)
     except BundleLoadError as exc:
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc), "code": exc.code}, indent=2))
+            print(
+                json.dumps({"ok": False, "error": str(exc), "code": exc.code}, indent=2)
+            )
         else:
             print(f"cannot inspect bundle: {exc}", file=sys.stderr)
         return EXIT_ERROR
     if args.json:
         print(json.dumps(summary, sort_keys=True, indent=2))
     else:
-        print(f"Bundle: {summary['source']} ({summary['kind']}, {summary['file_count']} files)")
+        print(
+            f"Bundle: {summary['source']} ({summary['kind']}, {summary['file_count']} files)"
+        )
         if summary.get("artifact"):
             art = summary["artifact"]
             print(f"Artifact: {art.get('name')} sha256={art.get('sha256')}")

@@ -181,13 +181,15 @@ def build_report(
         "checks": ordered_checks,
         "trust": trust_result,
         "summary": {
-            "passed": sum(
-                1 for c in ordered_checks.values() if c["status"] == PASS
-            ),
+            "passed": sum(1 for c in ordered_checks.values() if c["status"] == PASS),
             "failed": len(failed),
             "not_checked": len(not_checked),
             "tests": [
-                {"id": cid, "label": ordered_checks[cid]["label"], "status": ordered_checks[cid]["status"]}
+                {
+                    "id": cid,
+                    "label": ordered_checks[cid]["label"],
+                    "status": ordered_checks[cid]["status"],
+                }
                 for cid, _ in CHECK_ORDER
             ],
         },
@@ -223,7 +225,9 @@ def format_human(report: dict[str, Any]) -> str:
     """Readable multi-line rendering of a verification report."""
     lines: list[str] = []
     lines.append("CODE PASSPORT VERIFICATION REPORT")
-    lines.append(f"Status: {report.get('status', 'UNKNOWN')} (mode: {report.get('mode', 'unknown')})")
+    lines.append(
+        f"Status: {report.get('status', 'UNKNOWN')} (mode: {report.get('mode', 'unknown')})"
+    )
     bundle = report.get("bundle") or {}
     lines.append(f"Artifact: {bundle.get('artifact_name') or 'unavailable'}")
     lines.append(f"Artifact SHA-256: {bundle.get('artifact_sha256') or 'unavailable'}")

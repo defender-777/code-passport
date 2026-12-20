@@ -144,7 +144,9 @@ def test_online_rekor_body_mismatch_with_bundle_fails(tmp_path, monkeypatch):
     )
     assert report["status"] == INVALID
     assert report["checks"]["rekor_inclusion"]["status"] == FAIL
-    assert report["checks"]["rekor_inclusion"]["error_code"] == "rekor_evidence_mismatch"
+    assert (
+        report["checks"]["rekor_inclusion"]["error_code"] == "rekor_evidence_mismatch"
+    )
 
 
 def test_online_requested_without_rekor_reference_is_incomplete(tmp_path, monkeypatch):

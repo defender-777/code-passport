@@ -81,12 +81,17 @@ class BundleLoadError(ValueError):
 # Safe bundle loading
 # ---------------------------------------------------------------------------
 
+
 def _split_safe_name(name: str, limits: BundleLimits) -> list[str]:
     """Validate an archive-relative path and return its components."""
     if not isinstance(name, str) or not name:
-        raise BundleLoadError("archive entry has an empty name", code="unsafe_bundle_path")
+        raise BundleLoadError(
+            "archive entry has an empty name", code="unsafe_bundle_path"
+        )
     if "\x00" in name:
-        raise BundleLoadError("archive entry name contains a NUL byte", code="unsafe_bundle_path")
+        raise BundleLoadError(
+            "archive entry name contains a NUL byte", code="unsafe_bundle_path"
+        )
     if "\\" in name:
         raise BundleLoadError(
             f"archive entry uses backslashes: {name!r}", code="unsafe_bundle_path"
@@ -97,7 +102,9 @@ def _split_safe_name(name: str, limits: BundleLimits) -> list[str]:
             code="unsafe_bundle_path",
         )
     if len(name) > limits.max_path_length:
-        raise BundleLoadError("archive entry path is too long", code="unsafe_bundle_path")
+        raise BundleLoadError(
+            "archive entry path is too long", code="unsafe_bundle_path"
+        )
     raw_parts = name.split("/")
     parts: list[str] = []
     for part in raw_parts:
@@ -130,7 +137,9 @@ def _split_safe_name(name: str, limits: BundleLimits) -> list[str]:
     return parts
 
 
-def _strip_common_root(entries: list[tuple[list[str], Any]]) -> list[tuple[list[str], Any]]:
+def _strip_common_root(
+    entries: list[tuple[list[str], Any]],
+) -> list[tuple[list[str], Any]]:
     """Strip a single shared top-level directory (e.g. verification-bundle/)."""
     files = [parts for parts, _ in entries if len(parts) > 1]
     if not files or len(files) != len(entries):
@@ -142,7 +151,8 @@ def _strip_common_root(entries: list[tuple[list[str], Any]]) -> list[tuple[list[
             new_parts = parts[1:]
             if not new_parts:
                 raise BundleLoadError(
-                    "archive entry resolves to the bundle root", code="unsafe_bundle_path"
+                    "archive entry resolves to the bundle root",
+                    code="unsafe_bundle_path",
                 )
             stripped.append((new_parts, payload))
         return stripped
@@ -153,7 +163,9 @@ def _load_zip_bundle(path: Path, limits: BundleLimits) -> dict[str, bytes]:
     try:
         size = path.stat().st_size
     except OSError as exc:
-        raise BundleLoadError(f"cannot read bundle: {exc}", code="bundle_unreadable") from None
+        raise BundleLoadError(
+            f"cannot read bundle: {exc}", code="bundle_unreadable"
+        ) from None
     if size > limits.max_archive_bytes:
         raise BundleLoadError(
             f"archive is {size} bytes, above the {limits.max_archive_bytes} byte limit",
@@ -162,9 +174,13 @@ def _load_zip_bundle(path: Path, limits: BundleLimits) -> dict[str, bytes]:
     try:
         archive = zipfile.ZipFile(path)
     except zipfile.BadZipFile as exc:
-        raise BundleLoadError(f"bundle is not a valid ZIP archive: {exc}", code="invalid_zip") from None
+        raise BundleLoadError(
+            f"bundle is not a valid ZIP archive: {exc}", code="invalid_zip"
+        ) from None
     except OSError as exc:
-        raise BundleLoadError(f"cannot read bundle: {exc}", code="bundle_unreadable") from None
+        raise BundleLoadError(
+            f"cannot read bundle: {exc}", code="bundle_unreadable"
+        ) from None
     with archive:
         infos = archive.infolist()
         if len(infos) > limits.max_files:
@@ -180,7 +196,10 @@ def _load_zip_bundle(path: Path, limits: BundleLimits) -> dict[str, bytes]:
                 _split_safe_name(name.rstrip("/"), limits)
                 continue
             if info.flag_bits & 0x1:
-                raise BundleLoadError("encrypted archive entries are not supported", code="encrypted_archive")
+                raise BundleLoadError(
+                    "encrypted archive entries are not supported",
+                    code="encrypted_archive",
+                )
             mode_bits = stat.S_IFMT((info.external_attr >> 16) & 0xFFFF)
             if mode_bits == stat.S_IFLNK:
                 raise BundleLoadError(
@@ -202,16 +221,20 @@ def _load_zip_bundle(path: Path, limits: BundleLimits) -> dict[str, bytes]:
             rel = "/".join(parts)
             if rel in files:
                 raise BundleLoadError(
-                    f"archive contains a duplicate entry: {rel}", code="duplicate_bundle_path"
+                    f"archive contains a duplicate entry: {rel}",
+                    code="duplicate_bundle_path",
                 )
             try:
                 with archive.open(info) as handle:
                     data = handle.read(limits.max_file_bytes + 1)
             except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
-                raise BundleLoadError(f"cannot read archive entry {rel}: {exc}", code="invalid_zip") from None
+                raise BundleLoadError(
+                    f"cannot read archive entry {rel}: {exc}", code="invalid_zip"
+                ) from None
             if len(data) > limits.max_file_bytes:
                 raise BundleLoadError(
-                    f"archive entry {rel} exceeds the per-file size limit", code="archive_too_large"
+                    f"archive entry {rel} exceeds the per-file size limit",
+                    code="archive_too_large",
                 )
             total += len(data)
             if total > limits.max_total_bytes:
@@ -232,29 +255,39 @@ def _load_directory_bundle(root: Path, limits: BundleLimits) -> dict[str, bytes]
         rel_dir = current_path.relative_to(root)
         depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
         if depth > limits.max_depth:
-            raise BundleLoadError("bundle directory is nested too deeply", code="bundle_too_deep")
+            raise BundleLoadError(
+                "bundle directory is nested too deeply", code="bundle_too_deep"
+            )
         for entry_name in list(dirnames) + list(filenames):
             p = current_path / entry_name
             if p.is_symlink():
                 raise BundleLoadError(
-                    f"bundle contains a symbolic link: {p.name}", code="unsafe_bundle_path"
+                    f"bundle contains a symbolic link: {p.name}",
+                    code="unsafe_bundle_path",
                 )
         for filename in filenames:
             p = current_path / filename
             rel_parts = list(p.relative_to(root).parts)
             if len(rel_parts) > limits.max_depth:
-                raise BundleLoadError("bundle directory is nested too deeply", code="bundle_too_deep")
+                raise BundleLoadError(
+                    "bundle directory is nested too deeply", code="bundle_too_deep"
+                )
             try:
                 st = p.lstat()
             except OSError as exc:
-                raise BundleLoadError(f"cannot read bundle file: {exc}", code="bundle_unreadable") from None
+                raise BundleLoadError(
+                    f"cannot read bundle file: {exc}", code="bundle_unreadable"
+                ) from None
             if not stat.S_ISREG(st.st_mode):
                 raise BundleLoadError(
-                    f"bundle contains a non-regular file: {p.name}", code="unsafe_bundle_path"
+                    f"bundle contains a non-regular file: {p.name}",
+                    code="unsafe_bundle_path",
                 )
             count += 1
             if count > limits.max_files:
-                raise BundleLoadError("bundle contains too many files", code="too_many_files")
+                raise BundleLoadError(
+                    "bundle contains too many files", code="too_many_files"
+                )
             if st.st_size > limits.max_file_bytes:
                 raise BundleLoadError(
                     f"bundle file {p.name} exceeds the per-file size limit",
@@ -263,12 +296,15 @@ def _load_directory_bundle(root: Path, limits: BundleLimits) -> dict[str, bytes]
             total += st.st_size
             if total > limits.max_total_bytes:
                 raise BundleLoadError(
-                    "bundle total size exceeds the configured limit", code="archive_too_large"
+                    "bundle total size exceeds the configured limit",
+                    code="archive_too_large",
                 )
             try:
                 files["/".join(rel_parts)] = p.read_bytes()
             except OSError as exc:
-                raise BundleLoadError(f"cannot read bundle file: {exc}", code="bundle_unreadable") from None
+                raise BundleLoadError(
+                    f"cannot read bundle file: {exc}", code="bundle_unreadable"
+                ) from None
     return files
 
 
@@ -277,17 +313,23 @@ def load_bundle(path: str | Path, limits: BundleLimits | None = None) -> dict[st
     limits = limits or BundleLimits()
     target = Path(path)
     if not target.exists():
-        raise BundleLoadError(f"bundle path does not exist: {target}", code="bundle_not_found")
+        raise BundleLoadError(
+            f"bundle path does not exist: {target}", code="bundle_not_found"
+        )
     if target.is_dir():
         if target.is_symlink():
-            raise BundleLoadError("bundle path must not be a symbolic link", code="unsafe_bundle_path")
+            raise BundleLoadError(
+                "bundle path must not be a symbolic link", code="unsafe_bundle_path"
+            )
         files = _load_directory_bundle(target, limits)
         kind = "directory"
     elif target.is_file():
         files = _load_zip_bundle(target, limits)
         kind = "zip"
     else:
-        raise BundleLoadError("bundle path is neither a file nor a directory", code="bundle_unreadable")
+        raise BundleLoadError(
+            "bundle path is neither a file nor a directory", code="bundle_unreadable"
+        )
     if not files:
         raise BundleLoadError("bundle contains no files", code="empty_bundle")
     return {
@@ -303,6 +345,7 @@ def load_bundle(path: str | Path, limits: BundleLimits | None = None) -> dict[st
 # Small parsing helpers
 # ---------------------------------------------------------------------------
 
+
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -314,7 +357,11 @@ def _parse_json_object(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     raw = files.get(path)
     if raw is None:
-        return None, {"code": "missing_file", "file": path, "message": f"{path} is missing"}
+        return None, {
+            "code": "missing_file",
+            "file": path,
+            "message": f"{path} is missing",
+        }
     if len(raw) > limits.max_json_bytes:
         return None, {
             "code": "json_too_large",
@@ -358,6 +405,7 @@ def _check_public_key(pem_bytes: bytes) -> tuple[Ed25519PublicKey | None, str | 
 # Individual checks
 # ---------------------------------------------------------------------------
 
+
 def _checks_bundle_integrity(
     files: dict[str, bytes],
     limits: BundleLimits,
@@ -379,15 +427,30 @@ def _checks_bundle_integrity(
             problems.append(err)
         details["parse_errors"] = parse_errors
     if key_error is not None:
-        problems.append({"code": "invalid_public_key", "file": bundle_mod.PUBLIC_KEY_PATH, "message": key_error})
+        problems.append(
+            {
+                "code": "invalid_public_key",
+                "file": bundle_mod.PUBLIC_KEY_PATH,
+                "message": key_error,
+            }
+        )
 
     if manifest_obj is not None:
         manifest = manifest_obj
         if manifest.get("format") != bundle_mod.FORMAT_MANIFEST:
-            problems.append({"code": "invalid_manifest_format", "file": bundle_mod.MANIFEST_PATH})
+            problems.append(
+                {"code": "invalid_manifest_format", "file": bundle_mod.MANIFEST_PATH}
+            )
         self_integrity = manifest.get("self_integrity")
-        if not isinstance(self_integrity, dict) or not isinstance(self_integrity.get("value"), str):
-            problems.append({"code": "manifest_self_integrity_missing", "file": bundle_mod.MANIFEST_PATH})
+        if not isinstance(self_integrity, dict) or not isinstance(
+            self_integrity.get("value"), str
+        ):
+            problems.append(
+                {
+                    "code": "manifest_self_integrity_missing",
+                    "file": bundle_mod.MANIFEST_PATH,
+                }
+            )
         else:
             body = {k: v for k, v in manifest.items() if k != "self_integrity"}
             try:
@@ -405,12 +468,16 @@ def _checks_bundle_integrity(
                 )
         entries = manifest.get("files")
         if not isinstance(entries, list) or not entries:
-            problems.append({"code": "manifest_files_invalid", "file": bundle_mod.MANIFEST_PATH})
+            problems.append(
+                {"code": "manifest_files_invalid", "file": bundle_mod.MANIFEST_PATH}
+            )
             entries = []
         listed: set[str] = set()
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-                problems.append({"code": "manifest_entry_invalid", "file": bundle_mod.MANIFEST_PATH})
+                problems.append(
+                    {"code": "manifest_entry_invalid", "file": bundle_mod.MANIFEST_PATH}
+                )
                 continue
             rel = entry["path"]
             if rel in listed:
@@ -423,7 +490,10 @@ def _checks_bundle_integrity(
                     problems.append({"code": "missing_listed_file", "file": rel})
                 continue
             expected_sha = entry.get("sha256")
-            if not isinstance(expected_sha, str) or _sha256_hex(data) != expected_sha.lower():
+            if (
+                not isinstance(expected_sha, str)
+                or _sha256_hex(data) != expected_sha.lower()
+            ):
                 problems.append(
                     {
                         "code": "manifest_digest_mismatch",
@@ -442,7 +512,9 @@ def _checks_bundle_integrity(
                         "computed": len(data),
                     }
                 )
-        unlisted = sorted(p for p in files if p != bundle_mod.MANIFEST_PATH and p not in listed)
+        unlisted = sorted(
+            p for p in files if p != bundle_mod.MANIFEST_PATH and p not in listed
+        )
         if unlisted:
             problems.append({"code": "unlisted_bundle_files", "files": unlisted})
         required_files = manifest.get("required_files")
@@ -455,14 +527,19 @@ def _checks_bundle_integrity(
             for path in REQUIRED_FILES:
                 if path != bundle_mod.MANIFEST_PATH and path not in required_files:
                     # artifact path is dynamic and added separately
-                    problems.append({"code": "manifest_does_not_mark_required", "file": path})
+                    problems.append(
+                        {"code": "manifest_does_not_mark_required", "file": path}
+                    )
         details["manifest_files_checked"] = len(listed)
 
     if passport_obj is not None and key_id_from_key is not None:
         signer = passport_obj.get("signer")
         if not isinstance(signer, dict):
             problems.append({"code": "invalid_passport_signer"})
-        elif isinstance(signer.get("key_id"), str) and signer["key_id"] != key_id_from_key:
+        elif (
+            isinstance(signer.get("key_id"), str)
+            and signer["key_id"] != key_id_from_key
+        ):
             problems.append(
                 {
                     "code": "passport_key_id_mismatch",
@@ -482,12 +559,20 @@ def _checks_bundle_integrity(
                 unique_problems.append(p)
         details["problems"] = unique_problems
         first = unique_problems[0]
-        reason = first.get("message") or (first.get("code", "integrity problem") + (
-            f": {first.get('file')}" if first.get("file") else ""
-        ))
+        reason = first.get("message") or (
+            first.get("code", "integrity problem")
+            + (f": {first.get('file')}" if first.get("file") else "")
+        )
         code = first.get("code", "bundle_integrity_failed")
-        return fail_check(label, f"bundle integrity check failed: {reason}", error_code=code, details=details)
-    return pass_check(label, reason="manifest, required files and digests are intact", details=details)
+        return fail_check(
+            label,
+            f"bundle integrity check failed: {reason}",
+            error_code=code,
+            details=details,
+        )
+    return pass_check(
+        label, reason="manifest, required files and digests are intact", details=details
+    )
 
 
 def _check_artifact_digest(
@@ -500,31 +585,77 @@ def _check_artifact_digest(
         return not_checked_check(label, "passport.json is unavailable"), None, None
     artifact_obj = passport_obj.get("artifact")
     if not isinstance(artifact_obj, dict):
-        return fail_check(label, "passport.json has no artifact section", error_code="invalid_passport"), None, None
+        return (
+            fail_check(
+                label,
+                "passport.json has no artifact section",
+                error_code="invalid_passport",
+            ),
+            None,
+            None,
+        )
     name = artifact_obj.get("name")
-    rel_path = artifact_obj.get("path") or (f"artifact/{name}" if isinstance(name, str) else None)
+    rel_path = artifact_obj.get("path") or (
+        f"artifact/{name}" if isinstance(name, str) else None
+    )
     expected_sha = artifact_obj.get("sha256")
-    if not isinstance(name, str) or not isinstance(rel_path, str) or not isinstance(expected_sha, str):
-        return fail_check(label, "passport artifact name, path or sha256 is missing", error_code="invalid_passport"), None, None
+    if (
+        not isinstance(name, str)
+        or not isinstance(rel_path, str)
+        or not isinstance(expected_sha, str)
+    ):
+        return (
+            fail_check(
+                label,
+                "passport artifact name, path or sha256 is missing",
+                error_code="invalid_passport",
+            ),
+            None,
+            None,
+        )
     try:
         bundle_mod.sanitize_artifact_name(name)
     except bundle_mod.BundleError as exc:
-        return fail_check(label, f"invalid artifact name in passport: {exc}", error_code="invalid_passport"), None, None
+        return (
+            fail_check(
+                label,
+                f"invalid artifact name in passport: {exc}",
+                error_code="invalid_passport",
+            ),
+            None,
+            None,
+        )
     if rel_path != f"artifact/{name}":
-        return fail_check(
-            label,
-            "passport artifact path does not match artifact/<name>",
-            error_code="invalid_artifact_path",
-        ), None, None
+        return (
+            fail_check(
+                label,
+                "passport artifact path does not match artifact/<name>",
+                error_code="invalid_artifact_path",
+            ),
+            None,
+            None,
+        )
     data = files.get(rel_path)
     if data is None:
-        return fail_check(
-            label,
-            f"artifact file is missing from the bundle: {rel_path}",
-            error_code="missing_artifact",
-        ), None, None
+        return (
+            fail_check(
+                label,
+                f"artifact file is missing from the bundle: {rel_path}",
+                error_code="missing_artifact",
+            ),
+            None,
+            None,
+        )
     if len(data) > limits.max_file_bytes:
-        return fail_check(label, "artifact exceeds the configured size limit", error_code="artifact_too_large"), None, None
+        return (
+            fail_check(
+                label,
+                "artifact exceeds the configured size limit",
+                error_code="artifact_too_large",
+            ),
+            None,
+            None,
+        )
     computed = _sha256_hex(data)
     details = {
         "artifact": rel_path,
@@ -533,21 +664,35 @@ def _check_artifact_digest(
         "size": len(data),
     }
     if computed != expected_sha.lower():
-        return fail_check(
-            label,
-            "artifact bytes do not match the SHA-256 recorded in passport.json",
-            error_code="artifact_digest_mismatch",
-            details=details,
-        ), data, computed
+        return (
+            fail_check(
+                label,
+                "artifact bytes do not match the SHA-256 recorded in passport.json",
+                error_code="artifact_digest_mismatch",
+                details=details,
+            ),
+            data,
+            computed,
+        )
     expected_size = artifact_obj.get("size")
     if isinstance(expected_size, int) and expected_size != len(data):
-        return fail_check(
-            label,
-            "artifact size does not match the size recorded in passport.json",
-            error_code="artifact_size_mismatch",
-            details=details,
-        ), data, computed
-    return pass_check(label, reason="artifact SHA-256 matches passport.json", details=details), data, computed
+        return (
+            fail_check(
+                label,
+                "artifact size does not match the size recorded in passport.json",
+                error_code="artifact_size_mismatch",
+                details=details,
+            ),
+            data,
+            computed,
+        )
+    return (
+        pass_check(
+            label, reason="artifact SHA-256 matches passport.json", details=details
+        ),
+        data,
+        computed,
+    )
 
 
 def _check_dsse_signature(
@@ -578,7 +723,9 @@ def _check_dsse_signature(
         payload_bytes = dsse.decode_payload(envelope)
         pae_bytes = dsse.pae(envelope["payloadType"], payload_bytes)
     except (DSSEError, KeyError, TypeError) as exc:
-        return fail_check(label, f"invalid DSSE envelope: {exc}", error_code="invalid_envelope"), envelope
+        return fail_check(
+            label, f"invalid DSSE envelope: {exc}", error_code="invalid_envelope"
+        ), envelope
     result = dsse.verify_envelope(envelope, public_key, verify_statement=False)
     if not result.get("valid"):
         return fail_check(
@@ -612,12 +759,20 @@ def _check_intoto_statement(
     try:
         intoto.validate_statement(statement)
     except StatementError as exc:
-        return fail_check(label, f"in-toto Statement v1 is invalid: {exc}", error_code="invalid_statement"), statement
+        return fail_check(
+            label,
+            f"in-toto Statement v1 is invalid: {exc}",
+            error_code="invalid_statement",
+        ), statement
     if envelope is not None:
         try:
             payload_statement = dsse.parse_envelope_payload(envelope)
         except DSSEError as exc:
-            return fail_check(label, f"signed payload is not a valid statement: {exc}", error_code="invalid_statement"), statement
+            return fail_check(
+                label,
+                f"signed payload is not a valid statement: {exc}",
+                error_code="invalid_statement",
+            ), statement
         if payload_statement != statement:
             return fail_check(
                 label,
@@ -626,7 +781,11 @@ def _check_intoto_statement(
             ), statement
     subject = (statement.get("subject") or [{}])[0]
     predicate = statement.get("predicate") or {}
-    authorship = predicate.get("authorship") if isinstance(predicate.get("authorship"), dict) else {}
+    authorship = (
+        predicate.get("authorship")
+        if isinstance(predicate.get("authorship"), dict)
+        else {}
+    )
     return pass_check(
         label,
         reason="in-toto Statement v1 is structurally valid and matches the signed payload",
@@ -653,9 +812,15 @@ def _check_subject_binding(
         return not_checked_check(label, "artifact is unavailable")
     subject = (statement.get("subject") or [{}])[0]
     if not isinstance(subject, dict):
-        return fail_check(label, "statement subject is malformed", error_code="invalid_subject")
+        return fail_check(
+            label, "statement subject is malformed", error_code="invalid_subject"
+        )
     subject_name = subject.get("name")
-    subject_sha = ((subject.get("digest") or {}).get("sha256") if isinstance(subject.get("digest"), dict) else None)
+    subject_sha = (
+        (subject.get("digest") or {}).get("sha256")
+        if isinstance(subject.get("digest"), dict)
+        else None
+    )
     artifact_name = None
     if passport_obj is not None and isinstance(passport_obj.get("artifact"), dict):
         artifact_name = passport_obj["artifact"].get("name")
@@ -679,18 +844,31 @@ def _check_subject_binding(
             error_code="subject_digest_mismatch",
             details=details,
         )
-    return pass_check(label, reason="attestation subject matches the artifact name and digest", details=details)
+    return pass_check(
+        label,
+        reason="attestation subject matches the artifact name and digest",
+        details=details,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Rekor transparency checks
 # ---------------------------------------------------------------------------
 
-def _rekor_fail(reason: str, code: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+
+def _rekor_fail(
+    reason: str, code: str, details: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return fail_check("Rekor inclusion", reason, error_code=code, details=details)
 
 
-def _rekor_not_checked(reason: str, *, evidence_present: bool, details: dict[str, Any] | None = None, code: str | None = None) -> dict[str, Any]:
+def _rekor_not_checked(
+    reason: str,
+    *,
+    evidence_present: bool,
+    details: dict[str, Any] | None = None,
+    code: str | None = None,
+) -> dict[str, Any]:
     merged = {"evidence_present": evidence_present}
     if details:
         merged.update(details)
@@ -756,7 +934,9 @@ def _check_rekor_evidence(
     details["log_id"] = entry_log_id_norm
 
     if policy.allowed_rekor_log_ids:
-        allowed = {str(v).lower().removeprefix("sha256:") for v in policy.allowed_rekor_log_ids}
+        allowed = {
+            str(v).lower().removeprefix("sha256:") for v in policy.allowed_rekor_log_ids
+        }
         if entry_log_id_norm is None:
             return _rekor_not_checked(
                 "Rekor entry has no log id; cannot check the trusted-log allowlist",
@@ -773,7 +953,10 @@ def _check_rekor_evidence(
 
     # Inclusion proof
     proof_valid = False
-    checkpoint_info: dict[str, Any] = {"present": checkpoint_note is not None, "verified": False}
+    checkpoint_info: dict[str, Any] = {
+        "present": checkpoint_note is not None,
+        "verified": False,
+    }
     if proof_error is not None:
         return _rekor_fail(proof_error, "invalid_rekor_proof", details)
     if proof is None:
@@ -790,7 +973,9 @@ def _check_rekor_evidence(
             "rekor_leaf_mismatch",
             details,
         )
-    if entry_meta.get("log_index") is not None and proof.get("log_index") != entry_meta.get("log_index"):
+    if entry_meta.get("log_index") is not None and proof.get(
+        "log_index"
+    ) != entry_meta.get("log_index"):
         return _rekor_fail(
             "inclusion proof log_index does not match the Rekor entry",
             "rekor_log_index_mismatch",
@@ -837,16 +1022,21 @@ def _check_rekor_evidence(
                 details=details,
                 code="rekor_checkpoint_missing",
             )
-        checkpoint_info.update({"reason": "signed checkpoint not included; policy does not require it"})
+        checkpoint_info.update(
+            {"reason": "signed checkpoint not included; policy does not require it"}
+        )
     else:
         try:
             parsed_checkpoint = crypto_rekor.parse_checkpoint(checkpoint_note)
         except ValueError as exc:
-            return _rekor_fail(f"signed checkpoint is malformed: {exc}", "invalid_rekor_checkpoint", details)
-        if (
-            parsed_checkpoint["tree_size"] != proof_result.get("tree_size")
-            or parsed_checkpoint["root_hash"] != proof_result.get("expected_root")
-        ):
+            return _rekor_fail(
+                f"signed checkpoint is malformed: {exc}",
+                "invalid_rekor_checkpoint",
+                details,
+            )
+        if parsed_checkpoint["tree_size"] != proof_result.get(
+            "tree_size"
+        ) or parsed_checkpoint["root_hash"] != proof_result.get("expected_root"):
             return _rekor_fail(
                 "signed checkpoint tree size or root hash does not match the inclusion proof",
                 "rekor_checkpoint_mismatch",
@@ -869,7 +1059,11 @@ def _check_rekor_evidence(
                     details=details,
                     code="rekor_trusted_key_missing",
                 )
-            checkpoint_info.update({"reason": "no trusted Rekor public key configured; checkpoint signature unchecked"})
+            checkpoint_info.update(
+                {
+                    "reason": "no trusted Rekor public key configured; checkpoint signature unchecked"
+                }
+            )
         else:
             verified_cp = crypto_rekor.verify_signed_checkpoint(
                 checkpoint_note, policy.trusted_rekor_public_keys
@@ -919,7 +1113,11 @@ def _read_bundle_rekor_evidence(
         "has_proof_file": bundle_mod.INCLUSION_PROOF_PATH in files,
         "has_checkpoint_file": bundle_mod.SIGNED_CHECKPOINT_PATH in files,
     }
-    if not (evidence["has_entry_file"] or evidence["has_proof_file"] or evidence["has_checkpoint_file"]):
+    if not (
+        evidence["has_entry_file"]
+        or evidence["has_proof_file"]
+        or evidence["has_checkpoint_file"]
+    ):
         return evidence
     evidence["present"] = True
 
@@ -934,21 +1132,34 @@ def _read_bundle_rekor_evidence(
                 # Accept the normalized "entry" field only when body_b64 is absent.
                 if isinstance(entry_file.get("entry"), dict):
                     evidence["entry_body"] = entry_file["entry"]
-                    evidence["entry_bytes"] = hashing.canonical_json(entry_file["entry"])
+                    evidence["entry_bytes"] = hashing.canonical_json(
+                        entry_file["entry"]
+                    )
                 else:
-                    evidence["entry_error"] = "rekor_entry.json has no body_b64 or entry"
+                    evidence["entry_error"] = (
+                        "rekor_entry.json has no body_b64 or entry"
+                    )
             else:
                 try:
                     body_bytes = base64.b64decode(body_b64, validate=True)
                     entry_body = json.loads(body_bytes.decode("utf-8"))
                 except Exception:  # noqa: BLE001
-                    evidence["entry_error"] = "rekor_entry.json body_b64 is not valid base64 JSON"
+                    evidence["entry_error"] = (
+                        "rekor_entry.json body_b64 is not valid base64 JSON"
+                    )
                 else:
                     if not isinstance(entry_body, dict):
-                        evidence["entry_error"] = "rekor_entry.json entry body is not a JSON object"
+                        evidence["entry_error"] = (
+                            "rekor_entry.json entry body is not a JSON object"
+                        )
                     else:
-                        if isinstance(entry_file.get("entry"), dict) and entry_file["entry"] != entry_body:
-                            evidence["entry_error"] = "rekor_entry.json entry field does not match body_b64"
+                        if (
+                            isinstance(entry_file.get("entry"), dict)
+                            and entry_file["entry"] != entry_body
+                        ):
+                            evidence["entry_error"] = (
+                                "rekor_entry.json entry field does not match body_b64"
+                            )
                         else:
                             evidence["entry_body"] = entry_body
                             evidence["entry_bytes"] = body_bytes
@@ -966,19 +1177,27 @@ def _read_bundle_rekor_evidence(
             evidence["proof_error"] = err["message"]
         elif proof is not None:
             if proof.get("format") not in (None, bundle_mod.FORMAT_INCLUSION_PROOF):
-                evidence["proof_error"] = "inclusion_proof.json has an unexpected format"
+                evidence["proof_error"] = (
+                    "inclusion_proof.json has an unexpected format"
+                )
             elif proof.get("hash_algorithm") not in (None, "sha256"):
-                evidence["proof_error"] = "inclusion_proof.json uses an unsupported hash algorithm"
+                evidence["proof_error"] = (
+                    "inclusion_proof.json uses an unsupported hash algorithm"
+                )
             else:
                 evidence["proof"] = proof
     if evidence["has_checkpoint_file"]:
-        cp_obj, err = _parse_json_object(files, bundle_mod.SIGNED_CHECKPOINT_PATH, limits)
+        cp_obj, err = _parse_json_object(
+            files, bundle_mod.SIGNED_CHECKPOINT_PATH, limits
+        )
         if err is not None:
             evidence["checkpoint_error"] = err["message"]
         elif cp_obj is not None:
             note = cp_obj.get("note")
             if not isinstance(note, str) or not note.strip():
-                evidence["checkpoint_error"] = "signed_checkpoint.json has no note string"
+                evidence["checkpoint_error"] = (
+                    "signed_checkpoint.json has no note string"
+                )
             else:
                 evidence["checkpoint_note"] = note
     return evidence
@@ -996,9 +1215,15 @@ def _check_rekor_offline(
             "no Rekor transparency evidence is included in this bundle",
             evidence_present=False,
         )
-    error_details = {k: evidence.get(k) for k in ("entry_error", "proof_error", "checkpoint_error") if evidence.get(k)}
+    error_details = {
+        k: evidence.get(k)
+        for k in ("entry_error", "proof_error", "checkpoint_error")
+        if evidence.get(k)
+    }
     if evidence.get("entry_error"):
-        return _rekor_fail(evidence["entry_error"], "invalid_rekor_evidence", error_details)
+        return _rekor_fail(
+            evidence["entry_error"], "invalid_rekor_evidence", error_details
+        )
     return _check_rekor_evidence(
         entry_body=evidence["entry_body"],
         entry_bytes=evidence["entry_bytes"],
@@ -1056,13 +1281,27 @@ def _check_rekor_online(
     record = fetched.get("raw") if isinstance(fetched.get("raw"), dict) else {}
     body_b64 = record.get("body")
     try:
-        body_bytes = base64.b64decode(body_b64, validate=True) if isinstance(body_b64, str) else None
-        entry_body = json.loads(body_bytes.decode("utf-8")) if body_bytes is not None else fetched.get("body")
+        body_bytes = (
+            base64.b64decode(body_b64, validate=True)
+            if isinstance(body_b64, str)
+            else None
+        )
+        entry_body = (
+            json.loads(body_bytes.decode("utf-8"))
+            if body_bytes is not None
+            else fetched.get("body")
+        )
     except Exception:  # noqa: BLE001
-        return _rekor_fail("Rekor returned an undecodable entry body", "invalid_rekor_response")
+        return _rekor_fail(
+            "Rekor returned an undecodable entry body", "invalid_rekor_response"
+        )
     if not isinstance(entry_body, dict):
-        return _rekor_fail("Rekor returned an entry with no JSON body", "invalid_rekor_response")
-    if evidence["entry_bytes"] is not None and _sha256_hex(evidence["entry_bytes"]) != _sha256_hex(body_bytes or b""):
+        return _rekor_fail(
+            "Rekor returned an entry with no JSON body", "invalid_rekor_response"
+        )
+    if evidence["entry_bytes"] is not None and _sha256_hex(
+        evidence["entry_bytes"]
+    ) != _sha256_hex(body_bytes or b""):
         if evidence["entry_bytes"] != (body_bytes or b""):
             return _rekor_fail(
                 "bundle rekor_entry.json does not match the live Rekor entry body",
@@ -1076,24 +1315,42 @@ def _check_rekor_online(
     }
     verification = fetched.get("verification")
     if not isinstance(verification, dict):
-        verification = record.get("verification") if isinstance(record.get("verification"), dict) else {}
-    inclusion = verification.get("inclusionProof") if isinstance(verification, dict) else None
+        verification = (
+            record.get("verification")
+            if isinstance(record.get("verification"), dict)
+            else {}
+        )
+    inclusion = (
+        verification.get("inclusionProof") if isinstance(verification, dict) else None
+    )
     proof = None
     checkpoint_note = None
     proof_error = None
     if isinstance(inclusion, dict):
-        checkpoint_note = inclusion.get("checkpoint") if isinstance(inclusion.get("checkpoint"), str) else None
+        checkpoint_note = (
+            inclusion.get("checkpoint")
+            if isinstance(inclusion.get("checkpoint"), str)
+            else None
+        )
         try:
             proof = bundle_mod.normalize_inclusion_proof(
                 inclusion,
                 body_bytes=body_bytes,
-                default_log_index=entry_meta["log_index"] if isinstance(entry_meta["log_index"], int) else None,
-                default_log_id=str(entry_meta["log_id"]) if entry_meta["log_id"] is not None else None,
+                default_log_index=entry_meta["log_index"]
+                if isinstance(entry_meta["log_index"], int)
+                else None,
+                default_log_id=str(entry_meta["log_id"])
+                if entry_meta["log_id"] is not None
+                else None,
             )
         except bundle_mod.BundleError as exc:
             proof_error = str(exc)
     else:
-        proof_error = None if evidence["proof"] is not None else "Rekor response has no inclusion proof"
+        proof_error = (
+            None
+            if evidence["proof"] is not None
+            else "Rekor response has no inclusion proof"
+        )
         proof = evidence["proof"]
         checkpoint_note = evidence["checkpoint_note"]
     result = _check_rekor_evidence(
@@ -1118,6 +1375,7 @@ def _check_rekor_online(
 # ---------------------------------------------------------------------------
 # Public validation entry points
 # ---------------------------------------------------------------------------
+
 
 def validate_bundle(
     path: str | Path,
@@ -1146,32 +1404,50 @@ def validate_bundle(
         loaded = load_bundle(path, limits)
     except BundleLoadError as exc:
         checks = {
-            "artifact_digest": not_checked_check("Artifact digest", "bundle could not be loaded"),
-            "dsse_signature": not_checked_check("DSSE signature", "bundle could not be loaded"),
-            "intoto_statement": not_checked_check("in-toto statement", "bundle could not be loaded"),
-            "subject_binding": not_checked_check("Subject binding", "bundle could not be loaded"),
+            "artifact_digest": not_checked_check(
+                "Artifact digest", "bundle could not be loaded"
+            ),
+            "dsse_signature": not_checked_check(
+                "DSSE signature", "bundle could not be loaded"
+            ),
+            "intoto_statement": not_checked_check(
+                "in-toto statement", "bundle could not be loaded"
+            ),
+            "subject_binding": not_checked_check(
+                "Subject binding", "bundle could not be loaded"
+            ),
             "bundle_integrity": fail_check(
                 "Bundle integrity",
                 f"bundle could not be loaded safely: {exc}",
                 error_code=exc.code,
                 details=exc.details if isinstance(exc.details, dict) else None,
             ),
-            "rekor_inclusion": not_checked_check("Rekor inclusion", "bundle could not be loaded"),
+            "rekor_inclusion": not_checked_check(
+                "Rekor inclusion", "bundle could not be loaded"
+            ),
         }
         return build_report(
             mode=mode,
             checks=checks,
-            trust={"status": NOT_CHECKED, "reason": "bundle could not be loaded", "trusted": None},
+            trust={
+                "status": NOT_CHECKED,
+                "reason": "bundle could not be loaded",
+                "trusted": None,
+            },
             bundle={"source": str(path)},
             errors=[{"code": exc.code, "message": str(exc)}],
         )
 
     files: dict[str, bytes] = loaded["files"]
     parse_errors: dict[str, dict[str, Any]] = {}
-    passport_obj, passport_err = _parse_json_object(files, bundle_mod.PASSPORT_PATH, limits)
+    passport_obj, passport_err = _parse_json_object(
+        files, bundle_mod.PASSPORT_PATH, limits
+    )
     if passport_err is not None:
         parse_errors[bundle_mod.PASSPORT_PATH] = passport_err
-    manifest_obj, manifest_err = _parse_json_object(files, bundle_mod.MANIFEST_PATH, limits)
+    manifest_obj, manifest_err = _parse_json_object(
+        files, bundle_mod.MANIFEST_PATH, limits
+    )
     if manifest_err is not None:
         parse_errors[bundle_mod.MANIFEST_PATH] = manifest_err
 
@@ -1188,17 +1464,28 @@ def validate_bundle(
     body_check = _checks_bundle_integrity(
         files, limits, passport_obj, manifest_obj, key_id, parse_errors, key_error
     )
-    artifact_check, artifact_bytes, artifact_sha = _check_artifact_digest(files, passport_obj, limits)
-    signature_check, envelope = _check_dsse_signature(files, limits, public_key, key_error, parse_errors)
+    artifact_check, artifact_bytes, artifact_sha = _check_artifact_digest(
+        files, passport_obj, limits
+    )
+    signature_check, envelope = _check_dsse_signature(
+        files, limits, public_key, key_error, parse_errors
+    )
     statement_check, statement = _check_intoto_statement(files, limits, envelope)
-    subject_check = _check_subject_binding(files, statement, artifact_bytes, artifact_sha, passport_obj)
+    subject_check = _check_subject_binding(
+        files, statement, artifact_bytes, artifact_sha, passport_obj
+    )
 
     if mode == "offline":
         rekor_check = _check_rekor_offline(files, limits, envelope, policy)
     else:
         rekor_check = _check_rekor_online(
-            files, limits, envelope, policy,
-            rekor_url=rekor_url, timeout=timeout, transport=transport,
+            files,
+            limits,
+            envelope,
+            policy,
+            rekor_url=rekor_url,
+            timeout=timeout,
+            transport=transport,
         )
 
     trust_result = evaluate_signer_trust(policy, public_key=public_key, key_id=key_id)
@@ -1217,17 +1504,37 @@ def validate_bundle(
         "attestation_type": None,
     }
     if passport_obj is not None:
-        artifact_obj = passport_obj.get("artifact") if isinstance(passport_obj.get("artifact"), dict) else {}
+        artifact_obj = (
+            passport_obj.get("artifact")
+            if isinstance(passport_obj.get("artifact"), dict)
+            else {}
+        )
         bundle_info["artifact_name"] = artifact_obj.get("name")
-        meta = passport_obj.get("metadata") if isinstance(passport_obj.get("metadata"), dict) else {}
-        bundle_info["passport_id"] = passport_obj.get("passport_id") or meta.get("passport_id")
+        meta = (
+            passport_obj.get("metadata")
+            if isinstance(passport_obj.get("metadata"), dict)
+            else {}
+        )
+        bundle_info["passport_id"] = passport_obj.get("passport_id") or meta.get(
+            "passport_id"
+        )
     if statement is not None:
         subject = (statement.get("subject") or [{}])[0]
         if isinstance(subject, dict) and bundle_info["artifact_name"] is None:
             bundle_info["artifact_name"] = subject.get("name")
-        predicate = statement.get("predicate") if isinstance(statement.get("predicate"), dict) else {}
-        authorship = predicate.get("authorship") if isinstance(predicate.get("authorship"), dict) else {}
-        bundle_info["attestation_type"] = authorship.get("type") or statement.get("predicateType")
+        predicate = (
+            statement.get("predicate")
+            if isinstance(statement.get("predicate"), dict)
+            else {}
+        )
+        authorship = (
+            predicate.get("authorship")
+            if isinstance(predicate.get("authorship"), dict)
+            else {}
+        )
+        bundle_info["attestation_type"] = authorship.get("type") or statement.get(
+            "predicateType"
+        )
 
     return build_report(
         mode=mode,
@@ -1244,7 +1551,9 @@ def validate_bundle(
     )
 
 
-def inspect_bundle(path: str | Path, limits: BundleLimits | None = None) -> dict[str, Any]:
+def inspect_bundle(
+    path: str | Path, limits: BundleLimits | None = None
+) -> dict[str, Any]:
     """List what a bundle contains without verifying cryptography."""
     limits = limits or BundleLimits()
     loaded = load_bundle(path, limits)
@@ -1265,7 +1574,9 @@ def inspect_bundle(path: str | Path, limits: BundleLimits | None = None) -> dict
             }
         )
     passport_obj, _ = _parse_json_object(files, bundle_mod.PASSPORT_PATH, limits)
-    manifest_obj, manifest_err = _parse_json_object(files, bundle_mod.MANIFEST_PATH, limits)
+    manifest_obj, manifest_err = _parse_json_object(
+        files, bundle_mod.MANIFEST_PATH, limits
+    )
     result: dict[str, Any] = {
         "source": loaded["source"],
         "kind": loaded["kind"],

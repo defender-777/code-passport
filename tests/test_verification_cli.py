@@ -99,9 +99,13 @@ def test_cli_execution_errors_exit_3(tmp_path, capsys):
     capsys.readouterr()
     assert main([]) == EXIT_ERROR
     capsys.readouterr()
-    assert main(["verify", str(tmp_path / "missing.zip"), "--not-an-option"]) == EXIT_ERROR
+    assert (
+        main(["verify", str(tmp_path / "missing.zip"), "--not-an-option"]) == EXIT_ERROR
+    )
     capsys.readouterr()
-    assert main(["verify", str(tmp_path / "x.zip"), "--offline", "--online"]) == EXIT_ERROR
+    assert (
+        main(["verify", str(tmp_path / "x.zip"), "--offline", "--online"]) == EXIT_ERROR
+    )
 
 
 def test_cli_bad_trust_policy_file_exit_3(tmp_path, monkeypatch, capsys):
@@ -109,12 +113,28 @@ def test_cli_bad_trust_policy_file_exit_3(tmp_path, monkeypatch, capsys):
     created = make_bundle(tmp_path)
     bad_policy = tmp_path / "policy.json"
     bad_policy.write_text("{not json", encoding="utf-8")
-    assert main(["verify", str(created["zip"]), "--trust-policy", str(bad_policy)]) == EXIT_ERROR
+    assert (
+        main(["verify", str(created["zip"]), "--trust-policy", str(bad_policy)])
+        == EXIT_ERROR
+    )
     capsys.readouterr()
     bad_policy.write_text(json.dumps({"unknown": True}), encoding="utf-8")
-    assert main(["verify", str(created["zip"]), "--trust-policy", str(bad_policy)]) == EXIT_ERROR
+    assert (
+        main(["verify", str(created["zip"]), "--trust-policy", str(bad_policy)])
+        == EXIT_ERROR
+    )
     capsys.readouterr()
-    assert main(["verify", str(created["zip"]), "--trust-policy", str(tmp_path / "nope.json")]) == EXIT_ERROR
+    assert (
+        main(
+            [
+                "verify",
+                str(created["zip"]),
+                "--trust-policy",
+                str(tmp_path / "nope.json"),
+            ]
+        )
+        == EXIT_ERROR
+    )
 
 
 def test_cli_trust_policy_options(tmp_path, monkeypatch, capsys):
@@ -124,17 +144,40 @@ def test_cli_trust_policy_options(tmp_path, monkeypatch, capsys):
     policy_path.write_text(
         json.dumps({"trusted_key_ids": [pair["key_id"]]}), encoding="utf-8"
     )
-    assert main(["verify", str(created["zip"]), "--trust-policy", str(policy_path), "--json"]) == EXIT_VALID
+    assert (
+        main(
+            [
+                "verify",
+                str(created["zip"]),
+                "--trust-policy",
+                str(policy_path),
+                "--json",
+            ]
+        )
+        == EXIT_VALID
+    )
     capsys.readouterr()
     # untrusted key id -> INVALID
-    assert main(
-        ["verify", str(created["zip"]), "--trusted-key-id", "0" * 64, "--require-trusted-signer"]
-    ) == EXIT_INVALID
+    assert (
+        main(
+            [
+                "verify",
+                str(created["zip"]),
+                "--trusted-key-id",
+                "0" * 64,
+                "--require-trusted-signer",
+            ]
+        )
+        == EXIT_INVALID
+    )
     capsys.readouterr()
     # trusted public key PEM file -> VALID
     pem_path = tmp_path / "public.pem"
     pem_path.write_text(pair["public_key_pem"], encoding="utf-8")
-    assert main(["verify", str(created["zip"]), "--trusted-key-pem", str(pem_path)]) == EXIT_VALID
+    assert (
+        main(["verify", str(created["zip"]), "--trusted-key-pem", str(pem_path)])
+        == EXIT_VALID
+    )
 
 
 def test_cli_inspect(tmp_path, monkeypatch, capsys):

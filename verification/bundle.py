@@ -136,7 +136,9 @@ def _sha256_hex(data: bytes) -> str:
 
 def _decode_b64(value: Any, what: str) -> bytes:
     if not isinstance(value, str) or not value:
-        raise BundleError(f"{what} must be a base64 string", code="invalid_rekor_record")
+        raise BundleError(
+            f"{what} must be a base64 string", code="invalid_rekor_record"
+        )
     try:
         return base64.b64decode(value, validate=True)
     except Exception:  # noqa: BLE001
@@ -213,7 +215,9 @@ def normalize_inclusion_proof(
         root_raw = raw.get("rootHash", raw.get("root_hash"))
         root_hash = crypto_rekor.normalize_hash_hex(root_raw)
         raw_hashes = raw.get("hashes")
-        if isinstance(raw_hashes, (str, bytes)) or not isinstance(raw_hashes, (list, tuple)):
+        if isinstance(raw_hashes, (str, bytes)) or not isinstance(
+            raw_hashes, (list, tuple)
+        ):
             raise ValueError("hashes must be a list")
         hashes = [crypto_rekor.normalize_hash_hex(item) for item in raw_hashes]
         leaf_raw = raw.get("leafHash", raw.get("leaf_hash"))
@@ -398,9 +402,7 @@ def build_bundle_files(
             code="unsupported_payload_type",
         )
     if verify_signature:
-        verified = dsse.verify_envelope(
-            envelope, public_key, verify_statement=False
-        )
+        verified = dsse.verify_envelope(envelope, public_key, verify_statement=False)
         if not verified.get("valid"):
             raise BundleError(
                 f"envelope signature does not verify: {verified.get('error')}",
@@ -443,9 +445,7 @@ def build_bundle_files(
     checkpoint_file: dict[str, Any] | None = None
     body_bytes: bytes | None = None
     if rekor_record is not None:
-        extracted = _evidence_from_record(
-            rekor_record, uuid=rekor_uuid
-        )
+        extracted = _evidence_from_record(rekor_record, uuid=rekor_uuid)
         entry_file = extracted["entry"]
         proof_file = extracted["inclusion_proof"]
         body_bytes = extracted["body_bytes"]
@@ -461,9 +461,7 @@ def build_bundle_files(
         proof_file = normalize_inclusion_proof(
             inclusion_proof,
             body_bytes=body_bytes,
-            default_log_index=(
-                entry_file.get("log_index") if entry_file else None
-            ),
+            default_log_index=(entry_file.get("log_index") if entry_file else None),
             default_log_id=(entry_file.get("log_id") if entry_file else None),
         )
         embedded_checkpoint = inclusion_proof.get("checkpoint")
@@ -580,9 +578,7 @@ def build_bundle_files(
                 "size": len(content),
             }
         )
-    required_files = sorted(
-        set(MANDATORY_FILES) | {artifact_path}
-    )
+    required_files = sorted(set(MANDATORY_FILES) | {artifact_path})
     manifest: dict[str, Any] = {
         "format": FORMAT_MANIFEST,
         "format_version": FORMAT_VERSION,

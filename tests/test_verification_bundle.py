@@ -5,7 +5,12 @@ import zipfile
 
 import pytest
 
-from _verification_helpers import SAMPLE_CODE, install_env_keys, make_attestation, make_bundle
+from _verification_helpers import (
+    SAMPLE_CODE,
+    install_env_keys,
+    make_attestation,
+    make_bundle,
+)
 from verification import bundle as bundle_mod
 from verification.validator import inspect_bundle, load_bundle
 
@@ -163,6 +168,12 @@ def test_inspect_bundle_lists_roles(tmp_path, monkeypatch):
     created = make_bundle(tmp_path)
     summary = inspect_bundle(created["zip"])
     roles = {entry["role"] for entry in summary["files"]}
-    assert {"passport", "artifact", "attestation_envelope", "attestation_statement", "public_key"}.issubset(roles)
+    assert {
+        "passport",
+        "artifact",
+        "attestation_envelope",
+        "attestation_statement",
+        "public_key",
+    }.issubset(roles)
     assert summary["has_manifest"] is True
     assert summary["artifact"]["name"] == "add.py"

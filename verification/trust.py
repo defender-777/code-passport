@@ -124,9 +124,7 @@ class TrustPolicy:
                 _normalize_key_id(v)
                 for v in _normalize_str_tuple(data.get("allowed_rekor_log_ids"))
             ),
-            require_rekor_checkpoint=bool(
-                data.get("require_rekor_checkpoint", True)
-            ),
+            require_rekor_checkpoint=bool(data.get("require_rekor_checkpoint", True)),
         )
 
     @classmethod
@@ -138,7 +136,9 @@ class TrustPolicy:
         try:
             data = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as exc:
-            raise TrustPolicyError(f"trust policy file is not valid JSON: {exc}") from exc
+            raise TrustPolicyError(
+                f"trust policy file is not valid JSON: {exc}"
+            ) from exc
         return cls.from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
@@ -202,7 +202,9 @@ def evaluate_signer_trust(
                 }
             )
         else:
-            result["reason"] = "signing key unavailable; no trusted-signer policy configured"
+            result["reason"] = (
+                "signing key unavailable; no trusted-signer policy configured"
+            )
         return result
 
     if not policy.has_signer_allowlist():

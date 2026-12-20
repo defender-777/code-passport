@@ -1,12 +1,20 @@
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
+const AUTHORIZATION_HEADER = "Authorization";
+const JSON_CONTENT_TYPE = "application/json";
+
+let bearerToken: string | null = null;
+let bearerExpiresAt = 0;
+const sessionExpiryListeners = new Set<() => void>();
 
 export type ApiAuthorshipType = "human_only" | "ai_assisted" | "ai_autonomous" | "inconclusive";
 export type ApprovalStatus = "not_required" | "pending" | "approved" | "rejected";
 export type RiskClass = "low" | "medium" | "high";
+export type UserRole = "user" | "reviewer" | "admin";
 
 export interface ApiArtifact {
   id: string;
   passport_id: string;
+  owner_id: string | null;
   source_code: string;
   language: string;
   authorship_type: ApiAuthorshipType;
@@ -30,6 +38,46 @@ export interface ApiPassport {
   }>;
 }
 
+export interface ApiUser {
+  id: string;
+  email: string;
+  username: string;
+  role: UserRole;
+  created_at: string;
+}
+
+export interface ApiSession {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+}
+
+export interface ArtifactPage {
+  items: ApiArtifact[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ApprovalAudit {
+  id: string;
+  artifact_id: string;
+  reviewer_id: string;
+  decision: "approved" | "rejected";
+  reason: string | null;
+  created_at: string;
+}
+
+export interface ProvenanceAnalysis {
+  attribution: string;
+  confidence: number;
+  basis: string;
+  content_hash: string;
+  evidence: Array<{ kind: string; status: string; note: string }>;
+  limitations: string[];
+  next_evidence_required: string[];
+}
+
 interface ApiEnvelope<T> {
   data: T;
 }
@@ -44,116 +92,131 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export function setAccessToken(token: string, expiresInSeconds: number): void {
+  bearerToken = token;
+  bearerExpiresAt = Date.now() + Math.max(0, expiresInSeconds) * 1000;
+}
+
+export function clearAccessToken(): void {
+  bearerToken = null;
+  bearerExpiresAt = 0;
+  sessionExpiryListeners.forEach((listener) => listener());
+}
+
+export function subscribeToSessionExpiry(listener: () => void): () => void {
+  sessionExpiryListeners.add(listener);
+  return () => sessionExpiryListeners.delete(listener);
+}
+
+function getActiveToken(): string | null {
+  if (bearerToken && Date.now() >= bearerExpiresAt) {
+    clearAccessToken();
+    return null;
+  }
+  return bearerToken;
+}
+
+function readErrorMessage(payload: unknown, status: number): string {
+  if (typeof payload === "object" && payload !== null) {
+    if ("error" in payload) {
+      const error = payload.error;
+      if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+        return error.message;
+      }
+    }
+    if ("detail" in payload && typeof payload.detail === "string") return payload.detail;
+  }
+  if (status === 422) return "The API rejected the submitted data. Check the required fields.";
+  return `API request failed (${status}).`;
+}
+
+async function request<T>(path: string, init?: RequestInit, authenticated = true): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      ...init,
-      headers: (() => {
-        const headers = new Headers(init?.headers);
-        headers.set("Accept", "application/json");
-        if (init?.body) headers.set("Content-Type", "application/json");
-        return headers;
-      })(),
-      cache: "no-store",
-    });
+    const headers = new Headers(init?.headers);
+    headers.set("Accept", JSON_CONTENT_TYPE);
+    if (init?.body) headers.set("Content-Type", JSON_CONTENT_TYPE);
+    const token = authenticated ? getActiveToken() : null;
+    if (token) headers.set(AUTHORIZATION_HEADER, `Bearer ${token}`);
+    response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers, cache: "no-store" });
   } catch {
-    throw new ApiError(
-      "Cannot reach the Code Passport API. Start the FastAPI server and check NEXT_PUBLIC_API_URL.",
-      0,
-    );
+    throw new ApiError("Cannot reach the Code Passport API. Start the FastAPI server and check NEXT_PUBLIC_API_URL.", 0);
   }
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
-    const errorPayload =
-      typeof payload === "object" && payload !== null && "error" in payload
-        ? (payload as { error?: { message?: unknown } }).error
-        : null;
-    const detail =
-      typeof payload === "object" && payload !== null && "detail" in payload
-        ? (payload as { detail?: unknown }).detail
-        : null;
-    const message =
-      typeof errorPayload?.message === "string"
-        ? errorPayload.message
-        : typeof detail === "string"
-          ? detail
-          : response.status === 422
-            ? "The API rejected the submitted data. Check the required fields."
-            : `API request failed (${response.status}).`;
-    throw new ApiError(message, response.status);
+    if (response.status === 401 && authenticated) clearAccessToken();
+    throw new ApiError(readErrorMessage(payload, response.status), response.status);
   }
-
   if (typeof payload !== "object" || payload === null || !("data" in payload)) {
     throw new ApiError("The API returned an unexpected response.", response.status);
   }
   return (payload as ApiEnvelope<T>).data;
 }
 
-export async function checkApiHealth(): Promise<boolean> {
-  const result = await request<{ status: string; database: string }>("/health");
-  return result.status === "ok" && result.database === "ok";
+export async function registerAccount(input: { email: string; username: string; password: string }): Promise<ApiUser> {
+  return request("/api/auth/register", { method: "POST", body: JSON.stringify(input) }, false);
 }
 
-export async function createArtifact(input: {
-  source_code: string;
-  language: string;
-  authorship_type: ApiAuthorshipType;
-  human_author?: string | null;
-  ai_model?: string | null;
-  prompt?: string | null;
-}): Promise<{ id: string; passport_id: string }> {
-  return request("/api/artifacts", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+export async function loginAccount(input: { email: string; password: string }): Promise<ApiSession> {
+  return request("/api/auth/login", { method: "POST", body: JSON.stringify(input) }, false);
 }
 
-export async function listArtifacts(limit = 50): Promise<{
-  items: ApiArtifact[];
-  total: number;
-  limit: number;
-  offset: number;
-}> {
-  return request(`/api/artifacts?limit=${limit}&offset=0`);
+export async function getCurrentUser(): Promise<ApiUser> {
+  return request("/api/auth/me");
+}
+
+export async function probeReviewerAccess(): Promise<boolean> {
+  await request<ArtifactPage>("/api/review/queue?limit=1&offset=0");
+  return true;
+}
+
+export async function createArtifact(input: { source_code: string; language: string; generation_id?: string }): Promise<{ id: string; passport_id: string }> {
+  return request("/api/artifacts", { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function listArtifacts(limit = 50, offset = 0): Promise<ArtifactPage> {
+  return request(`/api/artifacts?limit=${limit}&offset=${offset}`);
+}
+
+export async function getArtifact(artifactId: string): Promise<ApiArtifact> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}`);
 }
 
 export async function getPassport(passportId: string): Promise<ApiPassport> {
   return request(`/api/passports/${encodeURIComponent(passportId)}`);
 }
 
-
 export interface GeneratedCodeResult {
   source_code: string;
   language: string;
+  generation_id: string;
   ai_model: string | null;
   prompt_hash: string;
   content_hash: string;
 }
 
-export async function generateCode(input: {
-  prompt: string;
-  language: string;
-  ai_model: string;
-}): Promise<GeneratedCodeResult> {
-  return request("/api/generate", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+export async function generateCode(input: { prompt: string; language: string }): Promise<GeneratedCodeResult> {
+  return request("/api/generate", { method: "POST", body: JSON.stringify(input) });
 }
 
-export async function analyzeProvenance(source_code: string): Promise<{
-  attribution: string;
-  confidence: number;
-  basis: string;
-  content_hash: string;
-  evidence: Array<{ kind: string; status: string; note: string }>;
-  limitations: string[];
-  next_evidence_required: string[];
-}> {
-  return request("/api/provenance/analyze", {
+export async function analyzeProvenance(source_code: string): Promise<ProvenanceAnalysis> {
+  return request("/api/provenance/analyze", { method: "POST", body: JSON.stringify({ source_code }) });
+}
+
+export async function listReviewQueue(limit = 50, offset = 0): Promise<ArtifactPage> {
+  return request(`/api/review/queue?limit=${limit}&offset=${offset}`);
+}
+
+export async function decideArtifact(artifactId: string, decision: "approve" | "reject", reason?: string): Promise<ApiArtifact> {
+  const payload = reason?.trim() ? { reason: reason.trim() } : {};
+  const result = await request<{ artifact: ApiArtifact }>(`/api/artifacts/${encodeURIComponent(artifactId)}/${decision}`, {
     method: "POST",
-    body: JSON.stringify({ source_code }),
+    body: JSON.stringify(payload),
   });
+  return result.artifact;
+}
+
+export async function listAuditLogs(limit = 100, offset = 0): Promise<ApprovalAudit[]> {
+  return request(`/api/audit-logs?limit=${limit}&offset=${offset}`);
 }

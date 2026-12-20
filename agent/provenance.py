@@ -3,9 +3,9 @@
 Combines declared authorship scenario, generation metadata, static risk
 analysis and policy evaluation into a structured JSON result.
 
-Authorship is NEVER inferred from coding style: it comes from the declared
-scenario (HUMAN_ONLY | AI_ASSISTED | AI_AUTONOMOUS) and recorded generation
-events. The optional LLM review only contributes additional security findings.
+Authorship is NEVER inferred from coding style: trusted scenarios are recorded
+with their evidence, while INCONCLUSIVE means no trusted origin evidence exists.
+The optional LLM review only contributes additional security findings.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ class AuthorshipScenario(str, Enum):
     HUMAN_ONLY = "HUMAN_ONLY"
     AI_ASSISTED = "AI_ASSISTED"
     AI_AUTONOMOUS = "AI_AUTONOMOUS"
+    INCONCLUSIVE = "INCONCLUSIVE"
 
 
 # Default approval policy. Each entry maps scenario -> minimum risk level
@@ -41,16 +42,19 @@ APPROVAL_POLICIES: dict[str, dict[str, str]] = {
         "HUMAN_ONLY": "NEVER",
         "AI_ASSISTED": "MEDIUM",
         "AI_AUTONOMOUS": "ALWAYS",
+        "INCONCLUSIVE": "ALWAYS",
     },
     "strict": {
         "HUMAN_ONLY": "NEVER",
         "AI_ASSISTED": "LOW",
         "AI_AUTONOMOUS": "ALWAYS",
+        "INCONCLUSIVE": "ALWAYS",
     },
     "permissive": {
         "HUMAN_ONLY": "NEVER",
         "AI_ASSISTED": "HIGH",
         "AI_AUTONOMOUS": "HIGH",
+        "INCONCLUSIVE": "ALWAYS",
     },
 }
 
@@ -75,7 +79,9 @@ class ApprovalPolicy:
         return cls(thresholds=dict(APPROVAL_POLICIES[name]), name=name)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None, name: str = "custom") -> "ApprovalPolicy":
+    def from_dict(
+        cls, data: dict[str, Any] | None, name: str = "custom"
+    ) -> "ApprovalPolicy":
         if not data:
             return cls.default()
         thresholds = dict(APPROVAL_POLICIES["default"])
@@ -85,12 +91,21 @@ class ApprovalPolicy:
     def requires_approval(self, scenario: str, risk_level: str) -> tuple[bool, str]:
         rule = self.thresholds.get(scenario, "ALWAYS")
         if rule == "NEVER":
-            return False, f"Policy '{self.name}': {scenario} does not require human approval."
+            return (
+                False,
+                f"Policy '{self.name}': {scenario} does not require human approval.",
+            )
         if rule == "ALWAYS":
-            return True, f"Policy '{self.name}': {scenario} always requires human approval."
+            return (
+                True,
+                f"Policy '{self.name}': {scenario} always requires human approval.",
+            )
         order = {level: index for index, level in enumerate(RISK_LEVELS)}
         if risk_level not in order or rule not in order:
-            return True, f"Policy '{self.name}': unrecognized rule, requiring approval to be safe."
+            return (
+                True,
+                f"Policy '{self.name}': unrecognized rule, requiring approval to be safe.",
+            )
         if order[risk_level] >= order[rule]:
             return (
                 True,
@@ -156,7 +171,9 @@ class ProvenanceOfficer:
         else:
             self.policy = ApprovalPolicy.default()
 
-    def _llm_review(self, code: str, filename: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    def _llm_review(
+        self, code: str, filename: str | None
+    ) -> tuple[dict[str, Any] | None, str | None]:
         """Optional LLM security review. Only adds findings; never judges authorship."""
         client = self.openrouter
         if client is None:
@@ -247,9 +264,7 @@ class ProvenanceOfficer:
             else str(authorship_scenario).upper()
         )
         if scenario not in {s.value for s in AuthorshipScenario}:
-            raise ValueError(
-                "authorship_scenario must be one of HUMAN_ONLY, AI_ASSISTED, AI_AUTONOMOUS"
-            )
+            raise ValueError("Unsupported authorship scenario")
         if not artifact_metadata or not artifact_metadata.get("name"):
             filename = filename or (artifact_metadata or {}).get("filename")
 
@@ -281,8 +296,15 @@ class ProvenanceOfficer:
             level = "MEDIUM"
         else:
             level = "LOW"
+        if scenario == AuthorshipScenario.INCONCLUSIVE.value and level == "LOW":
+            level = "MEDIUM"
 
         normalized_model = normalize_model_metadata(model_metadata)
+        if scenario == AuthorshipScenario.INCONCLUSIVE.value:
+            normalized_model["used"] = None
+            normalized_model["model"] = None
+            normalized_model["provider"] = None
+            normalized_model["raw"] = {}
         approval_required, approval_reason = self.policy.requires_approval(
             scenario, level
         )
@@ -299,10 +321,23 @@ class ProvenanceOfficer:
             },
             "authorship": {
                 "scenario": scenario,
-                "declared": True,
-                "basis": "declared_scenario_and_recorded_generation_events",
-                "note": AUTHORSHIP_NOTE,
-                "human_author": (artifact_metadata or {}).get("human_author"),
+                "declared": scenario != AuthorshipScenario.INCONCLUSIVE.value,
+                "basis": (
+                    "no_server_verified_origin_evidence"
+                    if scenario == AuthorshipScenario.INCONCLUSIVE.value
+                    else "declared_scenario_and_recorded_generation_events"
+                ),
+                "note": (
+                    "Authorship is inconclusive because no server-verified origin "
+                    "evidence was available; it is not inferred from code style."
+                    if scenario == AuthorshipScenario.INCONCLUSIVE.value
+                    else AUTHORSHIP_NOTE
+                ),
+                "human_author": (
+                    None
+                    if scenario == AuthorshipScenario.INCONCLUSIVE.value
+                    else (artifact_metadata or {}).get("human_author")
+                ),
                 "generation_events": generation_events or [],
             },
             "model_metadata": normalized_model,
@@ -319,7 +354,9 @@ class ProvenanceOfficer:
             },
             "approval": {
                 "required": approval_required,
-                "status": "PENDING_HUMAN_APPROVAL" if approval_required else "NOT_REQUIRED",
+                "status": "PENDING_HUMAN_APPROVAL"
+                if approval_required
+                else "NOT_REQUIRED",
                 "reason": approval_reason,
                 "policy": self.policy.to_dict(),
                 "approved": False if approval_required else None,

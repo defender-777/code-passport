@@ -22,7 +22,12 @@ REQUIRED_PREDICATE_FIELDS = (
     "timestamp",
 )
 
-AUTHORSHIP_SCENARIOS = ("HUMAN_ONLY", "AI_ASSISTED", "AI_AUTONOMOUS")
+AUTHORSHIP_SCENARIOS = (
+    "HUMAN_ONLY",
+    "AI_ASSISTED",
+    "AI_AUTONOMOUS",
+    "INCONCLUSIVE",
+)
 
 
 class StatementError(ValueError):
@@ -59,22 +64,34 @@ def build_statement(
             f"authorship_type must be one of {', '.join(AUTHORSHIP_SCENARIOS)}"
         )
     digest = content_hash.lower().removeprefix("sha256:")
+    is_inconclusive = authorship_type == "INCONCLUSIVE"
 
     predicate: dict[str, Any] = {
         "artifactId": artifact_name,
         "contentHash": {"algorithm": "sha256", "value": digest},
         "authorship": {
             "type": authorship_type,
-            "declared": True,
-            "humanAuthor": human_author,
+            "declared": not is_inconclusive,
+            "humanAuthor": None if is_inconclusive else human_author,
             "generationEvents": generation_events or [],
-            "basis": "declared_authorship_scenario_and_generation_events",
+            "basis": (
+                "no_server_verified_origin_evidence"
+                if is_inconclusive
+                else "declared_authorship_scenario_and_generation_events"
+            ),
             "note": (
-                "Authorship is declared by the submitting workflow and recorded "
+                "Authorship is inconclusive because no server-verified origin evidence "
+                "was available; it is not inferred from code style."
+                if is_inconclusive
+                else "Authorship is declared by the submitting workflow and recorded "
                 "generation events; it is not inferred from code style."
             ),
         },
-        "aiModel": ai_model or {"used": authorship_type != "HUMAN_ONLY", "model": None},
+        "aiModel": ai_model
+        or {
+            "used": None if is_inconclusive else authorship_type != "HUMAN_ONLY",
+            "model": None,
+        },
         "promptHash": prompt_hash,
         "approval": approval,
         "risk": risk,

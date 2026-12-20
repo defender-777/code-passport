@@ -73,6 +73,21 @@ def test_statement_shape_follows_in_toto_v1():
     validate_statement(statement)
 
 
+def test_inconclusive_statement_records_uncertainty_without_authorship_claims():
+    statement = make_statement(
+        authorship_type="INCONCLUSIVE",
+        human_author="client asserted author",
+        ai_model=None,
+    )
+    authorship = statement["predicate"]["authorship"]
+    assert authorship["type"] == "INCONCLUSIVE"
+    assert authorship["declared"] is False
+    assert authorship["humanAuthor"] is None
+    assert authorship["basis"] == "no_server_verified_origin_evidence"
+    assert statement["predicate"]["aiModel"]["used"] is None
+    validate_statement(statement)
+
+
 def test_statement_rejects_mismatched_content_hash():
     statement = make_statement()
     statement["predicate"]["contentHash"]["value"] = "c" * 64
@@ -136,5 +151,21 @@ def test_dsse_malformed_envelopes():
     pair = generate_keypair()
     public_key = load_public_key(pair["public_key_pem"])
     assert verify_envelope({"payload": "abc"}, public_key)["valid"] is False
-    assert verify_envelope({"payloadType": DSSE_PAYLOAD_TYPE, "payload": "!!!", "signatures": [{"sig": "x"}]}, public_key)["valid"] is False
-    assert verify_envelope({"payloadType": DSSE_PAYLOAD_TYPE, "payload": "", "signatures": []}, public_key)["valid"] is False
+    assert (
+        verify_envelope(
+            {
+                "payloadType": DSSE_PAYLOAD_TYPE,
+                "payload": "!!!",
+                "signatures": [{"sig": "x"}],
+            },
+            public_key,
+        )["valid"]
+        is False
+    )
+    assert (
+        verify_envelope(
+            {"payloadType": DSSE_PAYLOAD_TYPE, "payload": "", "signatures": []},
+            public_key,
+        )["valid"]
+        is False
+    )

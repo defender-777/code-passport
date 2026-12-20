@@ -11,7 +11,7 @@ Reusable Python modules that turn an artifact into a verifiable **Code Passport*
 5. **FastMCP server** (`mcp-server/server.py`) — seven independently callable tools with typed input/output schemas.
 6. **Sigstore Rekor** (`crypto/rekor.py`) — configurable endpoint, DSSE attestation submission, entry retrieval, published-record verification, graceful failure when Rekor is unavailable.
 
-This is a library plus an MCP wrapper, not a standalone application. It makes no assumptions about `backend/` or `frontend/`, and neither directory is modified.
+The repository includes the reusable library/MCP wrapper described above and an integrated FastAPI application (`backend/`) with a Next.js client (`frontend/`). For authentication, reviewer approvals, OpenRouter generation, migrations, and application security boundaries, see [`backend/README.md`](backend/README.md) and [`frontend/README.md`](frontend/README.md).
 
 ## Repository layout
 
@@ -71,12 +71,12 @@ Private key files are written with `0600` permissions. Inline keys take preceden
 
 ## Authorship model (important)
 
-Authorship is **never inferred from code style**. It comes from:
+Authorship is **never inferred from code style**. The standalone library can record a declared scenario and supplied generation events as declarations, not independent proof:
 
 - the declared scenario (`HUMAN_ONLY`, `AI_ASSISTED`, `AI_AUTONOMOUS`), and
 - recorded generation events / model metadata supplied by the workflow.
 
-Every analysis result and in-toto predicate carries this note and `basis: "declared_scenario_and_recorded_generation_events"`. The optional LLM review (`use_llm=True`) only contributes additional **security** findings; it is explicitly prompted not to judge authorship.
+Every standalone analysis result and in-toto predicate identifies its basis. The optional LLM review (`use_llm=True`) only contributes additional **security** findings; it is explicitly prompted not to judge authorship. The integrated HTTP API is stricter: it ignores client authorship and `verified` claims, defaults to `INCONCLUSIVE`, and requires server-verified evidence before using a different attribution. Generated prompt/output hashes are server-computed and do not independently prove human or machine authorship.
 
 ## Approval policy
 
@@ -230,8 +230,8 @@ OpenRouter live calls are not part of the test suite (no key required); Rekor te
 
 - Never commit `keys/` or `.env` (see `.gitignore`).
 - The static analyzer is heuristic and intentionally explainable; it is not a replacement for a full SAST/security review. LLM review is optional and additive.
-- Rekor inclusion-proof verification is not implemented in depth; the client verifies the entry exists, matches the local payload hash and that the local signature verifies. Signed Entry Timestamp (SET) verification is not performed.
-- Authorship is declared, not proven. This system provides tamper-evident records of what was declared, generated and approved — not stylistic proof of human vs. machine authorship.
+- Rekor inclusion verification requires a separately trusted Rekor checkpoint key and expected origin; bundle-embedded keys are not trust anchors. Online and offline inclusion-proof verification are implemented. Do not treat an inclusion proof as verified when trust material is absent or validation fails.
+- Authorship is not proven by a declaration, source style, or provider model name. The integrated API persists `INCONCLUSIVE` unless a trusted server-side verification process establishes otherwise; review/approval records who made a decision but do not themselves prove authorship.
 
 
 ## CI and development workflow

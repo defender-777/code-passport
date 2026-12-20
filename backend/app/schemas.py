@@ -26,10 +26,7 @@ class ApiResponse(BaseModel, Generic[T]):
 class ArtifactCreate(BaseModel):
     source_code: str = Field(min_length=1)
     language: str = Field(min_length=1, max_length=80)
-    authorship_type: AuthorshipType = AuthorshipType.INCONCLUSIVE
-    human_author: str | None = Field(default=None, max_length=255)
-    ai_model: str | None = Field(default=None, max_length=255)
-    prompt: str | None = None
+    generation_id: UUID | None = None
 
     @field_validator("source_code", "language")
     @classmethod
@@ -43,19 +40,13 @@ class ArtifactCreate(BaseModel):
     def content_hash(self) -> str:
         return hashlib.sha256(self.source_code.encode("utf-8")).hexdigest()
 
-    @computed_field
-    @property
-    def prompt_hash(self) -> str | None:
-        if self.prompt is None:
-            return None
-        return hashlib.sha256(self.prompt.encode("utf-8")).hexdigest()
-
 
 class ArtifactRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     passport_id: str
+    owner_id: UUID | None
     source_code: str
     language: str
     authorship_type: AuthorshipType
@@ -80,8 +71,23 @@ class ArtifactList(BaseModel):
     offset: int
 
 
+class ApprovalRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
+
+
 class ApprovalResult(BaseModel):
     artifact: ArtifactRead
+
+
+class ApprovalAuditRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    artifact_id: UUID
+    reviewer_id: UUID
+    decision: str
+    reason: str | None
+    created_at: datetime
 
 
 class AttestationRead(BaseModel):
@@ -126,6 +132,7 @@ class GenerationResultRead(BaseModel):
 
     source_code: str
     language: str
+    generation_id: UUID
     ai_model: str | None
     prompt_hash: str
     content_hash: str
@@ -136,9 +143,21 @@ class HealthRead(BaseModel):
     database: str
 
 
-class UserCreate(BaseModel):
+class RegisterRequest(BaseModel):
     email: EmailStr
-    username: str = Field(min_length=1, max_length=100)
+    username: str = Field(min_length=3, max_length=100, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=12, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+
+class AuthToken(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = 1800
 
 
 class UserRead(BaseModel):
@@ -147,6 +166,7 @@ class UserRead(BaseModel):
     id: UUID
     email: EmailStr
     username: str
+    role: str
     created_at: datetime
 
 

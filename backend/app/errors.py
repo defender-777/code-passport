@@ -23,7 +23,9 @@ def _error_response(
 
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
-    async def handle_http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def handle_http_error(
+        _request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
         message = exc.detail if isinstance(exc.detail, str) else "Request failed"
         details = exc.detail if not isinstance(exc.detail, str) else None
         return _error_response(exc.status_code, "http_error", message, details)
@@ -37,9 +39,13 @@ def install_error_handlers(app: FastAPI) -> None:
             {key: error[key] for key in ("loc", "msg", "type") if key in error}
             for error in exc.errors()
         ]
-        return _error_response(422, "validation_error", "Request validation failed", details)
+        return _error_response(
+            422, "validation_error", "Request validation failed", details
+        )
 
     @app.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(
+        _request: Request, exc: Exception
+    ) -> JSONResponse:
         logger.exception("Unhandled request error", exc_info=exc)
         return _error_response(500, "internal_error", "An unexpected error occurred")

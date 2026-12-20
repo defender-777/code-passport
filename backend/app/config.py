@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     openrouter_model: str = "openai/gpt-4o-mini"
     auth_secret_key: str | None = None
     auth_algorithm: str = "HS256"
-    access_token_expire_minutes: int = Field(default=30, gt=0, le=1440)
+    access_token_expire_minutes: int = Field(default=30, gt=0, le=30)
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"

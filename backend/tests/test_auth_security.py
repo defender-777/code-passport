@@ -273,3 +273,13 @@ def test_production_settings_reject_long_placeholder_secrets(monkeypatch, secret
             get_settings()
     finally:
         get_settings.cache_clear()
+
+
+def test_jwt_lifetime_defaults_to_and_cannot_exceed_30_minutes():
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    assert Settings(_env_file=None).access_token_expire_minutes == 30
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, access_token_expire_minutes=31)

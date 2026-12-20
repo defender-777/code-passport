@@ -129,8 +129,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _read_optional_file(path_text: str, what: str) -> str:
+    """Read an optional input file without allowing paths outside the working directory."""
     try:
-        return Path(path_text).read_text(encoding="utf-8")
+        allowed_root = Path.cwd().resolve()
+        candidate = Path(path_text)
+        resolved = candidate.resolve(strict=True)
+        try:
+            resolved.relative_to(allowed_root)
+        except ValueError as exc:
+            raise _CliError(
+                f"{what} file must be inside the current working directory: {path_text}"
+            ) from exc
+        if not resolved.is_file():
+            raise _CliError(f"{what} path is not a regular file: {path_text}")
+        return resolved.read_text(encoding="utf-8")
     except OSError as exc:
         raise _CliError(f"cannot read {what} file {path_text}: {exc}") from exc
 

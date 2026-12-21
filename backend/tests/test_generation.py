@@ -111,7 +111,7 @@ def test_openrouter_free_router_default_and_text_part_response(monkeypatch):
                     {
                         "message": {
                             "content": [
-                                {"type": "text", "text": "def greet():\\n"},
+                                {"type": "text", "text": "def greet():\n"},
                                 {"type": "text", "text": "    return 'hello'"},
                             ]
                         }
@@ -141,4 +141,4 @@ def test_openrouter_free_router_default_and_text_part_response(monkeypatch):
 
     assert calls["payload"]["model"] == "openrouter/free"
     assert result.ai_model == "nvidia/nemotron-example:free"
-    assert result.source_code == "def greet():\\n    return 'hello'"
+    assert result.source_code == "def greet():\n    return 'hello'"

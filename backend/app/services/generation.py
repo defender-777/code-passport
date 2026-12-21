@@ -94,7 +94,7 @@ class OpenRouterGenerationService:
                     for part in content
                     if isinstance(part, dict) and part.get("type") == "text"
                 ]
-                source_code = "\\n".join(
+                source_code = "\n".join(
                     part for part in text_parts if isinstance(part, str)
                 )
             else:

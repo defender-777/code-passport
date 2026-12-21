@@ -95,3 +95,50 @@ def test_openrouter_provider_failures_are_safe_and_truthful(monkeypatch, failure
         == "The configured AI provider could not complete code generation."
     )
     assert "do-not-leak" not in str(error.value)
+
+
+def test_openrouter_free_router_default_and_text_part_response(monkeypatch):
+    calls = {}
+
+    class FreeRouterResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "nvidia/nemotron-example:free",
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "def greet():\\n"},
+                                {"type": "text", "text": "    return 'hello'"},
+                            ]
+                        }
+                    }
+                ],
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, timeout):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            calls["payload"] = json
+            return FreeRouterResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    service = OpenRouterGenerationService(api_key="server-secret")
+    result = asyncio.run(
+        service.generate(GenerationRequest(prompt="write greet", language="python"))
+    )
+
+    assert calls["payload"]["model"] == "openrouter/free"
+    assert result.ai_model == "nvidia/nemotron-example:free"
+    assert result.source_code == "def greet():\\n    return 'hello'"

@@ -111,7 +111,7 @@ def test_openrouter_free_router_default_and_text_part_response(monkeypatch):
                     {
                         "message": {
                             "content": [
-                                {"type": "text", "text": "def greet():\n"},
+                                {"type": "text", "text": "def greet():"},
                                 {"type": "text", "text": "    return 'hello'"},
                             ]
                         }

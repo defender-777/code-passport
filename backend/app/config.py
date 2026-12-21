@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     rekor_origin: str | None = None
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    openrouter_model: str = "openai/gpt-4o-mini"
+    openrouter_model: str = "openrouter/free"
     auth_secret_key: str | None = None
     auth_algorithm: str = "HS256"
     access_token_expire_minutes: int = Field(default=30, gt=0, le=30)

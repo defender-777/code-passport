@@ -30,10 +30,17 @@ crypto/
   rekor.py              Sigstore Rekor client
 mcp-server/
   server.py             FastMCP server exposing the seven tools
+verification/
+  bundle.py             Portable verification bundle export (directory + ZIP)
+  validator.py          Offline/online bundle verification engine + safe loader
+  trust.py              Trusted-signer and trusted-Rekor-log policies
+  report.py             Structured reports (PASS/FAIL/NOT CHECKED, VALID/INVALID/INCOMPLETE)
+  cli.py                `python -m verification.cli verify|inspect`
 examples/
   local_workflow.py     End-to-end local analyze → attest → verify → Rekor
   generate_and_attest.py  OpenRouter code generation → attestation
   verify_attestation.py Verify a saved envelope + artifact file
+  export_and_verify_bundle.py  Export a bundle, verify it, and run tamper scenarios
 tests/                  pytest suite (mocked OpenRouter/Rekor + live-ready Rekor client)
 requirements.txt        Runtime dependencies
 requirements-dev.txt    Test dependencies
@@ -191,6 +198,165 @@ Seven tools, each independently callable with typed schemas:
 - If Rekor is unreachable, times out, returns HTTP errors, is disabled, or is not configured, results come back as `{"ok": false, "rekor_available": false, "error": ..., "code": ...}` — local signing/verification keeps working.
 - Live verification: `python examples/local_workflow.py --rekor` successfully submitted to `https://rekor.sigstore.dev` and verified the returned record locally.
 
+## Portable verification bundles
+
+Any third party with the bundle and Python can verify a Code Passport without
+the developer's machine, signing key or application environment.
+
+```bash
+# Create, export and verify locally (generated test keys, no network)
+python examples/export_and_verify_bundle.py ./out
+
+# CLI: offline is the default
+python -m verification.cli verify ./out/verification-bundle.zip --offline
+python -m verification.cli verify ./out/verification-bundle.zip --json
+python -m verification.cli inspect ./out/verification-bundle.zip
+```
+
+### Bundle format
+
+```
+verification-bundle/
+  passport.json                       passport_id, artifact identity + SHA-256, signer, transparency links
+  artifact/<name>                     the exact artifact bytes
+  attestation/envelope.json           signed DSSE envelope
+  attestation/statement.json          in-toto Statement v1 (must match the signed payload)
+  keys/public_key.pem                 Ed25519 public key used for the signature
+  verification/manifest.json          every file's role, size, SHA-256, required flag + self-digest
+  transparency/rekor_entry.json       optional Rekor entry evidence
+  transparency/inclusion_proof.json   optional Merkle inclusion proof (RFC 6962 hashes)
+  transparency/signed_checkpoint.json optional signed tree-head checkpoint note
+```
+
+Mandatory files are listed in `manifest.json` (`required_files`) and marked
+`required: true`; `transparency/` files are optional. The exporter is
+deterministic (sorted JSON keys, fixed ZIP timestamps, stable manifest
+self-digest) and refuses to write private keys or detected API keys/tokens
+into the bundle.
+
+### Verification checks
+
+`validate_bundle` / the CLI report each check separately as PASS, FAIL or NOT
+CHECKED, and compute an overall **VALID / INVALID / INCOMPLETE** status:
+
+| Check | What it verifies |
+|---|---|
+| Artifact digest | SHA-256 of `artifact/<name>` matches `passport.json` |
+| DSSE signature | Ed25519 signature over the DSSE PAE bytes with the bundle's public key |
+| in-toto statement | Statement v1 structure and equality with the signed payload |
+| Subject binding | `subject[0]` name and digest match the actual artifact bytes |
+| Bundle integrity | manifest self-digest, every file digest/size, required files, no unlisted files, valid Ed25519 key, passport key id consistency |
+| Rekor inclusion | entry binds the envelope, Merkle inclusion proof verifies, signed checkpoint verified with a trusted Rekor key |
+
+A valid signature proves only that the envelope was signed by the key in the
+bundle; it does not prove the signer is trustworthy. Signer trust is a
+separate check driven by a trust policy. `INCOMPLETE` means no check failed
+but some evidence could not be checked (e.g. Rekor evidence without a trusted
+Rekor public key); it is never reported as `VALID`.
+
+### Trust policy
+
+Pass a JSON file with `--trust-policy` (or build `TrustPolicy.from_dict`):
+
+```json
+{
+  "trusted_key_ids": ["<sha256 key id>"],
+  "require_trusted_signer": true,
+  "trusted_rekor_public_keys": ["-----BEGIN PUBLIC KEY-----\n..."],
+  "trusted_rekor_origins": ["rekor.sigstore.dev"],
+  "allowed_rekor_log_ids": ["<rekor log id>"],
+  "require_rekor_checkpoint": true
+}
+```
+
+CLI shorthands: `--trusted-key-id`, `--trusted-key-pem`, `--require-trusted-signer`,
+`--trusted-rekor-key`, `--trusted-rekor-origin`, `--allowed-rekor-log-id`,
+`--no-require-rekor-checkpoint`.
+
+### Rekor transparency evidence
+
+- Offline mode reads `transparency/` files only and never makes network calls.
+  It checks the entry-to-envelope binding, the RFC 6962 Merkle inclusion proof
+  and the signed checkpoint note. The tree head is only reported PASS when a
+  configured trusted Rekor public key verifies the checkpoint signature.
+- WITHOUT trusted Rekor keys, present evidence is reported NOT CHECKED
+  (`INCOMPLETE`); fetched entries alone are never treated as proof of inclusion.
+  There is no fake proof data: missing proof or checkpoint is reported as
+  incomplete evidence.
+- `--online` fetches the recorded entry by UUID from the Rekor endpoint
+  (`--rekor-url`, default `https://rekor.sigstore.dev`) and applies the same
+  binding/proof/checkpoint checks. A Rekor outage is reported as
+  `rekor_available: false` / NOT CHECKED (INCOMPLETE), not as a failed
+  attestation.
+
+### Reuse from FastAPI
+
+All verification functions are plain JSON-in/JSON-out Python:
+
+```python
+from verification import TrustPolicy, create_bundle_from_attestation, validate_bundle
+
+created = create_bundle_from_attestation(out_dir, attestation_result, code, zip_path=zip_path)
+report = validate_bundle(zip_path, mode="offline", trust_policy=TrustPolicy.from_dict({...}))
+# report["status"] is "VALID" | "INVALID" | "INCOMPLETE"; report["checks"] holds each check
+```
+
+`verification` depends only on the existing `crypto` package and `httpx` for the
+optional online Rekor call; it makes no assumptions about the backend.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | VALID |
+| 1 | INVALID (a check failed or the bundle is malformed/unsafe) |
+| 2 | INCOMPLETE (no failure, some evidence not checked) |
+| 3 | Execution/usage error (missing path, bad trust policy, bad arguments) |
+
+### Security limits on untrusted bundles
+
+The loader never extracts archives blindly: ZIP entries with absolute paths,
+`..` components, backslashes, colons, duplicate entries, symlinks, encrypted
+entries, control characters or nesting beyond the limit are rejected. Archive
+size, total decompressed size, per-file size, file count and depth are bounded
+by `BundleLimits`. JSON is size-limited and must be an object; bundle files
+are never executed. Hostile keys (non-Ed25519, private-key PEM) are rejected
+with safe messages, and reports never echo key material.
+
+### Example output
+
+```
+CODE PASSPORT VERIFICATION REPORT
+Status: VALID (mode: offline)
+Artifact: greeting.py
+Artifact SHA-256: 7d180e1afb7777ad22495996b5c0d3fa3cf8df9e420f400e2dc7782dcfaec91b
+Passport ID: 61aa01dc13162c4a76dc6aebed33c022dd5a5db3b5ea699555a7975eacb448b2
+Signer key id: <example-sha256-key-id>
+Attestation Type: AI_ASSISTED
+Checks:
+[PASS] Artifact digest
+[PASS] DSSE signature
+[PASS] in-toto statement
+[PASS] Subject binding
+[PASS] Bundle integrity
+[NOT CHECKED] Rekor inclusion — no Rekor transparency evidence is included in this bundle
+Trust: NOT CHECKED — no trusted-signer policy configured; signature validity does not establish that the signer is trusted
+Final Status: VALID
+```
+
+Changing one byte of the artifact makes verification fail:
+
+```
+[FAIL] Artifact digest — artifact bytes do not match the SHA-256 recorded in passport.json [artifact_digest_mismatch]
+[FAIL] Subject binding — attestation subject digest does not match the artifact bytes [subject_digest_mismatch]
+[FAIL] Bundle integrity — bundle integrity check failed: manifest_digest_mismatch: artifact/greeting.py
+Final Status: INVALID
+```
+
+Changing a signature byte fails `DSSE signature` (`invalid_signature`) and
+sets `Final Status: INVALID`. `examples/export_and_verify_bundle.py` runs both
+scenarios end to end and prints the CLI exit codes.
+
 ## Examples
 
 ```bash
@@ -208,6 +374,10 @@ python examples/generate_and_attest.py \
 python examples/verify_attestation.py \
   --envelope out/envelope.dsse.json --public-key out/public_key.pem \
   --artifact out/generated_code.py
+
+# Export a portable verification bundle, verify it and run tamper scenarios
+python examples/export_and_verify_bundle.py ./out
+python -m verification.cli verify ./out/verification-bundle.zip --offline
 ```
 
 ## Tests
@@ -223,6 +393,13 @@ From the repository root, `PYTHONPATH=backend python -m pytest -q tests backend/
 - Rekor submission, retrieval, verification, tamper detection, graceful unavailability (mocked transport).
 - Service end-to-end flow and FastAPI-facing JSON outputs.
 - FastMCP tool registration (all seven tools + schemas) and individual tool calls.
+- Portable verification: bundle export/layout/determinism/secrets, valid offline
+  verification from directory and ZIP, artifact/envelope/signature/public-key/
+  subject-digest/manifest tampering, missing files, corrupted ZIP, path
+  traversal, symlink/duplicate entries, size/file/depth limits, malformed JSON,
+  trusted-signer policies, Rekor evidence (valid, tampered, incomplete, missing),
+  online Rekor checks with mocked HTTP transport, offline-no-network guarantee,
+  and CLI exit codes/JSON/inspect.
 
 OpenRouter live calls are not part of the test suite (no key required); Rekor tests use a mocked transport, while the example script supports a real Rekor run.
 
@@ -230,7 +407,9 @@ OpenRouter live calls are not part of the test suite (no key required); Rekor te
 
 - Never commit `keys/` or `.env` (see `.gitignore`).
 - The static analyzer is heuristic and intentionally explainable; it is not a replacement for a full SAST/security review. LLM review is optional and additive.
-- Rekor inclusion verification requires a separately trusted Rekor checkpoint key and expected origin; bundle-embedded keys are not trust anchors. Online and offline inclusion-proof verification are implemented. Do not treat an inclusion proof as verified when trust material is absent or validation fails.
+- The Rekor client (§ Rekor behavior) verifies that an entry exists, matches the local payload/envelope hash and that the local signature verifies. The portable verifier additionally verifies RFC 6962 Merkle inclusion proofs and signed checkpoint notes when a trusted Rekor public key is configured. Rekor Signed Entry Timestamp (SET) verification is not implemented; the online check still verifies entry binding, inclusion proof and checkpoint.
+- The bundle manifest is not separately signed; its integrity comes from the manifest self-digest, full file digest checks and cross-checks against the signed attestation and artifact bytes.
+- Bundles include the public key but not an identity certificate. A bundle signature verifies self-consistently; proving the signer is trusted requires a configured trust policy (trusted key id/PEM or trusted Rekor log).
 - Authorship is not proven by a declaration, source style, or provider model name. The integrated API persists `INCONCLUSIVE` unless a trusted server-side verification process establishes otherwise; review/approval records who made a decision but do not themselves prove authorship.
 
 

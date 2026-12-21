@@ -38,7 +38,7 @@ class OpenRouterGenerationService:
         self,
         api_key: str,
         base_url: str = "https://openrouter.ai/api/v1",
-        default_model: str = "openai/gpt-4o-mini",
+        default_model: str = "openrouter/free",
         timeout_seconds: float = 90.0,
     ) -> None:
         self._api_key = api_key
@@ -85,7 +85,20 @@ class OpenRouterGenerationService:
                 )
                 response.raise_for_status()
                 data = response.json()
-            source_code = data["choices"][0]["message"]["content"]
+            message = data["choices"][0]["message"]
+            content = message.get("content")
+            if isinstance(content, list):
+                # Some OpenAI-compatible providers return content as typed text parts.
+                text_parts = [
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                source_code = "\\n".join(
+                    part for part in text_parts if isinstance(part, str)
+                )
+            else:
+                source_code = content
             returned_model = data.get("model") or model
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise GenerationUnavailableError(

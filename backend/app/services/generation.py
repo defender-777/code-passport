@@ -1,5 +1,8 @@
 from dataclasses import dataclass
+import hashlib
 from typing import Protocol
+
+import httpx
 
 from app.schemas import GenerationRequest
 
@@ -9,6 +12,8 @@ class GeneratedCode:
     source_code: str
     language: str
     ai_model: str | None
+    prompt_hash: str
+    content_hash: str
 
 
 class GenerationService(Protocol):
@@ -22,5 +27,91 @@ class GenerationUnavailableError(RuntimeError):
 class UnconfiguredGenerationService:
     async def generate(self, request: GenerationRequest) -> GeneratedCode:
         raise GenerationUnavailableError(
-            "Code generation is not configured; integrate the AI agent service to enable it."
+            "Code generation is not configured. Set OPENROUTER_API_KEY on the server."
+        )
+
+
+class OpenRouterGenerationService:
+    """Server-side OpenRouter adapter. API keys are never accepted from the browser."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://openrouter.ai/api/v1",
+        default_model: str = "openrouter/free",
+        timeout_seconds: float = 90.0,
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._default_model = default_model
+        self._timeout = timeout_seconds
+
+    async def generate(self, request: GenerationRequest) -> GeneratedCode:
+        if not self._api_key.strip():
+            raise GenerationUnavailableError("OpenRouter is not configured.")
+        model = self._default_model
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a software engineering assistant. Return only the "
+                        "requested source code. Do not include Markdown fences or "
+                        "explanatory prose."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Write {request.language} code for the following request:\n\n"
+                        f"{request.prompt}"
+                    ),
+                },
+            ],
+            "temperature": 0.2,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                response = await client.post(
+                    f"{self._base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://codepassport.dev",
+                        "X-Title": "Code Passport",
+                    },
+                    json=payload,
+                )
+                response.raise_for_status()
+                data = response.json()
+            message = data["choices"][0]["message"]
+            content = message.get("content")
+            if isinstance(content, list):
+                # Some OpenAI-compatible providers return content as typed text parts.
+                text_parts = [
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                source_code = "\n".join(
+                    part for part in text_parts if isinstance(part, str)
+                )
+            else:
+                source_code = content
+            returned_model = data.get("model") or model
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise GenerationUnavailableError(
+                "The configured AI provider could not complete code generation."
+            ) from exc
+        if not isinstance(source_code, str) or not source_code.strip():
+            raise GenerationUnavailableError("The AI provider returned empty code.")
+        return GeneratedCode(
+            source_code=source_code.strip(),
+            language=request.language,
+            ai_model=str(returned_model),
+            prompt_hash=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
+            content_hash=hashlib.sha256(
+                source_code.strip().encode("utf-8")
+            ).hexdigest(),
         )

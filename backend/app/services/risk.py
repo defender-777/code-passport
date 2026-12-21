@@ -15,4 +15,6 @@ class RiskAssessmentService:
             return RiskAssessment(RiskClass.LOW, ArtifactApprovalStatus.NOT_REQUIRED)
         if authorship_type is AuthorshipType.AI_ASSISTED:
             return RiskAssessment(RiskClass.MEDIUM, ArtifactApprovalStatus.PENDING)
+        if authorship_type is AuthorshipType.INCONCLUSIVE:
+            return RiskAssessment(RiskClass.MEDIUM, ArtifactApprovalStatus.PENDING)
         return RiskAssessment(RiskClass.HIGH, ArtifactApprovalStatus.PENDING)

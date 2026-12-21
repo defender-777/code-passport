@@ -1,101 +1,66 @@
 # Code Passport Frontend
 
-Next.js 15 / React / TypeScript frontend for Code Passport. The workspace and backend-artifact dashboard connect to the FastAPI service for artifact creation, content-digest retrieval, passport lookup, and artifact listing. Sample dashboard metrics remain illustrative. AI generation, authenticated approvals, cryptographic attestation, and Sigstore Rekor publication are not enabled.
-
-## Architecture
-
-```text
-src/
-├── app/
-│   ├── layout.tsx             # Root metadata, viewport, and global styles
-│   ├── icon.svg               # Browser/app icon
-│   ├── globals.css            # Tailwind layers, shared controls, reduced-motion support
-│   ├── page.tsx               # Landing page and demo disclosure
-│   ├── dashboard/page.tsx     # Static sample dashboard and local report download
-│   └── workspace/page.tsx     # Simulated authorship/review/approval flow
-├── components/
-│   ├── Navigation.tsx         # Shared navigation
-│   ├── ProcessStep.tsx        # Landing-page process card
-│   └── StatCard.tsx           # Dashboard metric card
-└── data/
-    └── demoData.ts            # Sample templates, labels, metrics, and records
-```
-
-`src/data/demoData.ts` contains the clearly labeled sample dashboard metrics and fixed code templates. `src/lib/api.ts` contains the typed browser API client and shared HTTP error handling.
+Next.js 15 / React / TypeScript web client for the authenticated Code Passport API. The UI supports registration/login, an evidence-first code workspace, owner-scoped artifact dashboard, reviewer queue and audit history, and passport inspection. All authorization is enforced by the backend; frontend guards and role-aware navigation are usability controls only.
 
 ## Requirements and installation
 
-Use Node.js 18.18 or later (Node.js 20 LTS or later recommended) and npm. Install from the committed lockfile:
+Use Node.js 18.18 or later (Node.js 20 LTS or later recommended) and npm:
 
 ```bash
 cd frontend
 npm ci
+cp .env.example .env.local
 ```
 
-No environment file or API key is required. The application currently reads no environment variables. Do not place secrets in `NEXT_PUBLIC_*` variables; Next.js exposes those values in browser bundles.
+Set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `.env.local` for local development, then run `npm run dev`. `NEXT_PUBLIC_API_URL` is a public API origin, not a secret. Never put API keys, JWT signing secrets, passwords, or private signing keys in a `NEXT_PUBLIC_*` variable.
 
-## Backend integration (local development)
+## Start the backend
 
-Start the FastAPI service from the repository root in a separate terminal:
+In a separate terminal:
 
 ```bash
 cd backend
 python -m pip install -r requirements-dev.txt
+cp .env.example .env
+# Set a unique AUTH_SECRET_KEY; configure OPENROUTER_API_KEY only on the server if generation is wanted.
 alembic upgrade head
-uvicorn app.main:app --reload --app-dir .
+uvicorn app.main:app --reload
 ```
 
-The default backend database is SQLite for local development. The health endpoint is available at `http://localhost:8000/health`.
+See [`backend/README.md`](../backend/README.md) for reviewer provisioning, OpenRouter settings, migrations, signing/Rekor configuration, and security limitations.
 
-Configure the frontend API origin:
+## Authentication and session handling
 
-```bash
-cp .env.example .env.local
-```
+- `/auth` provides registration and login. Registration creates a standard user and then authenticates that account.
+- The bearer access token is kept in JavaScript module memory only. It is not written to `localStorage`, `sessionStorage`, or a cookie. The session is intentionally lost on reload/close and expires at the server-issued lifetime (30 minutes by default); logout, expiry, or a 401 clears it.
+- This is a browser bearer-token architecture, not an HttpOnly-cookie/BFF design. In-memory storage reduces persistence but does not protect against same-origin script execution or XSS. Deploy over HTTPS, use a strict content-security policy, keep dependencies current, and avoid unsafe HTML/script injection. Refresh-token rotation and server-side revocation are not implemented.
+- Workspace and dashboard require a client session; review navigation is shown for reviewer/admin roles. These route guards do not secure API data. The backend fetches current account status/role from the database and enforces ownership and reviewer permissions on every request.
 
-Set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `.env.local`, then start the frontend with `npm run dev`.
+## Workspace and evidence model
 
-The integrated flow currently:
-- Lets the user select a language and creates a persistent artifact through `POST /api/artifacts`.
-- Reads its passport record through `GET /api/passports/{passport_id}`.
-- Lists persisted artifacts through `GET /api/artifacts`.
-- Displays the backend-calculated SHA-256 content digest, risk class, and approval status.
+The `/workspace` flow supports:
 
-The frontend does not call `POST /api/generate` because the backend generation service is currently unconfigured. It does not call the approve/reject endpoints because those endpoints do not yet enforce authenticated reviewer identity or authorization. The attestation endpoint is also unavailable until a real signing service is configured.
+1. Generate code through authenticated `POST /api/generate` (only when the backend is configured with an OpenRouter key) or import/paste existing source.
+2. Request `POST /api/provenance/analyze`; compare the backend content digest with the exact source before continuing.
+3. Create an owned artifact record. The server computes SHA-256 and assigns `INCONCLUSIVE`, medium risk, and pending approval by default.
+4. Inspect the passport ID, saved status, digest, and any generated prompt/model metadata.
 
-**Security boundary:** the current artifact creation and approval APIs do not provide user authentication. CORS is not authentication. Run this integration only in a trusted local/development environment; do not expose the API publicly or treat it as production-ready until authentication, authorization, rate limiting, and deployment security are implemented.
+OpenRouter key/model configuration stays on the backend. Generated prompt/output hashes are computed and persisted server-side; the returned generation ID is owner-bound and single-use when attached to an artifact. Provider-reported model metadata is not independent authorship proof. Client-supplied `verified`, authorship, author, model, prompt, or evidence claims are not trusted. Code style is not used to infer authorship. Artifacts remain inconclusive until a trusted evidence-verification process exists, and they require independent review before attestation.
+
+The dashboard lists only the signed-in standard user's artifacts; reviewer/admin accounts see all artifacts returned to their privileged account. Artifact results are paginated, and pending/reviewed dashboard counts are explicitly limited to the current page. The `/review` page provides reviewer/admin queue inspection, approve/reject actions with an optional reason, and audit history. A standard user cannot perform reviewer actions; backend authorization remains authoritative. Attestation is server-gated by an independent approval record.
+
+## Passport bundles and verification
+
+Authorized users can retrieve passport details and export bundles from the API. Offline bundle verification is available via `POST /api/passports/verify`; provide a separately trusted Ed25519 public key, and optionally a trusted Rekor checkpoint key and expected Rekor origin. Never trust a key merely because it is embedded in a bundle. See the backend README for the API request contract and caveats.
 
 ## Development and validation
 
 ```bash
-npm run dev
+npm ci --ignore-scripts
 npm run lint
 npx tsc --noEmit
 npm run build
 npm audit
 ```
 
-The development server is normally available at `http://localhost:3000`. The project does not currently include a dedicated unit or browser-test runner, so use the manual checklist below in addition to the commands above.
-
-## Demo behavior and limits
-
-- The authorship choice is a user-declared label; it is not verified.
-- The AI-autonomous path selects a fixed sample template by display label. Its note is not sent to a model and does not affect the template.
-- Pasted code remains in the current page state; this frontend does not upload or persist it.
-- Approval checkboxes and the resulting “approved” state are local UI simulation only. They do not grant authorization or enforce policy.
-- The passport screen is a preview. It does not create a passport, hash, signature, provenance statement, DSSE envelope, or Rekor entry. Downloading that preview is intentionally unavailable.
-- Dashboard metrics and records are illustrative static values. The sample report button downloads those values as a JSON file marked as demo data.
-- Clipboard use depends on browser support and permission; a user-visible message is shown if it is unavailable or denied.
-
-## Manual review checklist
-
-1. Open `/`, `/dashboard`, and `/workspace` at desktop, tablet, and mobile widths.
-2. Use keyboard navigation and verify visible focus, labeled inputs, and button names.
-3. In the workspace, try all authorship choices, an empty input, sample-template selection, copy with clipboard permission denied, approval with each confirmation unchecked, approval after both confirmations, and rejection.
-4. Confirm the UI never states that a real signature, hash, passport, risk scan, or Rekor submission occurred.
-5. On the dashboard, open and close sample record details and download the JSON sample report.
-6. Enable the operating system's reduced-motion preference and verify transitions and smooth scrolling are suppressed.
-
-## Future integration boundary
-
-Backend APIs, authentication/authorization, real approval decisions, AI code generation, cryptographic signing, provenance generation, and Rekor publication/verification are not part of this frontend stabilization work. The UI must not be treated as an authorization or security boundary; future integration must enforce those decisions on the backend.
+The repository currently has no dedicated frontend unit/browser-test runner. Manually verify registration, login/logout, reload/session expiry, protected routes, authenticated API calls, owner isolation, generation/import, source-change hash invalidation, reviewer queue decisions, audit display, and narrow/mobile layouts against a test backend.

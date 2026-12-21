@@ -15,7 +15,9 @@ def client():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    TestingSessionLocal = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
+    TestingSessionLocal = sessionmaker(
+        bind=test_engine, autoflush=False, expire_on_commit=False
+    )
     Base.metadata.create_all(test_engine)
 
     def override_get_db():
@@ -27,6 +29,7 @@ def client():
 
     application = create_app()
     application.dependency_overrides[get_db] = override_get_db
+    application.state.test_session = TestingSessionLocal
     with TestClient(application) as test_client:
         yield test_client
     Base.metadata.drop_all(test_engine)

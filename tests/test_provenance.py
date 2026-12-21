@@ -11,18 +11,22 @@ SAFE_CODE = '''def add(a: int, b: int) -> int:
     return a + b
 '''
 
-RISKY_CODE = '''import os
+RISKY_CODE = """import os
 
 API_KEY = "sk-live-1234567890abcdef"
 def run(cmd):
     eval(cmd)
     os.system(cmd)
     return API_KEY
-'''
+"""
 
 
 def test_safe_code_is_low_risk_and_json_compatible():
-    result = analyze_code(SAFE_CODE, authorship_scenario="HUMAN_ONLY", artifact_metadata={"name": "math.py"})
+    result = analyze_code(
+        SAFE_CODE,
+        authorship_scenario="HUMAN_ONLY",
+        artifact_metadata={"name": "math.py"},
+    )
     assert result["ok"] is True
     assert result["risk"]["level"] == "LOW"
     assert result["risk"]["findings"] == []
@@ -33,13 +37,21 @@ def test_safe_code_is_low_risk_and_json_compatible():
 
 
 def test_risky_code_is_high_risk_with_explanations_and_redaction():
-    result = analyze_code(RISKY_CODE, authorship_scenario="AI_ASSISTED", artifact_metadata={"name": "risky.py"})
+    result = analyze_code(
+        RISKY_CODE,
+        authorship_scenario="AI_ASSISTED",
+        artifact_metadata={"name": "risky.py"},
+    )
     assert result["risk"]["level"] == "HIGH"
     rule_ids = {f["rule_id"] for f in result["risk"]["findings"]}
     assert "CP001" in rule_ids and "CP002" in rule_ids and "CP003" in rule_ids
-    secret_finding = next(f for f in result["risk"]["findings"] if f["rule_id"] == "CP001")
+    secret_finding = next(
+        f for f in result["risk"]["findings"] if f["rule_id"] == "CP001"
+    )
     assert "sk-live" not in secret_finding["snippet"]
-    assert all(f["explanation"] and f["recommendation"] for f in result["risk"]["findings"])
+    assert all(
+        f["explanation"] and f["recommendation"] for f in result["risk"]["findings"]
+    )
     assert result["risk"]["findings"][0]["line"] >= 1
 
 
@@ -57,7 +69,9 @@ def test_approval_policy_by_scenario():
     low_auto = analyze_code(SAFE_CODE, authorship_scenario="AI_AUTONOMOUS")
     assert low_auto["approval"]["required"] is True
 
-    permissive = analyze_code(SAFE_CODE, authorship_scenario="AI_ASSISTED", policy="permissive")
+    permissive = analyze_code(
+        SAFE_CODE, authorship_scenario="AI_ASSISTED", policy="permissive"
+    )
     assert permissive["approval"]["required"] is False
 
 
@@ -95,10 +109,25 @@ def test_authorship_comes_from_declaration_not_llm():
     assert "llm_review" in result["risk"]["analysis_methods"]
     assert result["risk"]["level"] == "MEDIUM"
     assert result["authorship"]["scenario"] == "AI_ASSISTED"
-    assert result["authorship"]["basis"] == "declared_scenario_and_recorded_generation_events"
+    assert (
+        result["authorship"]["basis"]
+        == "declared_scenario_and_recorded_generation_events"
+    )
     assert "not inferred from code style" in result["authorship"]["note"]
     assert result["model_metadata"]["model"] == "openai/gpt-4o-mini"
     assert result["model_metadata"]["promptHash"] == "c" * 64
+
+
+def test_inconclusive_origin_is_medium_risk_and_always_requires_review():
+    result = analyze_code(SAFE_CODE, authorship_scenario="INCONCLUSIVE")
+    assert result["authorship"]["scenario"] == "INCONCLUSIVE"
+    assert result["authorship"]["declared"] is False
+    assert result["authorship"]["basis"] == "no_server_verified_origin_evidence"
+    assert result["authorship"]["human_author"] is None
+    assert result["model_metadata"]["used"] is None
+    assert result["risk"]["level"] == "MEDIUM"
+    assert result["approval"]["required"] is True
+    assert result["approval"]["status"] == "PENDING_HUMAN_APPROVAL"
 
 
 def test_llm_review_error_does_not_crash():

@@ -4,7 +4,19 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, Uuid, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    false,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -14,6 +26,7 @@ class AuthorshipType(str, enum.Enum):
     HUMAN_ONLY = "human_only"
     AI_ASSISTED = "ai_assisted"
     AI_AUTONOMOUS = "ai_autonomous"
+    INCONCLUSIVE = "inconclusive"
 
 
 class RiskClass(str, enum.Enum):
@@ -31,10 +44,37 @@ class ArtifactApprovalStatus(str, enum.Enum):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('user', 'reviewer', 'admin')", name="ck_users_role_valid"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    password_hash: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    role: Mapped[str] = mapped_column(
+        String(20), default="user", server_default="user", index=True
+    )
+    is_active: Mapped[bool] = mapped_column(default=True, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class GenerationRecord(Base):
+    """Server-recorded OpenRouter output and hashes; never accepted from a client."""
+
+    __tablename__ = "generation_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    ai_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    prompt_hash: Mapped[str] = mapped_column(String(64))
+    content_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -46,6 +86,12 @@ class CodeArtifact(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     passport_id: Mapped[str] = mapped_column(
         String(48), unique=True, index=True, default=lambda: f"CP-{uuid.uuid4()}"
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True, index=True
+    )
+    generation_record_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("generation_records.id"), nullable=True, unique=True
     )
     source_code: Mapped[str] = mapped_column(Text)
     language: Mapped[str] = mapped_column(String(80))
@@ -63,6 +109,9 @@ class CodeArtifact(Base):
         back_populates="artifact",
         cascade="all, delete-orphan",
         order_by="Attestation.created_at",
+    )
+    approval_events: Mapped[list[ApprovalAuditLog]] = relationship(
+        back_populates="artifact"
     )
 
 
@@ -85,8 +134,38 @@ class Attestation(Base):
     rekor_log_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     rekor_entry_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     rekor_inclusion_proof: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    rekor_verified: Mapped[bool] = mapped_column(default=False, nullable=False)
+    rekor_verified: Mapped[bool] = mapped_column(
+        default=False, server_default=false(), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
     artifact: Mapped[CodeArtifact] = relationship(back_populates="attestations")
+
+
+class ApprovalAuditLog(Base):
+    """Append-only decision record. No API exposes update or delete operations."""
+
+    __tablename__ = "approval_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approved', 'rejected')", name="ck_approval_decision_valid"
+        ),
+        UniqueConstraint("artifact_id", name="uq_approval_audit_logs_artifact_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    artifact_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("code_artifacts.id")
+    )
+    reviewer_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    decision: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    artifact: Mapped[CodeArtifact] = relationship(back_populates="approval_events")
+    reviewer: Mapped[User] = relationship()

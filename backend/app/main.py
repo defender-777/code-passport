@@ -9,12 +9,17 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 
+from app.api.auth_routes import router as auth_router
 from app.api.routes import router
 from app.config import get_settings
 from app.db import get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
-from app.services.generation import GenerationService, UnconfiguredGenerationService
+from app.services.generation import (
+    GenerationService,
+    OpenRouterGenerationService,
+    UnconfiguredGenerationService,
+)
 from app.services.provenance import Ed25519RekorProvenanceService, ProvenanceService
 
 logging.basicConfig(
@@ -39,8 +44,18 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    openrouter_api_key = (settings.openrouter_api_key or "").strip()
+    configured_generation_service = (
+        OpenRouterGenerationService(
+            api_key=openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            default_model=settings.openrouter_model,
+        )
+        if openrouter_api_key
+        else UnconfiguredGenerationService()
+    )
     application.state.generation_service = (
-        generation_service or UnconfiguredGenerationService()
+        generation_service or configured_generation_service
     )
     application.state.provenance_service = (
         provenance_service
@@ -54,11 +69,12 @@ def create_app(
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
     install_error_handlers(application)
+    application.include_router(auth_router)
     application.include_router(router)
 
     @application.get("/health", response_model=ApiResponse[HealthRead], tags=["health"])

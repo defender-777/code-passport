@@ -64,13 +64,22 @@ class Ed25519RekorProvenanceService:
 
     async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult:
         try:
+            if artifact.approval_status != "approved" or artifact.owner_id is None:
+                raise ProvenanceUnavailableError(
+                    "Independent approval and verified ownership are required before signing."
+                )
             from agent.passport_service import create_attestation
             from crypto.intoto import PREDICATE_TYPE
             from crypto.rekor import RekorClient
             from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
 
             authorship = artifact.authorship_type.upper()
-            if authorship not in {"HUMAN_ONLY", "AI_ASSISTED", "AI_AUTONOMOUS"}:
+            if authorship not in {
+                "HUMAN_ONLY",
+                "AI_ASSISTED",
+                "AI_AUTONOMOUS",
+                "INCONCLUSIVE",
+            }:
                 raise ValueError("Unsupported authorship scenario")
             signed = await asyncio.to_thread(
                 create_attestation,
@@ -84,9 +93,8 @@ class Ed25519RekorProvenanceService:
                 },
                 prompt_hash=artifact.prompt_hash,
                 approval={
-                    "required": artifact.approval_status != "not_required",
-                    "approved": artifact.approval_status
-                    in {"approved", "not_required"},
+                    "required": True,
+                    "approved": True,
                     "status": artifact.approval_status.upper(),
                 },
                 artifact_metadata={

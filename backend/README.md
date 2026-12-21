@@ -53,12 +53,28 @@ Set these values in `backend/.env` or the deployment secret/configuration store:
 ```dotenv
 OPENROUTER_API_KEY=
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
-OPENROUTER_MODEL=openai/gpt-4o-mini
+OPENROUTER_MODEL=openrouter/free
 ```
 
-The key is backend-only; never put it in a `NEXT_PUBLIC_*` variable or browser request. Model selection is server-configured. `POST /api/generate` returns a generation ID and server-computed SHA-256 prompt/output hashes. The backend stores the hashes and provider-reported model in an owner-bound generation record. An artifact can reference only a matching record belonging to its owner, and the record can be used once. A client-supplied model/hash is ignored. This metadata records what the configured provider reported; it is not independent proof of authorship, so generated artifacts remain `INCONCLUSIVE` and pending approval.
+The key is backend-only; never put it in a `NEXT_PUBLIC_*` variable or browser request. Model selection is server-configured and is never accepted from the browser.
 
-If no API key is configured, generation is truthfully unavailable (HTTP 503). Provider failures, malformed responses, and timeouts return a generic unavailable error and do not return credentials or fabricate a result. Configure provider billing/limits and review privacy terms before sending prompts or source to a hosted provider.
+**Free-tier demo configuration (recommended):**
+
+```dotenv
+OPENROUTER_API_KEY=your_openrouter_key
+OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
+OPENROUTER_MODEL=openrouter/free
+```
+
+`openrouter/free` lets OpenRouter select an eligible free model for each request, so the application does not depend on one vendor or a model that may later leave the free catalogue. This is suitable for the hackathon/demo workload. If you want to pin a particular free chat model instead, set `OPENROUTER_MODEL` to that model's current OpenRouter model ID, normally ending in `:free` (for example, an eligible NVIDIA Nemotron, Google Gemma, or Recursive Flint chat model). Check the live OpenRouter catalogue before pinning a model; availability, names, context windows, and provider capacity can change.
+
+The backend uses the OpenAI-compatible `/chat/completions` endpoint and accepts either a plain text message response or typed text content parts. It records the model actually reported by OpenRouter, rather than assuming the configured router name is the model that answered. No vendor-specific model features are required. Keep prompts reasonably sized because free models can have different context limits and response behavior.
+
+Free model availability is rate-limited and can be shared across users of the same API key. OpenRouter currently documents a default free-model limit of 20 requests per minute and 50 requests per day (with a higher daily limit for accounts that meet its credit-purchase threshold); model/provider-specific limits may also apply. Failed attempts may count toward the daily allowance, so this service deliberately does not blindly retry failed generation requests. For a demo, keep generation calls intentional and show a graceful unavailable message if the free pool is busy or rate-limited.
+
+`POST /api/generate` returns a generation ID and server-computed SHA-256 prompt/output hashes. The backend stores the hashes and provider-reported model in an owner-bound generation record. An artifact can reference only a matching record belonging to its owner, and the record can be used once. A client-supplied model/hash is ignored. This metadata records what the configured provider reported; it is not independent proof of authorship, so generated artifacts remain `INCONCLUSIVE` and pending approval.
+
+If no API key is configured, generation is truthfully unavailable (HTTP 503). Provider failures, malformed responses, and timeouts return a generic unavailable error and do not return credentials or fabricate a result. Review OpenRouter's current pricing, rate limits, model capabilities, and privacy terms before sending prompts or source to a hosted provider.
 
 ## Migrations
 

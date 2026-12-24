@@ -341,8 +341,8 @@ export class PassportController implements vscode.Disposable {
       setInterval(() => {
         if (
           !this.disposed &&
-          this.state.session &&
-          this.queue.hasDue() &&
+          (this.state.session || this.hasPendingCompletion()) &&
+          (this.queue.hasDue() || this.hasPendingCompletion()) &&
           this.state.connection.status === "connected"
         ) {
           void this.attemptSync(false, false);
@@ -361,9 +361,8 @@ export class PassportController implements vscode.Disposable {
     );
     this.emit();
     if (
-      this.state.session &&
       this.state.connection.status === "connected" &&
-      this.queue.counts().total > 0
+      (this.queue.counts().total > 0 || this.hasPendingCompletion())
     ) {
       void this.attemptSync(false, false);
     }
@@ -460,7 +459,7 @@ export class PassportController implements vscode.Disposable {
     this.emit();
     if (
       this.state.connection.status === "connected" &&
-      this.queue.counts().total > 0
+      (this.queue.counts().total > 0 || this.hasPendingCompletion())
     ) {
       await this.attemptSync(false, false);
     }
@@ -1057,6 +1056,14 @@ export class PassportController implements vscode.Disposable {
         `Code Passport: Session stopped locally. Server completion is pending (${completionFailure}) and will retry on the next sync.`,
       );
     }
+  }
+
+  private hasPendingCompletion(): boolean {
+    return Boolean(
+      this.context.workspaceState.get<PendingCompletion | undefined>(
+        PENDING_COMPLETION_KEY,
+      ),
+    );
   }
 
   private async tryCompletePending(api: ReturnType<AuthService["createApiClient"]>, token: string): Promise<void> {

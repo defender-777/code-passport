@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 
 from app.api.auth_routes import router as auth_router
+from app.api.development_routes import router as development_router
 from app.api.routes import router
 from app.config import get_settings
 from app.db import get_db
@@ -75,6 +76,7 @@ def create_app(
     )
     install_error_handlers(application)
     application.include_router(auth_router)
+    application.include_router(development_router)
     application.include_router(router)
 
     @application.get("/health", response_model=ApiResponse[HealthRead], tags=["health"])

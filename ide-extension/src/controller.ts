@@ -1,0 +1,973 @@
+import { randomUUID } from "node:crypto";
+import { relative } from "node:path";
+import * as vscode from "vscode";
+
+import { AuthService } from "./auth/authService";
+import { readConfig } from "./config";
+import { ApiError } from "./core/apiClient";
+import { EvidenceQueue, EvidenceBatchSender } from "./core/evidenceQueue";
+import {
+  defaultExcludedPatternCount,
+  isExcluded,
+} from "./core/exclusion";
+import {
+  ActiveSession,
+  EvidenceEventPayload,
+  EvidenceEventType,
+  EvidenceState,
+  LocalActivityItem,
+  PassportState,
+  RepoInfo,
+  SessionActivity,
+} from "./core/types";
+import { Logger } from "./logging/output";
+import { FileActivityTracker, RepoService } from "./repo/repoService";
+
+const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
+const RECENT_ACTIVITY_KEY = "codePassport.recentActivity.v1";
+const PENDING_COMPLETION_KEY = "codePassport.pendingCompletion.v1";
+const MAX_RECENT_ITEMS = 50;
+
+interface PendingCompletion {
+  sessionId: string;
+  endCommitSha?: string;
+  endedAt: string;
+}
+
+interface RepoRef {
+  identifier: string;
+  branch: string;
+  headSha: string | null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export class PassportController implements vscode.Disposable {
+  private readonly emitter = new vscode.EventEmitter<PassportState>();
+  readonly onDidChange = this.emitter.event;
+
+  private readonly auth: AuthService;
+  private readonly repoService: RepoService;
+  private readonly tracker: FileActivityTracker;
+  private readonly queue: EvidenceQueue;
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly timers: Array<ReturnType<typeof setInterval>> = [];
+  private state: PassportState;
+  private watcher?: vscode.FileSystemWatcher;
+  private debounceTimer?: ReturnType<typeof setTimeout>;
+  private busySyncing = false;
+  private capturing = false;
+  private captureQueued = false;
+  private disposed = false;
+
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly logger: Logger,
+  ) {
+    const config = readConfig();
+    this.auth = new AuthService(context, logger, () => {
+      void this.handleAuthChange();
+    });
+    this.repoService = new RepoService(logger);
+    this.tracker = new FileActivityTracker(this.repoService, {
+      getHashFileContents: () => readConfig().hashFileContents,
+      getExcludedPatterns: () => readConfig().excludedPaths,
+      logger,
+    });
+    this.queue = new EvidenceQueue({
+      get: (key, defaultValue) =>
+        this.context.workspaceState.get(key, defaultValue),
+      set: async (key, value) => {
+        await this.context.workspaceState.update(key, value);
+      },
+    });
+    this.queue.onChange(() => {
+      this.refreshEvidenceState();
+    });
+    this.state = {
+      connection: this.auth.getConnectionState(),
+      repo: null,
+      session: this.loadStoredSession(),
+      evidence: {
+        pending: 0,
+        failed: 0,
+        synced: 0,
+        lastSyncAt: null,
+        syncState: "idle",
+        lastError: null,
+        recent: this.readRecentActivity(),
+      },
+      excludedPatternCount: defaultExcludedPatternCount(config.excludedPaths),
+      sourceContentCaptureEnabled: config.captureSourceContent,
+    };
+    this.refreshEvidenceState(false);
+  }
+
+  getState(): PassportState {
+    return this.state;
+  }
+
+  private emit(): void {
+    this.emitter.fire(this.state);
+  }
+
+  private loadStoredSession(): ActiveSession | null {
+    const stored = this.context.workspaceState.get<ActiveSession | undefined>(
+      ACTIVE_SESSION_KEY,
+    );
+    if (
+      stored &&
+      typeof stored.id === "string" &&
+      typeof stored.repositoryIdentifier === "string" &&
+      stored.status === "active"
+    ) {
+      return stored;
+    }
+    return null;
+  }
+
+  private readRecentActivity(): LocalActivityItem[] {
+    const stored = this.context.workspaceState.get<LocalActivityItem[] | undefined>(
+      RECENT_ACTIVITY_KEY,
+      [],
+    );
+    return Array.isArray(stored) ? stored.slice(0, MAX_RECENT_ITEMS) : [];
+  }
+
+  private refreshEvidenceState(emit = true): void {
+    const counts = this.queue.counts();
+    const queueState = this.queue.getState();
+    const recent = this.readRecentActivity().map((item) => ({
+      ...item,
+      synced: !this.queue.isPending(item.eventId),
+    }));
+    const evidence: EvidenceState = {
+      ...this.state.evidence,
+      pending: counts.pending,
+      failed: counts.failed,
+      synced: queueState.syncedCount,
+      lastSyncAt: queueState.lastSyncAt,
+      recent,
+    };
+    this.state = { ...this.state, evidence };
+    if (emit) {
+      this.emit();
+    }
+  }
+
+  async initialize(): Promise<void> {
+    await this.auth.initialize();
+    this.state = {
+      ...this.state,
+      connection: this.auth.getConnectionState(),
+    };
+    await this.refreshRepository();
+
+    if (vscode.workspace.workspaceFolders?.length) {
+      this.watcher = vscode.workspace.createFileSystemWatcher("**/*");
+      this.watcher.onDidChange((uri) => this.onFileSystemEvent(uri));
+      this.watcher.onDidCreate((uri) => this.onFileSystemEvent(uri));
+      this.watcher.onDidDelete((uri) => this.onFileSystemEvent(uri));
+      this.disposables.push(this.watcher);
+    }
+    this.disposables.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        void this.refreshRepository();
+      }),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("codePassport")) {
+          this.handleConfigurationChange();
+        }
+      }),
+    );
+
+    if (this.state.session && this.state.repo) {
+      await this.tracker.establishBaseline(this.state.repo.root);
+    }
+    const syncIntervalMs = Math.max(10, readConfig().syncIntervalSeconds) * 1000;
+    this.timers.push(
+      setInterval(() => {
+        if (
+          !this.disposed &&
+          this.state.session &&
+          this.queue.hasDue() &&
+          this.state.connection.status === "connected"
+        ) {
+          void this.attemptSync(false, false);
+        }
+      }, syncIntervalMs),
+      setInterval(() => {
+        if (!this.disposed) {
+          void this.refreshRepositoryQuiet();
+        }
+      }, 45_000),
+    );
+    this.logger.info(
+      `Extension initialized (connection: ${this.state.connection.status}, session: ${
+        this.state.session ? "active" : "none"
+      })`,
+    );
+    this.emit();
+    if (
+      this.state.session &&
+      this.state.connection.status === "connected" &&
+      this.queue.counts().total > 0
+    ) {
+      void this.attemptSync(false, false);
+    }
+  }
+
+  private handleConfigurationChange(): void {
+    const config = readConfig();
+    this.state = {
+      ...this.state,
+      excludedPatternCount: defaultExcludedPatternCount(config.excludedPaths),
+      sourceContentCaptureEnabled: config.captureSourceContent,
+      connection:
+        this.state.connection.status === "connected"
+          ? this.state.connection
+          : { ...this.state.connection, baseUrl: config.apiBaseUrl },
+    };
+    this.emit();
+  }
+
+  private onFileSystemEvent(uri: vscode.Uri): void {
+    if (!this.state.session) {
+      return;
+    }
+    const repo = this.state.repo;
+    if (repo) {
+      const relativePath = relative(repo.root, uri.fsPath).replace(/\\/g, "/");
+      if (!relativePath || relativePath.startsWith("..")) {
+        return;
+      }
+      if (isExcluded(relativePath, readConfig().excludedPaths)) {
+        return;
+      }
+    }
+    this.scheduleCapture();
+  }
+
+  private scheduleCapture(): void {
+    if (!this.state.session) {
+      return;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      void this.captureChanges();
+    }, 700);
+  }
+
+  async refreshRepository(): Promise<RepoInfo | null> {
+    const config = readConfig();
+    const repo = await this.repoService.detectRepository(config.excludedPaths);
+    this.state = {
+      ...this.state,
+      repo,
+      excludedPatternCount: defaultExcludedPatternCount(config.excludedPaths),
+      sourceContentCaptureEnabled: config.captureSourceContent,
+    };
+    this.emit();
+    return repo;
+  }
+
+  private async refreshRepositoryQuiet(): Promise<void> {
+    try {
+      const repo = await this.repoService.detectRepository(
+        readConfig().excludedPaths,
+      );
+      const previousIdentifier = this.state.repo?.identifier;
+      this.state = { ...this.state, repo };
+      this.emit();
+      if (
+        this.state.session &&
+        repo &&
+        (repo.branch !== this.state.session.branch ||
+          repo.identifier !== previousIdentifier)
+      ) {
+        await this.captureChanges();
+      }
+    } catch (error) {
+      this.logger.warn("Repository refresh failed", error);
+    }
+  }
+
+  private async handleAuthChange(): Promise<void> {
+    this.state = {
+      ...this.state,
+      connection: this.auth.getConnectionState(),
+    };
+    this.emit();
+    if (
+      this.state.connection.status === "connected" &&
+      this.queue.counts().total > 0
+    ) {
+      await this.attemptSync(false, false);
+    }
+  }
+
+  async connect(): Promise<void> {
+    const connected = await this.auth.connect();
+    if (connected) {
+      const connection = this.auth.getConnectionState();
+      await this.refreshRepository();
+      void vscode.window.showInformationMessage(
+        `Code Passport: Connected as ${connection.username ?? connection.email ?? "account"}.`,
+      );
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.state.connection.status !== "connected") {
+      void vscode.window.showInformationMessage(
+        "Code Passport: Not connected.",
+      );
+      return;
+    }
+    if (this.state.session) {
+      const choice = await vscode.window.showWarningMessage(
+        "Disconnect from Code Passport? The active development session stays open on the server and local evidence sync pauses until you reconnect.",
+        { modal: true },
+        "Disconnect",
+      );
+      if (choice !== "Disconnect") {
+        return;
+      }
+    }
+    await this.auth.disconnect();
+    void vscode.window.showInformationMessage(
+      "Code Passport: Disconnected. The stored token was removed.",
+    );
+  }
+
+  private buildEvent(
+    eventType: EvidenceEventType,
+    relativePath: string,
+    session: ActiveSession,
+    repo: RepoRef,
+    extras: {
+      previousRelativePath?: string;
+      sha256?: string;
+      branch?: string;
+      commitSha?: string | null;
+    } = {},
+  ): EvidenceEventPayload {
+    const branch = extras.branch ?? repo.branch;
+    const commitSha = extras.commitSha === undefined ? repo.headSha : extras.commitSha;
+    const event: EvidenceEventPayload = {
+      event_id: randomUUID(),
+      session_id: session.id,
+      repository_identifier: session.repositoryIdentifier,
+      event_type: eventType,
+      relative_path: relativePath,
+      occurred_at: new Date().toISOString(),
+      evidence_source: "vscode-extension",
+    };
+    if (extras.previousRelativePath) {
+      event.previous_relative_path = extras.previousRelativePath;
+    }
+    if (extras.sha256) {
+      event.content_sha256 = extras.sha256;
+    }
+    if (branch) {
+      event.git_branch = branch;
+    }
+    if (commitSha) {
+      event.commit_sha = commitSha;
+    }
+    return event;
+  }
+
+  private async recordLocalActivity(
+    events: EvidenceEventPayload[],
+  ): Promise<void> {
+    const newItems: LocalActivityItem[] = events.map((event) => ({
+      eventId: event.event_id,
+      eventType: event.event_type,
+      relativePath: event.previous_relative_path
+        ? `${event.previous_relative_path} → ${event.relative_path}`
+        : event.relative_path,
+      timestamp: event.occurred_at,
+      sha256: event.content_sha256,
+      synced: false,
+    }));
+    const recent = [...newItems, ...this.readRecentActivity()].slice(
+      0,
+      MAX_RECENT_ITEMS,
+    );
+    await this.context.workspaceState.update(RECENT_ACTIVITY_KEY, recent);
+    this.refreshEvidenceState(false);
+  }
+
+  private async saveActiveSession(session: ActiveSession | null): Promise<void> {
+    await this.context.workspaceState.update(ACTIVE_SESSION_KEY, session ?? undefined);
+  }
+
+  async startSession(): Promise<void> {
+    if (this.state.session) {
+      void vscode.window.showInformationMessage(
+        `Code Passport: A development session is already active for ${this.state.session.repositoryIdentifier}.`,
+      );
+      return;
+    }
+    const repo = await this.refreshRepository();
+    if (!repo) {
+      void vscode.window.showErrorMessage(
+        "Code Passport: Open a folder inside a Git repository to start a development session.",
+      );
+      return;
+    }
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      const action = await vscode.window.showWarningMessage(
+        "Code Passport: Connect your account before starting a session.",
+        "Connect",
+      );
+      if (action === "Connect") {
+        await this.connect();
+      }
+      return;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const created = await api.createSession(token, {
+        repository_identifier: repo.identifier,
+        repository_name: repo.name,
+        git_branch: repo.branch,
+        start_commit_sha: repo.headSha ?? undefined,
+      });
+      const session: ActiveSession = {
+        id: created.id,
+        repositoryIdentifier: created.repository_identifier,
+        repositoryName: created.repository_name ?? repo.name,
+        branch: created.git_branch ?? repo.branch,
+        startCommitSha: created.start_commit_sha,
+        startedAt: created.started_at,
+        eventCount: created.event_count,
+        status: "active",
+      };
+      await this.activateSession(session, repo, true);
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session started for ${session.repositoryIdentifier} on ${session.branch}.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+        void vscode.window.showErrorMessage(
+          "Code Passport: Your session expired. Reconnect and try again.",
+        );
+        return;
+      }
+      if (error instanceof ApiError && error.status === 409) {
+        await this.tryResumeExistingSession(api, token, repo);
+        return;
+      }
+      this.logger.error("Could not start development session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not start the development session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  private async tryResumeExistingSession(
+    api: ReturnType<AuthService["createApiClient"]>,
+    token: string,
+    repo: RepoInfo,
+  ): Promise<void> {
+    try {
+      const active = await api.listSessions(token, { status: "active", limit: 50 });
+      const existing = active.items.find(
+        (item) => item.repository_identifier === repo.identifier,
+      );
+      if (!existing) {
+        void vscode.window.showErrorMessage(
+          "Code Passport: An active session already exists for this repository on the server. Stop it to start a new one.",
+        );
+        return;
+      }
+      const choice = await vscode.window.showWarningMessage(
+        `An active Code Passport session already exists for ${repo.identifier}. Resume tracking it in this window?`,
+        { modal: true },
+        "Resume",
+      );
+      if (choice !== "Resume") {
+        return;
+      }
+      const session: ActiveSession = {
+        id: existing.id,
+        repositoryIdentifier: existing.repository_identifier,
+        repositoryName: existing.repository_name ?? repo.name,
+        branch: existing.git_branch ?? repo.branch,
+        startCommitSha: existing.start_commit_sha,
+        startedAt: existing.started_at,
+        eventCount: existing.event_count,
+        status: "active",
+      };
+      await this.activateSession(session, repo, false);
+      void vscode.window.showInformationMessage(
+        `Code Passport: Resumed development session ${session.id.slice(0, 8)} for ${session.repositoryIdentifier}.`,
+      );
+    } catch (error) {
+      this.logger.error("Could not resume existing session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not resume the existing session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  private async activateSession(
+    session: ActiveSession,
+    repo: RepoInfo,
+    emitStartEvent: boolean,
+  ): Promise<void> {
+    await this.tracker.establishBaseline(repo.root);
+    let working = session;
+    if (emitStartEvent) {
+      const startEvent = this.buildEvent("session_started", ".", session, {
+        identifier: repo.identifier,
+        branch: session.branch,
+        headSha: session.startCommitSha ?? repo.headSha,
+      });
+      await this.queue.enqueue([startEvent]);
+      await this.recordLocalActivity([startEvent]);
+      working = { ...session, eventCount: session.eventCount + 1 };
+    }
+    await this.saveActiveSession(working);
+    this.state = { ...this.state, session: working, repo };
+    this.refreshEvidenceState();
+    if (this.state.connection.status === "connected") {
+      await this.attemptSync(false, false);
+    }
+  }
+
+  async captureChanges(): Promise<void> {
+    if (!this.state.session) {
+      return;
+    }
+    if (this.capturing) {
+      this.captureQueued = true;
+      return;
+    }
+    this.capturing = true;
+    try {
+      const session = this.state.session;
+      const config = readConfig();
+      let repo = this.state.repo;
+      if (!repo) {
+        repo = await this.repoService.detectRepository(config.excludedPaths);
+      }
+      if (!repo) {
+        return;
+      }
+      const { branch, headSha } = await this.repoService.getBranchAndHead(
+        repo.root,
+      );
+      const repoRef: RepoRef = {
+        identifier: repo.identifier,
+        branch,
+        headSha,
+      };
+      const events: EvidenceEventPayload[] = [];
+      let workingSession = session;
+      if (branch !== session.branch) {
+        const branchEvent = this.buildEvent(
+          "branch_changed",
+          ".",
+          session,
+          repoRef,
+          { branch, commitSha: headSha },
+        );
+        events.push(branchEvent);
+        workingSession = { ...session, branch };
+        this.logger.info(`Branch changed to ${branch} during active session`);
+      }
+      const changes = await this.tracker.collectChanges(repo.root);
+      for (const change of changes) {
+        if (isExcluded(change.relativePath, config.excludedPaths)) {
+          continue;
+        }
+        if (
+          change.previousRelativePath &&
+          isExcluded(change.previousRelativePath, config.excludedPaths)
+        ) {
+          continue;
+        }
+        events.push(
+          this.buildEvent(change.eventType, change.relativePath, workingSession, repoRef, {
+            previousRelativePath: change.previousRelativePath,
+            sha256: change.sha256,
+            branch,
+            commitSha: headSha,
+          }),
+        );
+      }
+      const repoInfo: RepoInfo = {
+        ...repo,
+        branch,
+        headSha,
+      };
+      if (events.length === 0) {
+        const sessionChanged = workingSession !== session;
+        this.state = { ...this.state, repo: repoInfo, session: workingSession };
+        if (sessionChanged) {
+          await this.saveActiveSession(workingSession);
+        }
+        this.emit();
+        return;
+      }
+      const accepted = await this.queue.enqueue(events);
+      workingSession = {
+        ...workingSession,
+        eventCount: workingSession.eventCount + accepted,
+      };
+      await this.recordLocalActivity(events);
+      await this.saveActiveSession(workingSession);
+      this.state = { ...this.state, session: workingSession, repo: repoInfo };
+      this.refreshEvidenceState();
+      this.logger.info(
+        `Recorded ${accepted} evidence event(s) for session ${workingSession.id.slice(0, 8)}`,
+      );
+      if (this.state.connection.status === "connected") {
+        void this.attemptSync(false, false);
+      }
+    } catch (error) {
+      this.logger.warn("Could not capture file activity", error);
+    } finally {
+      this.capturing = false;
+      if (this.captureQueued) {
+        this.captureQueued = false;
+        this.scheduleCapture();
+      }
+    }
+  }
+
+  async stopSession(): Promise<void> {
+    const initialSession = this.state.session;
+    if (!initialSession) {
+      void vscode.window.showInformationMessage(
+        "Code Passport: No active development session to stop.",
+      );
+      return;
+    }
+    const config = readConfig();
+    await this.captureChanges();
+    const session = this.state.session ?? initialSession;
+    let repo = this.state.repo;
+    try {
+      const detected = await this.repoService.detectRepository(config.excludedPaths);
+      if (detected) {
+        repo = detected;
+      }
+    } catch (error) {
+      this.logger.warn("Could not refresh repository while stopping session", error);
+    }
+    let branch = session.branch;
+    let endCommitSha = session.startCommitSha ?? undefined;
+    if (repo) {
+      const fresh = await this.repoService.getBranchAndHead(repo.root);
+      branch = fresh.branch;
+      endCommitSha = fresh.headSha ?? endCommitSha;
+    }
+    const repoRef: RepoRef = repo
+      ? { identifier: repo.identifier, branch, headSha: endCommitSha ?? null }
+      : {
+          identifier: session.repositoryIdentifier,
+          branch,
+          headSha: endCommitSha ?? null,
+        };
+    const endedAt = new Date().toISOString();
+    const stopEvent = this.buildEvent(
+      "session_stopped",
+      ".",
+      { ...session, branch },
+      repoRef,
+      { branch, commitSha: endCommitSha ?? null },
+    );
+    await this.queue.enqueue([stopEvent]);
+    await this.recordLocalActivity([stopEvent]);
+    const finalSession = { ...session, branch, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(finalSession);
+
+    const token = await this.auth.getValidToken();
+    let completionRecorded = false;
+    let completionFailure = "Not connected to Code Passport";
+    let permanentFailure = false;
+    if (token) {
+      try {
+        const api = this.auth.createApiClient();
+        // Flush queued evidence before completing: completed sessions reject evidence.
+        await this.attemptSync(false, false, true);
+        if (this.queue.counts().total > 0) {
+          throw new Error(
+            "Pending evidence could not be synced; session completion will retry after evidence sync",
+          );
+        }
+        await api.completeSession(token, session.id, {
+          end_commit_sha: endCommitSha,
+          ended_at: endedAt,
+        });
+        completionRecorded = true;
+      } catch (error) {
+        completionFailure = errorMessage(error);
+        if (error instanceof ApiError && error.status === 401) {
+          await this.auth.handleUnauthorized();
+        }
+        if (error instanceof ApiError && error.status === 404) {
+          permanentFailure = true;
+        }
+        this.logger.warn("Session completion will be retried", error);
+      }
+    }
+    if (!completionRecorded && !permanentFailure) {
+      const pending: PendingCompletion = {
+        sessionId: session.id,
+        endCommitSha,
+        endedAt,
+      };
+      await this.context.workspaceState.update(PENDING_COMPLETION_KEY, pending);
+    }
+    await this.saveActiveSession(null);
+    this.tracker.reset();
+    this.state = {
+      ...this.state,
+      session: null,
+      repo: repo ?? this.state.repo,
+    };
+    this.refreshEvidenceState();
+    if (completionRecorded) {
+      this.logger.info(`Development session ${session.id.slice(0, 8)} stopped`);
+      if (this.state.connection.status === "connected") {
+        await this.attemptSync(false, false);
+      }
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session stopped for ${session.repositoryIdentifier}.`,
+      );
+    } else if (permanentFailure) {
+      void vscode.window.showWarningMessage(
+        `Code Passport: Session stopped locally, but the server no longer has a record of it (${completionFailure}).`,
+      );
+    } else {
+      void vscode.window.showWarningMessage(
+        `Code Passport: Session stopped locally. Server completion is pending (${completionFailure}) and will retry on the next sync.`,
+      );
+    }
+  }
+
+  private async tryCompletePending(api: ReturnType<AuthService["createApiClient"]>, token: string): Promise<void> {
+    const pending = this.context.workspaceState.get<PendingCompletion | undefined>(
+      PENDING_COMPLETION_KEY,
+    );
+    if (!pending) {
+      return;
+    }
+    try {
+      await api.completeSession(token, pending.sessionId, {
+        end_commit_sha: pending.endCommitSha,
+        ended_at: pending.endedAt,
+      });
+      await this.context.workspaceState.update(PENDING_COMPLETION_KEY, undefined);
+      this.logger.info(
+        `Pending completion recorded for session ${pending.sessionId.slice(0, 8)}`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        await this.context.workspaceState.update(PENDING_COMPLETION_KEY, undefined);
+        this.logger.warn(
+          `Pending session ${pending.sessionId.slice(0, 8)} no longer exists on the server`,
+        );
+        return;
+      }
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      throw error;
+    }
+  }
+
+  async syncEvidence(manual = true): Promise<void> {
+    await this.attemptSync(manual, manual);
+  }
+
+  private async attemptSync(
+    manual: boolean,
+    showErrors: boolean,
+    force = false,
+  ): Promise<void> {
+    if (this.busySyncing) {
+      return;
+    }
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      this.state = {
+        ...this.state,
+        evidence: {
+          ...this.state.evidence,
+          syncState: "error",
+          lastError: "Connect to Code Passport to sync evidence",
+        },
+      };
+      this.emit();
+      if (manual) {
+        void vscode.window.showWarningMessage(
+          "Code Passport: Connect to your account to sync evidence.",
+        );
+      }
+      return;
+    }
+    this.busySyncing = true;
+    this.state = {
+      ...this.state,
+      evidence: {
+        ...this.state.evidence,
+        syncState: "syncing",
+        lastError: null,
+      },
+    };
+    this.emit();
+    const api = this.auth.createApiClient();
+    const sender: EvidenceBatchSender = async (events) => {
+      const currentToken = await this.auth.getValidToken();
+      if (!currentToken) {
+        throw new Error("Not connected to Code Passport");
+      }
+      const groups = new Map<string, EvidenceEventPayload[]>();
+      for (const event of events) {
+        const group = groups.get(event.session_id) ?? [];
+        group.push(event);
+        groups.set(event.session_id, group);
+      }
+      let accepted = 0;
+      let duplicates = 0;
+      let totalEvents = 0;
+      try {
+        for (const [sessionId, group] of groups) {
+          const result = await api.submitEvidence(
+            currentToken,
+            sessionId,
+            group,
+          );
+          accepted += result.accepted;
+          duplicates += result.duplicates;
+          totalEvents = result.total_events;
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          await this.auth.handleUnauthorized();
+        }
+        throw error;
+      }
+      return { accepted, duplicates, total_events: totalEvents };
+    };
+
+    try {
+      const result = await this.queue.sync(sender, {
+        ignoreBackoff: manual || force,
+      });
+      if (result.ok) {
+        await this.tryCompletePending(api, token);
+      }
+      this.refreshEvidenceState(false);
+      if (result.ok) {
+        this.state = {
+          ...this.state,
+          evidence: {
+            ...this.state.evidence,
+            syncState: "idle",
+            lastError: null,
+          },
+        };
+        this.emit();
+        if (manual) {
+          void vscode.window.showInformationMessage(
+            result.syncedEvents > 0
+              ? `Code Passport: Synced ${result.syncedEvents} evidence event(s).`
+              : "Code Passport: No pending evidence to sync.",
+          );
+        }
+      } else {
+        this.state = {
+          ...this.state,
+          evidence: {
+            ...this.state.evidence,
+            syncState: "error",
+            lastError: result.error ?? "Evidence sync failed",
+          },
+        };
+        this.emit();
+        if (showErrors || manual) {
+          void vscode.window.showWarningMessage(
+            `Code Passport: Evidence sync failed — ${result.error ?? "unknown error"}. Queued evidence will retry.`,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.error("Evidence sync failed", error);
+      this.state = {
+        ...this.state,
+        evidence: {
+          ...this.state.evidence,
+          syncState: "error",
+          lastError: errorMessage(error),
+        },
+      };
+      this.emit();
+      if (manual) {
+        void vscode.window.showWarningMessage(
+          `Code Passport: Evidence sync failed — ${errorMessage(error)}.`,
+        );
+      }
+    } finally {
+      this.busySyncing = false;
+    }
+  }
+
+  async fetchLatestActivity(): Promise<SessionActivity | null> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      return null;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      let sessionId = this.state.session?.id;
+      if (!sessionId) {
+        const sessions = await api.listSessions(token, { limit: 1 });
+        sessionId = sessions.items[0]?.id;
+      }
+      if (!sessionId) {
+        return null;
+      }
+      return await api.getSessionActivity(token, sessionId, { limit: 100 });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      throw error;
+    }
+  }
+
+  async refresh(): Promise<void> {
+    await this.refreshRepository();
+    this.refreshEvidenceState();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    for (const timer of this.timers) {
+      clearInterval(timer);
+    }
+    for (const disposable of this.disposables) {
+      disposable.dispose();
+    }
+    this.watcher?.dispose();
+    this.emitter.dispose();
+    this.auth.dispose();
+  }
+}

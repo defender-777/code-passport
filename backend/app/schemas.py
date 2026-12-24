@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Generic, TypeVar
 from uuid import UUID
 
@@ -12,9 +12,15 @@ from pydantic import (
     Field,
     computed_field,
     field_validator,
+    model_validator,
 )
 
-from app.models import ArtifactApprovalStatus, AuthorshipType, RiskClass
+from app.models import (
+    ArtifactApprovalStatus,
+    AuthorshipType,
+    EvidenceEventType,
+    RiskClass,
+)
 
 T = TypeVar("T")
 
@@ -190,3 +196,241 @@ class ProvenanceAnalyzeResult(BaseModel):
     evidence: list[dict]
     limitations: list[str]
     next_evidence_required: list[str]
+
+
+_SHA256_PATTERN = r"^[a-f0-9]{64}$"
+_COMMIT_SHA_PATTERN = r"^[a-f0-9]{40}([a-f0-9]{24})?$"
+_EVENT_ID_PATTERN = r"^[A-Za-z0-9_.:-]+$"
+_SOURCE_PATTERN = r"^[A-Za-z0-9_.:-]+$"
+_SESSION_PATH_EVENT_TYPES = {
+    EvidenceEventType.SESSION_STARTED,
+    EvidenceEventType.SESSION_STOPPED,
+    EvidenceEventType.BRANCH_CHANGED,
+}
+
+
+def _require_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("must include a timezone offset")
+    return value
+
+
+def _ensure_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _reject_blank_text(value: str, field_name: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be blank")
+    if any(ord(char) < 0x20 for char in stripped):
+        raise ValueError(f"{field_name} must not contain control characters")
+    return stripped
+
+
+def _validate_relative_path(value: str, *, allow_root: bool) -> str:
+    if value == ".":
+        if not allow_root:
+            raise ValueError("relative_path must point to a file")
+        return value
+    if "\\" in value or "\x00" in value:
+        raise ValueError("relative_path must be a normalized POSIX relative path")
+    if any(ord(char) < 0x20 for char in value):
+        raise ValueError("relative_path must not contain control characters")
+    if value.startswith("/"):
+        raise ValueError("relative_path must be relative to the repository root")
+    segments = value.split("/")
+    if any(segment in {"", ".", ".."} for segment in segments):
+        raise ValueError("relative_path must not contain empty, '.', or '..' segments")
+    return value
+
+
+class DevelopmentSessionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repository_identifier: str = Field(min_length=1, max_length=255)
+    repository_name: str | None = Field(default=None, max_length=255)
+    git_branch: str | None = Field(default=None, max_length=255)
+    start_commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    started_at: datetime | None = None
+
+    @field_validator("repository_identifier")
+    @classmethod
+    def validate_repository_identifier(cls, value: str) -> str:
+        return _reject_blank_text(value, "repository_identifier")
+
+    @field_validator("repository_name", "git_branch")
+    @classmethod
+    def validate_optional_labels(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_blank_text(value, "label")
+
+    @field_validator("started_at")
+    @classmethod
+    def validate_started_at(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _require_utc_datetime(value)
+
+
+class DevelopmentSessionComplete(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    end_commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    ended_at: datetime | None = None
+
+    @field_validator("ended_at")
+    @classmethod
+    def validate_ended_at(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _require_utc_datetime(value)
+
+
+class EvidenceEventCreate(BaseModel):
+    """Metadata-only evidence. Unknown fields (for example source code) are rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(min_length=8, max_length=64, pattern=_EVENT_ID_PATTERN)
+    session_id: UUID | None = None
+    repository_identifier: str | None = Field(default=None, max_length=255)
+    event_type: EvidenceEventType
+    relative_path: str = Field(min_length=1, max_length=1024)
+    previous_relative_path: str | None = Field(default=None, max_length=1024)
+    content_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    git_branch: str | None = Field(default=None, max_length=255)
+    commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    occurred_at: datetime
+    evidence_source: str = Field(
+        default="vscode-extension",
+        min_length=1,
+        max_length=100,
+        pattern=_SOURCE_PATTERN,
+    )
+
+    @field_validator("event_id")
+    @classmethod
+    def validate_event_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("event_id must not be blank")
+        return value
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_occurred_at(cls, value: datetime) -> datetime:
+        return _require_utc_datetime(value)
+
+    @field_validator("repository_identifier", "git_branch")
+    @classmethod
+    def validate_optional_labels(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_blank_text(value, "label")
+
+    @field_validator("relative_path", "previous_relative_path")
+    @classmethod
+    def validate_path_string(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or len(value) > 1024:
+            raise ValueError("path must be between 1 and 1024 characters")
+        if "\\" in value or "\x00" in value or value.startswith("/"):
+            raise ValueError("path must be a normalized POSIX relative path")
+        if any(ord(char) < 0x20 for char in value):
+            raise ValueError("path must not contain control characters")
+        return value
+
+    @model_validator(mode="after")
+    def validate_event_shape(self) -> EvidenceEventCreate:
+        is_session_event = self.event_type in _SESSION_PATH_EVENT_TYPES
+        _validate_relative_path(self.relative_path, allow_root=is_session_event)
+        if self.event_type == EvidenceEventType.FILE_RENAMED:
+            if self.previous_relative_path is None:
+                raise ValueError("previous_relative_path is required for renames")
+            _validate_relative_path(self.previous_relative_path, allow_root=False)
+            if self.previous_relative_path == self.relative_path:
+                raise ValueError(
+                    "previous_relative_path must differ from relative_path"
+                )
+        elif self.previous_relative_path is not None:
+            raise ValueError(
+                "previous_relative_path is only valid for file_renamed events"
+            )
+        return self
+
+
+class EvidenceBatchCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[EvidenceEventCreate] = Field(min_length=1, max_length=200)
+
+
+class EvidenceSubmitResult(BaseModel):
+    accepted: int
+    duplicates: int
+    total_events: int
+
+
+class EvidenceEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    event_id: str
+    session_id: UUID
+    event_type: EvidenceEventType
+    relative_path: str
+    previous_relative_path: str | None
+    content_sha256: str | None
+    git_branch: str | None
+    commit_sha: str | None
+    evidence_source: str
+    occurred_at: datetime
+    created_at: datetime
+
+    @field_validator("occurred_at", "created_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value)
+
+
+class DevelopmentSessionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    repository_identifier: str
+    repository_name: str | None
+    git_branch: str | None
+    start_commit_sha: str | None
+    end_commit_sha: str | None
+    status: str
+    started_at: datetime
+    ended_at: datetime | None
+    created_at: datetime
+    event_count: int = 0
+
+    @field_validator("started_at", "ended_at", "created_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _ensure_utc_datetime(value)
+
+
+class DevelopmentSessionList(BaseModel):
+    items: list[DevelopmentSessionRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class DevelopmentSessionActivity(BaseModel):
+    session: DevelopmentSessionRead
+    events: list[EvidenceEventRead]
+    total_events: int
+    event_counts: dict[str, int]
+    limit: int
+    offset: int

@@ -12,6 +12,7 @@ from starlette.middleware.cors import CORSMiddleware
 from app.api.auth_routes import router as auth_router
 from app.api.development_routes import router as development_router
 from app.api.routes import router
+from app.api.verification_routes import router as verification_router
 from app.config import get_settings
 from app.db import get_db
 from app.errors import install_error_handlers
@@ -77,6 +78,7 @@ def create_app(
     install_error_handlers(application)
     application.include_router(auth_router)
     application.include_router(development_router)
+    application.include_router(verification_router)
     application.include_router(router)
 
     @application.get("/health", response_model=ApiResponse[HealthRead], tags=["health"])

@@ -144,4 +144,71 @@ describe("CodePassportApiClient", () => {
     expect(client.getBaseUrl()).toBe("http://localhost:8000");
     expect(trimUrl("https://example.test/").getBaseUrl()).toBe("https://example.test");
   });
+
+  it("fetches evidence timeline, paginated evidence and integrity with bearer auth", async () => {
+    const { fetchImpl, calls } = mockFetch((url) => {
+      if (url.includes("/timeline")) {
+        return {
+          status: 200,
+          body: {
+            data: {
+              entries: [],
+              commits: [],
+              operations: [],
+              linked_artifacts: [],
+              total_entries: 0,
+              limit: 200,
+              offset: 0,
+            },
+          },
+        };
+      }
+      if (url.includes("/integrity")) {
+        return {
+          status: 200,
+          body: {
+            data: {
+              status: "valid",
+              verified_events: 1,
+              unverifiable_events: 0,
+              tampered_events: 0,
+              missing_sequences: [],
+              issues: [],
+              checked_at: "2026-12-24T10:00:00Z",
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          data: { items: [], total: 0, limit: 50, offset: 0, event_counts: {} },
+        },
+      };
+    });
+    const client = new CodePassportApiClient("https://passport.example.com", fetchImpl);
+    const timeline = await client.getSessionTimeline("tok", "session-1", {
+      limit: 200,
+    });
+    expect(timeline.total_entries).toBe(0);
+    expect(calls[0].url).toBe(
+      "https://passport.example.com/api/development-sessions/session-1/timeline?limit=200",
+    );
+    expect((calls[0].init?.headers as Record<string, string>).Authorization).toBe(
+      "Bearer tok",
+    );
+    const evidence = await client.getSessionEvidence("tok", "session-1", {
+      event_type: "commit_created",
+      limit: 50,
+    });
+    expect(evidence.total).toBe(0);
+    expect(calls[1].url).toContain(
+      "/api/development-sessions/session-1/evidence?event_type=commit_created&limit=50",
+    );
+    const integrity = await client.getSessionIntegrity("tok", "session-1");
+    expect(integrity.status).toBe("valid");
+    expect(calls[2].url).toBe(
+      "https://passport.example.com/api/development-sessions/session-1/integrity",
+    );
+  });
 });

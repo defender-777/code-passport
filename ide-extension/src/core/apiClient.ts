@@ -1,12 +1,15 @@
 import {
   DevelopmentSessionRecord,
+  EvidenceEventList,
   EvidenceEventPayload,
   EvidenceSubmitResult,
+  IntegritySummary,
   LoginResponse,
   SessionActivity,
   SessionCompleteRequest,
   SessionCreateRequest,
   SessionList,
+  SessionTimeline,
   UserInfo,
 } from "./types";
 import { normalizeBackendBaseUrl } from "./url";
@@ -199,6 +202,43 @@ export class CodePassportApiClient {
     return this.request<SessionActivity>(
       `/api/development-sessions/${encodeURIComponent(sessionId)}/activity`,
       { token, query: params },
+    );
+  }
+
+  async getSessionEvidence(
+    token: string,
+    sessionId: string,
+    params: {
+      event_type?: string;
+      commit_sha?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<EvidenceEventList> {
+    return this.request<EvidenceEventList>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/evidence`,
+      { token, query: params },
+    );
+  }
+
+  async getSessionTimeline(
+    token: string,
+    sessionId: string,
+    params: { limit?: number; offset?: number } = {},
+  ): Promise<SessionTimeline> {
+    return this.request<SessionTimeline>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/timeline`,
+      { token, query: params },
+    );
+  }
+
+  async getSessionIntegrity(
+    token: string,
+    sessionId: string,
+  ): Promise<IntegritySummary> {
+    return this.request<IntegritySummary>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/integrity`,
+      { token },
     );
   }
 }

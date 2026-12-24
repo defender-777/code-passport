@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import * as vscode from "vscode";
@@ -11,14 +12,31 @@ import {
   isExcluded,
 } from "./core/exclusion";
 import {
+  GitEvidenceCollector,
+} from "./core/gitEvidenceCollector";
+import { toCommitEventDetails } from "./core/gitEvidence";
+import {
+  OperationType,
+  buildOperationDetails,
+  classifyOperation,
+  executeOperation,
+  sanitizeCommandLabel,
+  sanitizeTaskLabel,
+  CommandRunner,
+} from "./core/operationEvidence";
+import {
   ActiveSession,
   EvidenceEventPayload,
   EvidenceEventType,
   EvidenceState,
   LocalActivityItem,
+  LocalCommitItem,
+  OperationStatusItem,
   PassportState,
   RepoInfo,
   SessionActivity,
+  SessionTimeline,
+  TimelineUiState,
 } from "./core/types";
 import { Logger } from "./logging/output";
 import { FileActivityTracker, RepoService } from "./repo/repoService";
@@ -26,7 +44,39 @@ import { FileActivityTracker, RepoService } from "./repo/repoService";
 const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
 const RECENT_ACTIVITY_KEY = "codePassport.recentActivity.v1";
 const PENDING_COMPLETION_KEY = "codePassport.pendingCompletion.v1";
+const SESSION_COMMITS_KEY = "codePassport.sessionCommits.v1";
+const OPERATION_STATUS_KEY = "codePassport.operationStatus.v1";
+const REPOSITORY_CHANGE_KEY = "codePassport.repositoryChangeRecorded.v1";
 const MAX_RECENT_ITEMS = 50;
+const MAX_SESSION_COMMITS = 50;
+
+interface StoredOperationStatus {
+  sessionId: string;
+  test: OperationStatusItem | null;
+  build: OperationStatusItem | null;
+}
+
+interface PendingTaskStart {
+  operation: OperationType;
+  label: string;
+  startedAt: Date;
+}
+
+function emptyTimeline(): TimelineUiState {
+  return {
+    loading: false,
+    error: null,
+    fetchedAt: null,
+    sessionId: null,
+    entries: [],
+    commits: [],
+    operations: [],
+    validation: null,
+    integrity: null,
+    fileSummary: null,
+    linkedArtifacts: [],
+  };
+}
 
 interface PendingCompletion {
   sessionId: string;
@@ -52,6 +102,9 @@ export class PassportController implements vscode.Disposable {
   private readonly repoService: RepoService;
   private readonly tracker: FileActivityTracker;
   private readonly queue: EvidenceQueue;
+  private readonly gitCollector: GitEvidenceCollector;
+  private readonly commandRunner: CommandRunner;
+  private readonly pendingTaskStarts = new Map<object, PendingTaskStart>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly timers: Array<ReturnType<typeof setInterval>> = [];
   private state: PassportState;
@@ -86,6 +139,24 @@ export class PassportController implements vscode.Disposable {
     this.queue.onChange(() => {
       this.refreshEvidenceState();
     });
+    const storage = {
+      get: <T>(
+        key: string,
+        defaultValue: T,
+      ): T => this.context.workspaceState.get(key, defaultValue),
+      set: async (key: string, value: unknown): Promise<void> => {
+        await this.context.workspaceState.update(key, value);
+      },
+    };
+    this.gitCollector = new GitEvidenceCollector(
+      { runGit: (args, cwd) => this.repoService.runGit(args, cwd) },
+      storage,
+      { isExcluded: (path) => isExcluded(path, readConfig().excludedPaths) },
+      logger,
+    );
+    this.commandRunner = (command, cwd, timeoutMs) =>
+      this.runCommandDiscardingOutput(command, cwd, timeoutMs);
+    const storedOperations = this.readStoredOperations();
     this.state = {
       connection: this.auth.getConnectionState(),
       repo: null,
@@ -98,6 +169,16 @@ export class PassportController implements vscode.Disposable {
         syncState: "idle",
         lastError: null,
         recent: this.readRecentActivity(),
+      },
+      timeline: emptyTimeline(),
+      gitEvidence: {
+        commits: this.readStoredCommits(),
+        lastError: null,
+      },
+      operations: {
+        test: storedOperations?.test ?? null,
+        build: storedOperations?.build ?? null,
+        lastError: null,
       },
       excludedPatternCount: defaultExcludedPatternCount(config.excludedPaths),
       sourceContentCaptureEnabled: config.captureSourceContent,
@@ -136,13 +217,77 @@ export class PassportController implements vscode.Disposable {
     return Array.isArray(stored) ? stored.slice(0, MAX_RECENT_ITEMS) : [];
   }
 
+  private readStoredCommits(): LocalCommitItem[] {
+    const stored = this.context.workspaceState.get<LocalCommitItem[] | undefined>(
+      SESSION_COMMITS_KEY,
+      [],
+    );
+    return Array.isArray(stored) ? stored.slice(0, MAX_SESSION_COMMITS) : [];
+  }
+
+  private readStoredOperations(): StoredOperationStatus | undefined {
+    const stored = this.context.workspaceState.get<StoredOperationStatus | undefined>(
+      OPERATION_STATUS_KEY,
+      undefined,
+    );
+    if (stored && typeof stored.sessionId === "string") {
+      return stored;
+    }
+    return undefined;
+  }
+
+  private async resetSessionLocalEvidence(): Promise<void> {
+    await this.context.workspaceState.update(SESSION_COMMITS_KEY, []);
+    await this.context.workspaceState.update(OPERATION_STATUS_KEY, undefined);
+    await this.context.workspaceState.update(REPOSITORY_CHANGE_KEY, undefined);
+    this.state = {
+      ...this.state,
+      gitEvidence: { commits: [], lastError: null },
+      operations: { test: null, build: null, lastError: null },
+      timeline: emptyTimeline(),
+    };
+  }
+
+  private async saveOperationStatus(
+    sessionId: string,
+    operationType: OperationType,
+    item: OperationStatusItem,
+  ): Promise<void> {
+    const existing = this.readStoredOperations();
+    const base: StoredOperationStatus =
+      existing && existing.sessionId === sessionId
+        ? existing
+        : { sessionId, test: null, build: null };
+    const next: StoredOperationStatus = {
+      ...base,
+      [operationType]: item,
+    };
+    await this.context.workspaceState.update(OPERATION_STATUS_KEY, next);
+    this.state = {
+      ...this.state,
+      operations: {
+        test: next.test,
+        build: next.build,
+        lastError: null,
+      },
+    };
+  }
+
   private refreshEvidenceState(emit = true): void {
     const counts = this.queue.counts();
     const queueState = this.queue.getState();
-    const recent = this.readRecentActivity().map((item) => ({
-      ...item,
-      synced: !this.queue.isPending(item.eventId),
-    }));
+    const validationByEvent = new Map(
+      this.state.timeline.entries.map((entry) => [entry.event_id, entry.validation]),
+    );
+    const recent = this.readRecentActivity().map((item) => {
+      const validation = validationByEvent.get(item.eventId);
+      return {
+        ...item,
+        synced: !this.queue.isPending(item.eventId),
+        validationStatus: validation?.status ?? item.validationStatus,
+        validationIssue: validation?.issues[0]?.message ?? item.validationIssue,
+      };
+    });
     const evidence: EvidenceState = {
       ...this.state.evidence,
       pending: counts.pending,
@@ -182,9 +327,14 @@ export class PassportController implements vscode.Disposable {
         }
       }),
     );
+    this.registerTaskListeners();
 
     if (this.state.session && this.state.repo) {
       await this.tracker.establishBaseline(this.state.repo.root);
+      await this.gitCollector.restore(
+        this.state.repo.root,
+        this.state.session.startCommitSha,
+      );
     }
     const syncIntervalMs = Math.max(10, readConfig().syncIntervalSeconds) * 1000;
     this.timers.push(
@@ -216,6 +366,9 @@ export class PassportController implements vscode.Disposable {
       this.queue.counts().total > 0
     ) {
       void this.attemptSync(false, false);
+    }
+    if (this.state.connection.status === "connected") {
+      await this.refreshTimeline();
     }
   }
 
@@ -282,13 +435,15 @@ export class PassportController implements vscode.Disposable {
         readConfig().excludedPaths,
       );
       const previousIdentifier = this.state.repo?.identifier;
+      const previousHeadSha = this.state.repo?.headSha;
       this.state = { ...this.state, repo };
       this.emit();
       if (
         this.state.session &&
         repo &&
         (repo.branch !== this.state.session.branch ||
-          repo.identifier !== previousIdentifier)
+          repo.identifier !== previousIdentifier ||
+          (repo.headSha ?? null) !== (previousHeadSha ?? null))
       ) {
         await this.captureChanges();
       }
@@ -316,6 +471,7 @@ export class PassportController implements vscode.Disposable {
     if (connected) {
       const connection = this.auth.getConnectionState();
       await this.refreshRepository();
+      await this.refreshTimeline();
       void vscode.window.showInformationMessage(
         `Code Passport: Connected as ${connection.username ?? connection.email ?? "account"}.`,
       );
@@ -355,6 +511,10 @@ export class PassportController implements vscode.Disposable {
       sha256?: string;
       branch?: string;
       commitSha?: string | null;
+      parentSha?: string | null;
+      details?: Record<string, unknown>;
+      occurredAt?: string;
+      repositoryIdentifier?: string;
     } = {},
   ): EvidenceEventPayload {
     const branch = extras.branch ?? repo.branch;
@@ -362,10 +522,10 @@ export class PassportController implements vscode.Disposable {
     const event: EvidenceEventPayload = {
       event_id: randomUUID(),
       session_id: session.id,
-      repository_identifier: session.repositoryIdentifier,
+      repository_identifier: extras.repositoryIdentifier ?? session.repositoryIdentifier,
       event_type: eventType,
       relative_path: relativePath,
-      occurred_at: new Date().toISOString(),
+      occurred_at: extras.occurredAt ?? new Date().toISOString(),
       evidence_source: "vscode-extension",
     };
     if (extras.previousRelativePath) {
@@ -380,6 +540,12 @@ export class PassportController implements vscode.Disposable {
     if (commitSha) {
       event.commit_sha = commitSha;
     }
+    if (extras.parentSha) {
+      event.parent_sha = extras.parentSha;
+    }
+    if (extras.details) {
+      event.details = extras.details;
+    }
     return event;
   }
 
@@ -389,9 +555,7 @@ export class PassportController implements vscode.Disposable {
     const newItems: LocalActivityItem[] = events.map((event) => ({
       eventId: event.event_id,
       eventType: event.event_type,
-      relativePath: event.previous_relative_path
-        ? `${event.previous_relative_path} → ${event.relative_path}`
-        : event.relative_path,
+      relativePath: this.describeLocalEventPath(event),
       timestamp: event.occurred_at,
       sha256: event.content_sha256,
       synced: false,
@@ -402,6 +566,30 @@ export class PassportController implements vscode.Disposable {
     );
     await this.context.workspaceState.update(RECENT_ACTIVITY_KEY, recent);
     this.refreshEvidenceState(false);
+  }
+
+  private describeLocalEventPath(event: EvidenceEventPayload): string {
+    if (event.event_type === "commit_created") {
+      const paths = Array.isArray(event.details?.changed_paths)
+        ? (event.details?.changed_paths as unknown[]).length
+        : 0;
+      return `commit ${event.commit_sha?.slice(0, 10) ?? "?"} · ${paths} path(s)`;
+    }
+    if (event.event_type === "test_run" || event.event_type === "build_run") {
+      const label = String(event.details?.command_label ?? "command");
+      const status = event.details?.exit_status;
+      return `${event.event_type === "test_run" ? "test" : "build"}: ${label} (exit ${
+        status === null || status === undefined ? "unknown" : status
+      })`;
+    }
+    if (event.event_type === "repository_changed") {
+      return `repository → ${String(
+        event.details?.current_repository_identifier ?? event.repository_identifier,
+      )}`;
+    }
+    return event.previous_relative_path
+      ? `${event.previous_relative_path} → ${event.relative_path}`
+      : event.relative_path;
   }
 
   private async saveActiveSession(session: ActiveSession | null): Promise<void> {
@@ -528,20 +716,31 @@ export class PassportController implements vscode.Disposable {
     await this.tracker.establishBaseline(repo.root);
     let working = session;
     if (emitStartEvent) {
-      const startEvent = this.buildEvent("session_started", ".", session, {
-        identifier: repo.identifier,
-        branch: session.branch,
-        headSha: session.startCommitSha ?? repo.headSha,
-      });
+      await this.resetSessionLocalEvidence();
+      const startEvent = this.buildEvent(
+        "session_started",
+        ".",
+        session,
+        { identifier: repo.identifier, branch: session.branch, headSha: repo.headSha },
+        {
+          repositoryIdentifier: repo.identifier,
+          branch: session.branch,
+          commitSha: session.startCommitSha ?? repo.headSha,
+        },
+      );
+      await this.gitCollector.reset(session.startCommitSha ?? repo.headSha);
       await this.queue.enqueue([startEvent]);
       await this.recordLocalActivity([startEvent]);
       working = { ...session, eventCount: session.eventCount + 1 };
+    } else {
+      await this.gitCollector.restore(repo.root, session.startCommitSha);
     }
     await this.saveActiveSession(working);
     this.state = { ...this.state, session: working, repo };
     this.refreshEvidenceState();
     if (this.state.connection.status === "connected") {
       await this.attemptSync(false, false);
+      await this.refreshTimeline();
     }
   }
 
@@ -572,6 +771,10 @@ export class PassportController implements vscode.Disposable {
         branch,
         headSha,
       };
+      if (repo.identifier !== session.repositoryIdentifier) {
+        await this.recordRepositoryChange(session, repo, repoRef);
+        return;
+      }
       const events: EvidenceEventPayload[] = [];
       let workingSession = session;
       if (branch !== session.branch) {
@@ -585,6 +788,56 @@ export class PassportController implements vscode.Disposable {
         events.push(branchEvent);
         workingSession = { ...session, branch };
         this.logger.info(`Branch changed to ${branch} during active session`);
+      }
+      const commitResult = await this.gitCollector.collectNewCommits(repo.root);
+      const commitEvents: EvidenceEventPayload[] = [];
+      for (const commit of commitResult.commits) {
+        commitEvents.push(
+          this.buildEvent("commit_created", ".", workingSession, repoRef, {
+            branch,
+            commitSha: commit.sha,
+            parentSha: commit.parentSha,
+            details: toCommitEventDetails(commit),
+            occurredAt: commit.timestamp,
+            repositoryIdentifier: repo.identifier,
+          }),
+        );
+      }
+      events.push(...commitEvents);
+      if (commitEvents.length > 0) {
+        const localCommits: LocalCommitItem[] = commitResult.commits.map(
+          (commit) => ({
+            sha: commit.sha,
+            parentSha: commit.parentSha,
+            branch,
+            timestamp: commit.timestamp,
+            filesChanged: commit.stats.filesChanged,
+            insertions: commit.stats.insertions,
+            deletions: commit.stats.deletions,
+            changedPaths: commit.changedPaths.length,
+            isMerge: commit.isMerge,
+          }),
+        );
+        const allCommits = [...localCommits, ...this.readStoredCommits()].slice(
+          0,
+          MAX_SESSION_COMMITS,
+        );
+        await this.context.workspaceState.update(SESSION_COMMITS_KEY, allCommits);
+        this.state = {
+          ...this.state,
+          gitEvidence: {
+            commits: allCommits,
+            lastError: commitResult.error,
+          },
+        };
+      } else if (commitResult.error !== this.state.gitEvidence.lastError) {
+        this.state = {
+          ...this.state,
+          gitEvidence: {
+            ...this.state.gitEvidence,
+            lastError: commitResult.error,
+          },
+        };
       }
       const changes = await this.tracker.collectChanges(repo.root);
       for (const change of changes) {
@@ -637,12 +890,57 @@ export class PassportController implements vscode.Disposable {
       }
     } catch (error) {
       this.logger.warn("Could not capture file activity", error);
+      this.state = {
+        ...this.state,
+        gitEvidence: {
+          ...this.state.gitEvidence,
+          lastError: `Could not collect git evidence: ${errorMessage(error)}`,
+        },
+      };
+      this.emit();
     } finally {
       this.capturing = false;
       if (this.captureQueued) {
         this.captureQueued = false;
         this.scheduleCapture();
       }
+    }
+  }
+
+  private async recordRepositoryChange(
+    session: ActiveSession,
+    repo: RepoInfo,
+    repoRef: RepoRef,
+  ): Promise<void> {
+    const recordedFor = this.context.workspaceState.get<string | undefined>(
+      REPOSITORY_CHANGE_KEY,
+      undefined,
+    );
+    if (recordedFor === session.id) {
+      return;
+    }
+    const event = this.buildEvent("repository_changed", ".", session, repoRef, {
+      branch: repoRef.branch,
+      commitSha: repoRef.headSha,
+      repositoryIdentifier: repo.identifier,
+      details: {
+        previous_repository_identifier: session.repositoryIdentifier,
+        current_repository_identifier: repo.identifier,
+      },
+    });
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    await this.context.workspaceState.update(REPOSITORY_CHANGE_KEY, session.id);
+    const message = `Workspace repository changed to ${repo.identifier} during this session. Recorded repository_changed evidence and paused file/commit capture for ${session.repositoryIdentifier}. Stop the session or return to the original repository.`;
+    this.logger.warn(message);
+    this.state = {
+      ...this.state,
+      gitEvidence: { ...this.state.gitEvidence, lastError: message },
+    };
+    this.refreshEvidenceState();
+    void vscode.window.showWarningMessage(`Code Passport: ${message}`);
+    if (this.state.connection.status === "connected") {
+      void this.attemptSync(false, false);
     }
   }
 
@@ -686,7 +984,7 @@ export class PassportController implements vscode.Disposable {
       ".",
       { ...session, branch },
       repoRef,
-      { branch, commitSha: endCommitSha ?? null },
+      { branch, commitSha: endCommitSha ?? null, occurredAt: endedAt },
     );
     await this.queue.enqueue([stopEvent]);
     await this.recordLocalActivity([stopEvent]);
@@ -739,6 +1037,9 @@ export class PassportController implements vscode.Disposable {
       repo: repo ?? this.state.repo,
     };
     this.refreshEvidenceState();
+    if (this.state.connection.status === "connected") {
+      await this.refreshTimeline();
+    }
     if (completionRecorded) {
       this.logger.info(`Development session ${session.id.slice(0, 8)} stopped`);
       if (this.state.connection.status === "connected") {
@@ -872,6 +1173,9 @@ export class PassportController implements vscode.Disposable {
         await this.tryCompletePending(api, token);
       }
       this.refreshEvidenceState(false);
+      if (result.ok && this.state.session) {
+        void this.refreshTimeline();
+      }
       if (result.ok) {
         this.state = {
           ...this.state,
@@ -926,6 +1230,393 @@ export class PassportController implements vscode.Disposable {
     }
   }
 
+  async recordTestRun(): Promise<void> {
+    await this.runOperation("test");
+  }
+
+  async recordBuildRun(): Promise<void> {
+    await this.runOperation("build");
+  }
+
+  private async runOperation(operationType: OperationType): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Start a development session before recording test or build evidence.",
+      );
+      return;
+    }
+    const repo =
+      this.state.repo ??
+      (await this.repoService.detectRepository(readConfig().excludedPaths));
+    if (!repo) {
+      this.state = {
+        ...this.state,
+        operations: {
+          ...this.state.operations,
+          lastError: "No Git repository detected; repository and commit SHA are required.",
+        },
+      };
+      this.emit();
+      void vscode.window.showWarningMessage(
+        "Code Passport: A Git repository is required to record test/build evidence.",
+      );
+      return;
+    }
+    const config = readConfig();
+    const configured =
+      operationType === "test" ? config.testCommand : config.buildCommand;
+    let command = configured.trim();
+    if (!command) {
+      command =
+        (await vscode.window.showInputBox({
+          title: `Code Passport: Record ${operationType} evidence`,
+          prompt: `Command to run for ${operationType} evidence. Only a sanitized label and the exit status are recorded; arguments, terminal output, and secrets are never uploaded.`,
+          ignoreFocusOut: true,
+        })) ?? "";
+    }
+    if (!command.trim()) {
+      return;
+    }
+    command = command.trim();
+    const { branch, headSha } = await this.repoService.getBranchAndHead(repo.root);
+    const commitSha = headSha ?? session.startCommitSha;
+    if (!commitSha) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Commit SHA unavailable; cannot record test/build evidence without a repository commit reference.",
+      );
+      return;
+    }
+    const label = sanitizeCommandLabel(command);
+    const startedAt = new Date();
+    let result;
+    try {
+      result = await executeOperation(this.commandRunner, command, repo.root);
+    } catch (error) {
+      this.logger.warn("Test/build command could not be started", error);
+      result = {
+        outcome: { exitStatus: null, success: false },
+        timedOut: false,
+        error: errorMessage(error),
+      };
+    }
+    const completedAt = new Date();
+    const details = buildOperationDetails({
+      operationType,
+      commandLabel: label,
+      startedAt,
+      completedAt,
+      exitStatus: result.outcome.exitStatus,
+      source: "manual-command",
+    });
+    const event = this.buildEvent(
+      operationType === "test" ? "test_run" : "build_run",
+      ".",
+      session,
+      { identifier: repo.identifier, branch, headSha: commitSha },
+      {
+        branch,
+        commitSha,
+        details: { ...details },
+        occurredAt: completedAt.toISOString(),
+        repositoryIdentifier: repo.identifier,
+      },
+    );
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    const item: OperationStatusItem = {
+      operationType,
+      commandLabel: label,
+      timestamp: completedAt.toISOString(),
+      exitStatus: result.outcome.exitStatus,
+      success: result.outcome.success,
+      source: "manual-command",
+      commitSha,
+    };
+    await this.saveOperationStatus(session.id, operationType, item);
+    const workingSession = { ...session, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(workingSession);
+    this.state = { ...this.state, session: workingSession };
+    this.refreshEvidenceState();
+    const outcomeText = this.describeOperationOutcome(item, result.error);
+    const kindLabel = operationType === "test" ? "Test" : "Build";
+    const message = `Code Passport: ${kindLabel} run (${label}) ${outcomeText}.`;
+    if (result.error || !item.success) {
+      void vscode.window.showWarningMessage(message);
+    } else {
+      void vscode.window.showInformationMessage(message);
+    }
+    if (this.state.connection.status === "connected") {
+      await this.attemptSync(false, false);
+    }
+  }
+
+  private describeOperationOutcome(
+    item: OperationStatusItem,
+    error?: string | null,
+  ): string {
+    if (error === "timeout") {
+      return "timed out (outcome unknown)";
+    }
+    if (error) {
+      return `could not be executed: ${error}`;
+    }
+    if (item.success && item.exitStatus === 0) {
+      return "passed (exit 0)";
+    }
+    if (item.exitStatus !== null) {
+      return `exited with status ${item.exitStatus}`;
+    }
+    return "completed with unknown exit status";
+  }
+
+  private registerTaskListeners(): void {
+    if (!vscode.tasks?.onDidStartTask || !vscode.tasks?.onDidEndTaskProcess) {
+      return;
+    }
+    this.disposables.push(
+      vscode.tasks.onDidStartTask((event) => {
+        if (!this.state.session) {
+          return;
+        }
+        const taskName = event.execution.task.name ?? "";
+        const operation = classifyOperation(taskName);
+        if (!operation) {
+          return;
+        }
+        this.pendingTaskStarts.set(event.execution as unknown as object, {
+          operation,
+          label: sanitizeTaskLabel(taskName),
+          startedAt: new Date(),
+        });
+      }),
+      vscode.tasks.onDidEndTaskProcess((event) => {
+        const key = event.execution as unknown as object;
+        const tracked = this.pendingTaskStarts.get(key);
+        if (!tracked) {
+          return;
+        }
+        this.pendingTaskStarts.delete(key);
+        void this.recordTaskOperation(tracked, event.exitCode);
+      }),
+    );
+  }
+
+  private async recordTaskOperation(
+    tracked: PendingTaskStart,
+    exitCode: number | undefined,
+  ): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      return;
+    }
+    try {
+      const repo =
+        this.state.repo ??
+        (await this.repoService.detectRepository(readConfig().excludedPaths));
+      if (!repo) {
+        return;
+      }
+      const { branch, headSha } = await this.repoService.getBranchAndHead(
+        repo.root,
+      );
+      const commitSha = headSha ?? session.startCommitSha;
+      if (!commitSha) {
+        return;
+      }
+      const completedAt = new Date();
+      const exitStatus = typeof exitCode === "number" ? exitCode : null;
+      const details = buildOperationDetails({
+        operationType: tracked.operation,
+        commandLabel: tracked.label,
+        startedAt: tracked.startedAt,
+        completedAt,
+        exitStatus,
+        source: "vscode-task",
+      });
+      const event = this.buildEvent(
+        tracked.operation === "test" ? "test_run" : "build_run",
+        ".",
+        session,
+        { identifier: repo.identifier, branch, headSha: commitSha },
+        {
+          branch,
+          commitSha,
+          details: { ...details },
+          occurredAt: completedAt.toISOString(),
+          repositoryIdentifier: repo.identifier,
+        },
+      );
+      await this.queue.enqueue([event]);
+      await this.recordLocalActivity([event]);
+      const item: OperationStatusItem = {
+        operationType: tracked.operation,
+        commandLabel: tracked.label,
+        timestamp: completedAt.toISOString(),
+        exitStatus,
+        success: exitStatus === 0,
+        source: "vscode-task",
+        commitSha,
+      };
+      await this.saveOperationStatus(session.id, tracked.operation, item);
+      const workingSession = { ...session, eventCount: session.eventCount + 1 };
+      await this.saveActiveSession(workingSession);
+      this.state = { ...this.state, session: workingSession };
+      this.refreshEvidenceState();
+      this.logger.info(
+        `${tracked.operation} task "${tracked.label}" ended with exit status ${
+          exitStatus === null ? "unknown" : exitStatus
+        }`,
+      );
+      if (this.state.connection.status === "connected") {
+        void this.attemptSync(false, false);
+      }
+    } catch (error) {
+      this.logger.warn("Could not record task execution evidence", error);
+      this.state = {
+        ...this.state,
+        operations: {
+          ...this.state.operations,
+          lastError: `Could not record task evidence: ${errorMessage(error)}`,
+        },
+      };
+      this.emit();
+    }
+  }
+
+  private runCommandDiscardingOutput(
+    command: string,
+    cwd: string,
+    timeoutMs: number,
+  ): Promise<{ exitCode: number | null; error?: string }> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let child;
+      const finish = (result: { exitCode: number | null; error?: string }) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timeout);
+        resolve(result);
+      };
+      try {
+        // stdio: "ignore" guarantees terminal output is never captured or stored.
+        child = spawn(command, {
+          cwd,
+          shell: true,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+      } catch (error) {
+        resolve({ exitCode: null, error: errorMessage(error) });
+        return;
+      }
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process may already have exited.
+        }
+        setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may already have exited.
+          }
+        }, 5000);
+      }, timeoutMs);
+      child.on("error", (error) => {
+        finish({ exitCode: null, error: error.message });
+      });
+      child.on("close", (code) => {
+        finish({
+          exitCode: typeof code === "number" ? code : null,
+          error: timedOut ? "timeout" : undefined,
+        });
+      });
+    });
+  }
+
+  async refreshTimeline(): Promise<void> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      this.state = {
+        ...this.state,
+        timeline: {
+          ...this.state.timeline,
+          loading: false,
+          error:
+            this.state.connection.status === "connected"
+              ? null
+              : "Connect to Code Passport to load the server evidence timeline.",
+        },
+      };
+      this.emit();
+      return;
+    }
+    const api = this.auth.createApiClient();
+    this.state = {
+      ...this.state,
+      timeline: { ...this.state.timeline, loading: true, error: null },
+    };
+    this.emit();
+    try {
+      let sessionId = this.state.session?.id;
+      if (!sessionId) {
+        const sessions = await api.listSessions(token, { limit: 1 });
+        sessionId = sessions.items[0]?.id;
+      }
+      if (!sessionId) {
+        this.state = {
+          ...this.state,
+          timeline: { ...emptyTimeline(), fetchedAt: new Date().toISOString() },
+        };
+        this.emit();
+        this.refreshEvidenceState();
+        return;
+      }
+      const timeline: SessionTimeline = await api.getSessionTimeline(
+        token,
+        sessionId,
+        { limit: 200 },
+      );
+      this.state = {
+        ...this.state,
+        timeline: {
+          loading: false,
+          error: null,
+          fetchedAt: new Date().toISOString(),
+          sessionId,
+          entries: timeline.entries,
+          commits: timeline.commits,
+          operations: timeline.operations,
+          validation: timeline.validation,
+          integrity: timeline.integrity,
+          fileSummary: timeline.file_activity_summary,
+          linkedArtifacts: timeline.linked_artifacts,
+        },
+      };
+      this.refreshEvidenceState(false);
+      this.emit();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.state = {
+        ...this.state,
+        timeline: {
+          ...this.state.timeline,
+          loading: false,
+          error: `Could not load evidence timeline: ${errorMessage(error)}`,
+        },
+      };
+      this.emit();
+    }
+  }
+
   async fetchLatestActivity(): Promise<SessionActivity | null> {
     const token = await this.auth.getValidToken();
     if (!token) {
@@ -953,6 +1644,7 @@ export class PassportController implements vscode.Disposable {
   async refresh(): Promise<void> {
     await this.refreshRepository();
     this.refreshEvidenceState();
+    await this.refreshTimeline();
   }
 
   dispose(): void {

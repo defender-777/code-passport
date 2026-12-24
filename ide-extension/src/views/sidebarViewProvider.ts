@@ -33,8 +33,36 @@ function button(label: string, command: string, disabled = false, secondary = fa
   }>${escapeHtml(label)}</button>`;
 }
 
+function validationBadge(status: string | null | undefined): string {
+  if (!status) {
+    return `<span class="badge neutral">unchecked</span>`;
+  }
+  const css =
+    status === "valid"
+      ? "ok"
+      : status === "warning"
+        ? "pending"
+        : status === "invalid"
+          ? "error"
+          : "neutral";
+  return `<span class="badge ${css}">${escapeHtml(status)}</span>`;
+}
+
+function operationLabel(item: {
+  success: boolean;
+  exitStatus: number | null;
+}): string {
+  if (item.success && item.exitStatus === 0) {
+    return "passed (exit 0)";
+  }
+  if (item.exitStatus !== null) {
+    return `exited with status ${item.exitStatus}`;
+  }
+  return "outcome unknown";
+}
+
 export function renderSidebarHtml(state: PassportState, nonce: string): string {
-  const { connection, repo, session, evidence } = state;
+  const { connection, repo, session, evidence, timeline, gitEvidence, operations } = state;
   const connectionLabel =
     connection.status === "connected"
       ? `Connected as ${connection.username ?? connection.email ?? "account"}`
@@ -93,7 +121,8 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
               <div class="path" title="${escapeHtml(item.relativePath)}">${escapeHtml(item.relativePath)}</div>
               <div class="meta">${escapeHtml(formatTime(item.timestamp))}${
                 item.sha256 ? ` · sha256 ${escapeHtml(item.sha256.slice(0, 12))}…` : ""
-              }</div>
+              }${item.validationStatus ? ` · ${validationBadge(item.validationStatus)}` : ""}</div>
+              ${item.validationIssue ? `<div class="meta">${escapeHtml(item.validationIssue)}</div>` : ""}
             </li>`,
           )
           .join("")}</ul>`;
@@ -106,6 +135,208 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
         : evidence.pending + evidence.failed === 0
           ? "All evidence synced"
           : "Waiting to sync";
+
+  const validationSection = timeline.validation
+    ? `<dl>
+        <dt>Status</dt><dd>${validationBadge(timeline.validation.status)}</dd>
+        <dt>Valid / warning</dt><dd>${timeline.validation.valid_events} / ${timeline.validation.warning_events}</dd>
+        <dt>Invalid</dt><dd>${timeline.validation.invalid_events}</dd>
+        <dt>Unverifiable</dt><dd>${timeline.validation.unverifiable_events}</dd>
+        <dt>Hash chain</dt><dd>${validationBadge(
+          timeline.integrity
+            ? timeline.integrity.status === "valid"
+              ? "valid"
+              : timeline.integrity.status === "partial"
+                ? "unverifiable"
+                : "invalid"
+            : null,
+        )} <span class="muted">${escapeHtml(
+          timeline.integrity
+            ? `${timeline.integrity.verified_events} verified, ${timeline.integrity.tampered_events} tampered, ${timeline.integrity.missing_sequences.length} missing`
+            : "not checked",
+        )}</span></dd>
+        <dt>Checked</dt><dd>${escapeHtml(formatTime(timeline.fetchedAt))}</dd>
+      </dl>
+      ${
+        timeline.validation.issues.length > 0
+          ? `<ul class="issues">${timeline.validation.issues
+              .slice(0, 5)
+              .map(
+                (issue) =>
+                  `<li><strong>${escapeHtml(issue.code)}</strong> <span class="muted">(${escapeHtml(
+                    issue.severity,
+                  )})</span> ${escapeHtml(issue.message)}</li>`,
+              )
+              .join("")}</ul>`
+          : `<p class="muted">No validation issues found.</p>`
+      }`
+    : `<p class="muted">Validation status appears after the session timeline is loaded from the server.</p>`;
+  if (timeline.loading) {
+    // Loading takes precedence in the timeline status line below.
+  }
+  const timelineError = timeline.error
+    ? `<p class="error"><strong>Timeline error:</strong> ${escapeHtml(timeline.error)}</p>`
+    : "";
+
+  const serverCommitsBlock = timeline.commits.length
+    ? timeline.commits
+        .slice()
+        .reverse()
+        .slice(0, 10)
+        .map(
+          (commit) => `<li>
+            <div class="row"><code>${escapeHtml(commit.commit_sha.slice(0, 10))}</code>
+            ${validationBadge(commit.validation.status)}</div>
+            <div class="path">${escapeHtml(commit.git_branch ?? "detached")}${
+              commit.is_merge ? " · merge" : ""
+            }${
+              commit.stats
+                ? ` · ${commit.stats.files_changed} file(s), +${commit.stats.insertions}/-${commit.stats.deletions}`
+                : ""
+            }</div>
+            <div class="meta">${escapeHtml(formatTime(commit.occurred_at))}${
+              commit.changed_paths.length
+                ? ` · ${escapeHtml(
+                    commit.changed_paths
+                      .slice(0, 5)
+                      .map(
+                        (entry) =>
+                          `${entry.change_type}: ${entry.path}${
+                            entry.previous_path ? ` (from ${entry.previous_path})` : ""
+                          }`,
+                      )
+                      .join(", "),
+                  )}${commit.changed_paths_truncated ? " …" : ""}`
+                : ""
+            }</div>
+          </li>`,
+        )
+        .join("")
+    : "";
+  const localCommitsBlock = gitEvidence.commits
+    .slice(0, 10)
+    .map(
+      (commit) => `<li>
+        <div class="row"><code>${escapeHtml(commit.sha.slice(0, 10))}</code>
+        <span class="badge neutral">${commit.isMerge ? "merge" : "local"}</span></div>
+        <div class="path">${escapeHtml(commit.branch)} · ${commit.filesChanged} file(s), +${commit.insertions}/-${commit.deletions}</div>
+        <div class="meta">${escapeHtml(formatTime(commit.timestamp))} · ${commit.changedPaths} path(s)</div>
+      </li>`,
+    )
+    .join("");
+  const commitsBlock = serverCommitsBlock
+    ? `<ul class="activity">${serverCommitsBlock}</ul>`
+    : localCommitsBlock
+      ? `<ul class="activity">${localCommitsBlock}</ul>`
+      : `<p class="muted">No commits recorded for this session yet.</p>`;
+  const gitErrorBlock = gitEvidence.lastError
+    ? `<p class="error"><strong>Git evidence error:</strong> ${escapeHtml(gitEvidence.lastError)}</p>`
+    : "";
+
+  const fileSummary = timeline.fileSummary;
+  const fileSummaryBlock = fileSummary
+    ? `<dl>
+        <dt>Total events</dt><dd>${fileSummary.total_events}</dd>
+        <dt>Unique paths</dt><dd>${fileSummary.unique_paths}</dd>
+        <dt>Breakdown</dt><dd>${fileSummary.created} created, ${fileSummary.modified} modified, ${fileSummary.deleted} deleted, ${fileSummary.renamed} renamed</dd>
+      </dl>`
+    : `<p class="muted">File activity summary appears after the session timeline is loaded from the server.</p>`;
+
+  const latestServerOp = (type: "test" | "build") => {
+    const matches = timeline.operations.filter(
+      (operation) => operation.operation_type === type,
+    );
+    return matches.length ? matches[matches.length - 1] : null;
+  };
+  const testServer = latestServerOp("test");
+  const buildServer = latestServerOp("build");
+  const describeOperationRow = (
+    type: "test" | "build",
+    server: ReturnType<typeof latestServerOp>,
+    local: typeof operations.test,
+  ) => {
+    if (!server && !local) {
+      return `<p class="muted">No ${type} evidence recorded for this session.</p>`;
+    }
+    const label = server?.command_label ?? local?.commandLabel ?? "unknown";
+    const exitStatus = server ? server.exit_status : (local?.exitStatus ?? null);
+    const success = server ? server.success : Boolean(local?.success);
+    const timestamp =
+      server?.completed_at ?? server?.started_at ?? local?.timestamp ?? null;
+    const validation = server?.validation;
+    return `<dl>
+      <dt>${type === "test" ? "Test" : "Build"}</dt>
+      <dd>${escapeHtml(label)} — <strong>${escapeHtml(
+        operationLabel({ success, exitStatus }),
+      )}</strong> ${validation ? validationBadge(validation.status) : ""}</dd>
+      <dt>Recorded</dt><dd>${escapeHtml(formatTime(timestamp))}${
+        server?.source || local?.source
+          ? ` · ${escapeHtml(server?.source ?? local?.source ?? "")}`
+          : ""
+      }</dd>
+    </dl>`;
+  };
+  const operationsBlock = `<div class="operation">
+      ${describeOperationRow("test", testServer, operations.test)}
+      ${describeOperationRow("build", buildServer, operations.build)}
+    </div>
+    <div class="actions">
+      ${button("Record Test Run", "codePassport.recordTestRun", !session)}
+      ${button("Record Build Run", "codePassport.recordBuildRun", !session, true)}
+    </div>
+    ${
+      operations.lastError
+        ? `<p class="error"><strong>Operation error:</strong> ${escapeHtml(operations.lastError)}</p>`
+        : ""
+    }
+    ${
+      testServer?.validation.issues.length
+        ? `<p class="error">${escapeHtml(testServer.validation.issues[0].message)}</p>`
+        : ""
+    }
+    ${
+      buildServer?.validation.issues.length
+        ? `<p class="error">${escapeHtml(buildServer.validation.issues[0].message)}</p>`
+        : ""
+    }`;
+
+  const timelineEntriesBlock = timeline.entries.length
+    ? `<ul class="activity">${timeline.entries
+        .slice()
+        .reverse()
+        .slice(0, 20)
+        .map(
+          (entry) => `<li>
+            <div class="row"><span class="event">${escapeHtml(
+              entry.kind === "file_activity" ? entry.event_type.replace("file_", "") : entry.kind,
+            )}</span>${validationBadge(entry.validation.status)}</div>
+            <div class="path">${escapeHtml(entry.summary)}</div>
+            <div class="meta">${escapeHtml(formatTime(entry.timestamp))}${
+              entry.git_branch ? ` · <code>${escapeHtml(entry.git_branch)}</code>` : ""
+            }${
+              entry.validation.issues.length
+                ? ` · ${escapeHtml(entry.validation.issues[0].message)}`
+                : ""
+            }</div>
+          </li>`,
+        )
+        .join("")}</ul>`
+    : `<p class="muted">${
+        timeline.loading
+          ? "Loading evidence timeline…"
+          : "No server timeline entries loaded yet."
+      }</p>`;
+
+  const linkedArtifactsBlock = timeline.linkedArtifacts.length
+    ? `<ul class="issues">${timeline.linkedArtifacts
+        .map(
+          (artifact) =>
+            `<li><code>${escapeHtml(artifact.passport_id)}</code> (${escapeHtml(
+              artifact.language,
+            )}) — ${escapeHtml(artifact.link_basis)}: ${escapeHtml(artifact.note)}</li>`,
+        )
+        .join("")}</ul>`
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -137,6 +368,11 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
     .badge.ok { background: var(--vscode-testing-iconPassed, #3fb950); color: #fff; }
     .badge.pending { background: var(--vscode-editorWarning-foreground, #d29922); color: #000; }
     .badge.neutral { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
+    .badge.error { background: var(--vscode-errorForeground, #f85149); color: #fff; }
+    .error { color: var(--vscode-errorForeground, #f85149); overflow-wrap: anywhere; }
+    ul.issues { list-style: disc; padding-left: 18px; margin: 6px 0; font-size: 11px; }
+    ul.issues li { margin-bottom: 3px; overflow-wrap: anywhere; }
+    .operation { margin: 6px 0; }
     ul.activity { list-style: none; padding: 0; margin: 6px 0; }
     ul.activity li { border-top: 1px solid var(--vscode-panel-border); padding: 6px 0; }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
@@ -162,6 +398,24 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
   <h2>Development session</h2>
   ${sessionSection}
 
+  <h2>Evidence timeline</h2>
+  ${timelineError}
+  ${timelineEntriesBlock}
+
+  <h2>Session commits</h2>
+  ${commitsBlock}
+  ${gitErrorBlock}
+
+  <h2>File activity summary</h2>
+  ${fileSummaryBlock}
+
+  <h2>Test &amp; build evidence</h2>
+  ${operationsBlock}
+
+  <h2>Validation &amp; integrity</h2>
+  ${validationSection}
+  ${linkedArtifactsBlock}
+
   <h2>Evidence &amp; sync</h2>
   <dl>
     <dt>Pending</dt><dd>${evidence.pending}</dd>
@@ -179,7 +433,7 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
   ${recentItems}
 
   <div class="privacy">
-    <strong>Visible, consent-based tracking.</strong> File metadata and local SHA-256 hashes are recorded only while a session is active. No keystrokes, screenshots, source contents, or credentials are collected. Source-content capture is ${
+    <strong>Visible, consent-based tracking.</strong> File metadata and local SHA-256 hashes are recorded only while a session is active. No keystrokes, screenshots, terminal contents, source contents, diffs, or credentials are collected. Source-content capture is ${
       state.sourceContentCaptureEnabled ? "enabled in settings but not implemented in this MVP" : "disabled"
     }. ${state.excludedPatternCount} exclusion patterns (secrets, credentials, dependencies, build output, and your <code>codePassport.excludedPaths</code>) are skipped.
   </div>

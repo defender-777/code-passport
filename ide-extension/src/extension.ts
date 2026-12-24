@@ -72,6 +72,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   registerCommand(context, logger, "codePassport.viewActivity", () =>
     activityPanel.show(),
   );
+  registerCommand(context, logger, "codePassport.recordTestRun", () =>
+    controller.recordTestRun(),
+  );
+  registerCommand(context, logger, "codePassport.recordBuildRun", () =>
+    controller.recordBuildRun(),
+  );
+  registerCommand(context, logger, "codePassport.refreshTimeline", () =>
+    controller.refreshTimeline(),
+  );
   registerCommand(context, logger, "codePassport.refresh", () =>
     controller.refresh(),
   );

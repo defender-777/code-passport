@@ -25,7 +25,7 @@ function eventsTable(events: EvidenceEventRecord[]): string {
     return `<p class="muted">No events recorded.</p>`;
   }
   return `<table>
-    <thead><tr><th>Time</th><th>Event</th><th>Path</th><th>Branch</th><th>Commit</th><th>SHA-256</th></tr></thead>
+    <thead><tr><th>Time</th><th>Event</th><th>Path</th><th>Branch</th><th>Commit</th><th>SHA-256</th><th>Validation</th></tr></thead>
     <tbody>${events
       .map(
         (event) => `<tr>
@@ -39,10 +39,65 @@ function eventsTable(events: EvidenceEventRecord[]): string {
           <td><code>${escapeHtml(event.git_branch ?? "—")}</code></td>
           <td><code>${escapeHtml(event.commit_sha ? event.commit_sha.slice(0, 10) : "—")}</code></td>
           <td><code>${escapeHtml(event.content_sha256 ? `${event.content_sha256.slice(0, 12)}…` : "—")}</code></td>
+          <td>${escapeHtml(event.validation?.status ?? "unchecked")}${
+            event.validation?.issues.length
+              ? `<br /><span class="muted">${escapeHtml(event.validation.issues[0].message)}</span>`
+              : ""
+          }</td>
         </tr>`,
       )
       .join("")}</tbody>
   </table>`;
+}
+
+function timelineSection(state: PassportState): string {
+  const timeline = state.timeline;
+  if (!timeline) {
+    return `<p class="muted">No server evidence timeline loaded yet.</p>`;
+  }
+  if (timeline.error) {
+    return `<p class="muted">Timeline error: ${escapeHtml(timeline.error)}</p>`;
+  }
+  if (!timeline.validation && timeline.entries.length === 0) {
+    return `<p class="muted">No server evidence timeline loaded yet.</p>`;
+  }
+  const entries = timeline.entries.length
+    ? `<table>
+        <thead><tr><th>Time</th><th>Kind</th><th>Summary</th><th>Validation</th></tr></thead>
+        <tbody>${timeline.entries
+          .map(
+            (entry) => `<tr>
+              <td>${escapeHtml(formatTime(entry.timestamp))}</td>
+              <td>${escapeHtml(entry.kind)}</td>
+              <td>${escapeHtml(entry.summary)}</td>
+              <td>${escapeHtml(entry.validation.status)}${
+                entry.validation.issues.length
+                  ? `<br /><span class="muted">${escapeHtml(entry.validation.issues[0].message)}</span>`
+                  : ""
+              }</td>
+            </tr>`,
+          )
+          .join("")}</tbody>
+      </table>`
+    : `<p class="muted">No timeline entries.</p>`;
+  const validation = timeline.validation;
+  const integrity = timeline.integrity;
+  return `
+    <dl>
+      <dt>Validation</dt><dd>${validation ? escapeHtml(validation.status) : "unchecked"} — ${
+        validation
+          ? `${validation.valid_events} valid, ${validation.warning_events} warning, ${validation.invalid_events} invalid, ${validation.unverifiable_events} unverifiable`
+          : "no summary"
+      }</dd>
+      <dt>Hash chain</dt><dd>${integrity ? escapeHtml(integrity.status) : "unchecked"}${
+        integrity
+          ? ` — ${integrity.verified_events} verified, ${integrity.tampered_events} tampered, ${integrity.missing_sequences.length} missing`
+          : ""
+      }</dd>
+      <dt>Commits</dt><dd>${timeline.commits.length}</dd>
+      <dt>Test / build runs</dt><dd>${timeline.operations.length}</dd>
+    </dl>
+    ${entries}`;
 }
 
 export function renderActivityHtml(
@@ -133,6 +188,9 @@ export function renderActivityHtml(
     }</dd>
   </dl>
 
+  <h2>Session evidence timeline &amp; validation</h2>
+  ${timelineSection(state)}
+
   <h2>Latest server session activity</h2>
   ${remoteSection}
 
@@ -140,7 +198,7 @@ export function renderActivityHtml(
   ${localRows}
 
   <div class="note">
-    Tracking is visible and manual: start and stop sessions with the Code Passport commands. Excluded patterns: ${state.excludedPatternCount}.
+    Tracking is visible and manual: start and stop sessions with the Code Passport commands. Evidence never establishes human or AI authorship; it records observable metadata only. Excluded patterns: ${state.excludedPatternCount}.
   </div>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();

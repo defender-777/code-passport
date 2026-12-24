@@ -30,6 +30,34 @@ describe("sanitizeCommandLabel", () => {
     expect(sanitizeCommandLabel("   ")).toBe("unknown");
   });
 
+  it("drops sensitive task flags together with their following value", () => {
+    const labels = [
+      sanitizeTaskLabel("Run tests --token abc123secret"),
+      sanitizeTaskLabel("Build --password hunter2 --verbose"),
+      sanitizeTaskLabel("Unit tests --secret s3cr3t-value"),
+      sanitizeTaskLabel("Lint --api-key key-123456 --format"),
+      sanitizeTaskLabel("Test --TOKEN=inline-secret --mode"),
+      sanitizeTaskLabel("test --password hunter2 --token abc123secret"),
+    ];
+    expect(labels[0]).toBe("Run tests");
+    expect(labels[1]).toBe("Build --verbose");
+    expect(labels[2]).toBe("Unit tests");
+    expect(labels[3]).toBe("Lint --format");
+    expect(labels[4]).toBe("Test --mode");
+    for (const label of labels) {
+      expect(label).not.toContain("abc123secret");
+      expect(label).not.toContain("hunter2");
+      expect(label).not.toContain("s3cr3t");
+      expect(label).not.toContain("key-123456");
+      expect(label).not.toContain("inline-secret");
+      expect(label).not.toMatch(/--(token|password|secret|api-key)\b/i);
+    }
+  });
+
+  it("handles a sensitive flag with no following value", () => {
+    expect(sanitizeTaskLabel("Run tests --token")).toBe("Run tests");
+  });
+
   it("truncates long labels and sanitizes task labels", () => {
     const longLabel = sanitizeCommandLabel(`npm run ${"a".repeat(200)}`);
     expect(longLabel.length).toBeLessThanOrEqual(120);

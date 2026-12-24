@@ -219,4 +219,116 @@ describe("GitEvidenceCollector", () => {
     const retry = await collector.collectNewCommits("/repo");
     expect(retry.commits.map((item) => item.sha)).toEqual([sha("c")]);
   });
+
+  it("processes more commits than maxCommitsPerPoll chronologically across polls", async () => {
+    const storage = new FakeStorage();
+    const state: FakeGitState = {
+      head: sha("6"),
+      revList: [sha("1"), sha("2"), sha("3"), sha("4"), sha("5"), sha("6")],
+      commits: {
+        [sha("1")]: commitFixture(sha("0")),
+        [sha("2")]: commitFixture(sha("1")),
+        [sha("3")]: commitFixture(sha("2")),
+        [sha("4")]: commitFixture(sha("3")),
+        [sha("5")]: commitFixture(sha("4")),
+        [sha("6")]: commitFixture(sha("5")),
+      },
+    };
+    const collector = new GitEvidenceCollector(
+      fakeGit(state),
+      storage,
+      { isExcluded: () => false },
+      undefined,
+      { maxCommitsPerPoll: 2 },
+    );
+    await collector.reset(sha("0"));
+
+    const first = await collector.collectNewCommits("/repo");
+    expect(first.error).toBeNull();
+    expect(first.commits.map((item) => item.sha)).toEqual([sha("1"), sha("2")]);
+
+    // git rev-list <baseline>..HEAD returns only the remaining commits next poll
+    state.revList = [sha("3"), sha("4"), sha("5"), sha("6")];
+    const second = await collector.collectNewCommits("/repo");
+    expect(second.error).toBeNull();
+    expect(second.commits.map((item) => item.sha)).toEqual([sha("3"), sha("4")]);
+
+    state.revList = [sha("5"), sha("6")];
+    const third = await collector.collectNewCommits("/repo");
+    expect(third.commits.map((item) => item.sha)).toEqual([sha("5"), sha("6")]);
+
+    const fourth = await collector.collectNewCommits("/repo");
+    expect(fourth.commits).toEqual([]);
+    expect(fourth.error).toBeNull();
+  });
+
+  it("keeps unprocessed commits after a parse failure and retries them in order", async () => {
+    const storage = new FakeStorage();
+    const state: FakeGitState = {
+      head: sha("d"),
+      revList: [sha("b"), sha("c"), sha("d")],
+      failShowFor: sha("b"),
+      commits: {
+        [sha("b")]: commitFixture(sha("a")),
+        [sha("c")]: commitFixture(sha("b")),
+        [sha("d")]: commitFixture(sha("c")),
+      },
+    };
+    const collector = new GitEvidenceCollector(
+      fakeGit(state),
+      storage,
+      { isExcluded: () => false },
+      undefined,
+      { maxCommitsPerPoll: 1 },
+    );
+    await collector.reset(sha("a"));
+
+    const failedFirst = await collector.collectNewCommits("/repo");
+    expect(failedFirst.commits).toEqual([]);
+    expect(failedFirst.error).toContain("Could not read commit");
+
+    // Baseline did not advance past the failed commit, so it is retried.
+    state.failShowFor = undefined;
+    const retry = await collector.collectNewCommits("/repo");
+    expect(retry.error).toBeNull();
+    expect(retry.commits.map((item) => item.sha)).toEqual([sha("b")]);
+
+    state.revList = [sha("c"), sha("d")];
+    const second = await collector.collectNewCommits("/repo");
+    expect(second.commits.map((item) => item.sha)).toEqual([sha("c")]);
+    state.revList = [sha("d")];
+    const third = await collector.collectNewCommits("/repo");
+    expect(third.commits.map((item) => item.sha)).toEqual([sha("d")]);
+  });
+
+  it("stops at a mid-batch parse failure without skipping later commits", async () => {
+    const storage = new FakeStorage();
+    const state: FakeGitState = {
+      head: sha("d"),
+      revList: [sha("b"), sha("c"), sha("d")],
+      failShowFor: sha("c"),
+      commits: {
+        [sha("b")]: commitFixture(sha("a")),
+        [sha("c")]: commitFixture(sha("b")),
+        [sha("d")]: commitFixture(sha("c")),
+      },
+    };
+    const collector = new GitEvidenceCollector(
+      fakeGit(state),
+      storage,
+      { isExcluded: () => false },
+      undefined,
+      { maxCommitsPerPoll: 2 },
+    );
+    await collector.reset(sha("a"));
+    const first = await collector.collectNewCommits("/repo");
+    expect(first.commits.map((item) => item.sha)).toEqual([sha("b")]);
+    expect(first.error).toContain("Could not read commit");
+
+    state.failShowFor = undefined;
+    state.revList = [sha("c"), sha("d")];
+    const retry = await collector.collectNewCommits("/repo");
+    expect(retry.error).toBeNull();
+    expect(retry.commits.map((item) => item.sha)).toEqual([sha("c"), sha("d")]);
+  });
 });

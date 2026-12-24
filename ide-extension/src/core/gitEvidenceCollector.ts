@@ -196,12 +196,14 @@ export class GitEvidenceCollector {
       await this.persist();
       return { commits: [], error: null };
     }
-    const maxCommits = this.options.maxCommitsPerPoll ?? 50;
-    const capped = pendingShas.slice(-Math.max(1, maxCommits));
+    const maxCommits = Math.max(1, this.options.maxCommitsPerPoll ?? 50);
+    // Process commits chronologically and leave any overflow for later polls.
+    // The baseline advances only over commits that were handled successfully.
+    const batch = pendingShas.slice(0, maxCommits);
     const commits: GitCommitEvidence[] = [];
     let advanceTo = this.lastSeenHead;
     let error: string | null = null;
-    for (const sha of capped) {
+    for (const sha of batch) {
       if (this.seenShas.has(sha)) {
         advanceTo = sha;
         continue;
@@ -216,11 +218,6 @@ export class GitEvidenceCollector {
         error = `Could not read commit ${sha.slice(0, 12)}; will retry on the next check`;
         break;
       }
-    }
-    if (capped.length < pendingShas.length) {
-      error =
-        error ??
-        `More than ${maxCommits} commits were created; oldest unrecorded commits were skipped`;
     }
     this.lastSeenHead = advanceTo;
     await this.persist();

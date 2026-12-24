@@ -150,14 +150,31 @@ export function sanitizeCommandLabel(command: string | string[]): string {
   return truncateLabel(selected.join(" "));
 }
 
-/** Ensures a VS Code task name is sanitized like a command label. */
+/**
+ * Ensures a VS Code task name is sanitized like a command label.
+ * Sensitive flags such as `--token` or `--api-key` are removed together with
+ * their following value so credential values never appear in the label.
+ */
 export function sanitizeTaskLabel(taskName: string): string {
   const cleaned = taskName.replace(/\s+/g, " ").trim();
   if (!cleaned) {
     return "task";
   }
   const parts = cleaned.split(" ");
-  const safeParts = parts.filter((part) => isSafeToken(part));
+  const safeParts: string[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    if (part.startsWith("-") && SENSITIVE_TOKEN.test(part)) {
+      const hasInlineValue = part.includes("=");
+      if (!hasInlineValue && index + 1 < parts.length) {
+        index += 1;
+      }
+      continue;
+    }
+    if (isSafeToken(part)) {
+      safeParts.push(part);
+    }
+  }
   const label = safeParts.length ? safeParts.join(" ") : "task";
   return truncateLabel(label);
 }

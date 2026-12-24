@@ -30,6 +30,8 @@ def build_verification_report(
     findings: list[dict[str, str]] = []
 
     def add(code: str, severity: str, message: str) -> None:
+        if any(item["code"] == code for item in findings):
+            return
         findings.append({"code": code, "severity": severity, "message": message})
 
     integrity = analysis.integrity
@@ -57,6 +59,11 @@ def build_verification_report(
                 "warning",
                 f"{validation.unverifiable_events} event(s) cannot be fully verified.",
             )
+        # Preserve all correlation findings from the underlying validator. Without
+        # this, warning-level issues (for example duplicate commits or missing
+        # commit references) could be hidden behind an "evidence_consistent" result.
+        for issue in validation.issues:
+            add(issue.code, issue.severity, issue.message)
 
     commit_events = [
         event

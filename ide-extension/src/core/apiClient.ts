@@ -1,0 +1,203 @@
+import {
+  DevelopmentSessionRecord,
+  EvidenceEventPayload,
+  EvidenceSubmitResult,
+  LoginResponse,
+  SessionActivity,
+  SessionCompleteRequest,
+  SessionCreateRequest,
+  SessionList,
+  UserInfo,
+} from "./types";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details?: unknown;
+
+  constructor(status: number, message: string, code?: string, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+interface ApiErrorBody {
+  error?: { code?: string; message?: string; details?: unknown };
+  detail?: string;
+}
+
+interface ApiEnvelope<T> {
+  data: T;
+}
+
+type FetchLike = typeof fetch;
+
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export class CodePassportApiClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(baseUrl: string, fetchImpl: FetchLike = fetch) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.fetchImpl = fetchImpl;
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private async request<T>(
+    path: string,
+    options: {
+      method?: string;
+      token?: string;
+      body?: unknown;
+      query?: Record<string, string | number | undefined>;
+    } = {},
+  ): Promise<T> {
+    const url = new URL(`${this.baseUrl}${path}`);
+    if (options.query) {
+      for (const [key, value] of Object.entries(options.query)) {
+        if (value !== undefined) {
+          url.searchParams.set(key, String(value));
+        }
+      }
+    }
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.toString(), {
+        method: options.method ?? "GET",
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      clearTimeout(timeout);
+      const message =
+        error instanceof Error && error.name === "AbortError"
+          ? "Request timed out"
+          : "Could not reach the Code Passport backend";
+      throw new ApiError(0, message, "network_error");
+    }
+    clearTimeout(timeout);
+
+    let parsed: unknown = undefined;
+    const text = await response.text();
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+    }
+    if (!response.ok) {
+      const errorBody = (parsed ?? {}) as ApiErrorBody;
+      const message =
+        errorBody.error?.message ??
+        errorBody.detail ??
+        `Request failed with status ${response.status}`;
+      throw new ApiError(
+        response.status,
+        message,
+        errorBody.error?.code,
+        errorBody.error?.details,
+      );
+    }
+    if (parsed === undefined) {
+      throw new ApiError(
+        response.status,
+        "The backend returned an unreadable response",
+        "invalid_response",
+      );
+    }
+    return (parsed as ApiEnvelope<T>).data;
+  }
+
+  async login(email: string, password: string): Promise<LoginResponse> {
+    return this.request<LoginResponse>("/api/auth/login", {
+      method: "POST",
+      body: { email, password },
+    });
+  }
+
+  async getCurrentUser(token: string): Promise<UserInfo> {
+    return this.request<UserInfo>("/api/auth/me", { token });
+  }
+
+  async createSession(
+    token: string,
+    payload: SessionCreateRequest,
+  ): Promise<DevelopmentSessionRecord> {
+    return this.request<DevelopmentSessionRecord>("/api/development-sessions", {
+      method: "POST",
+      token,
+      body: payload,
+    });
+  }
+
+  async listSessions(
+    token: string,
+    params: { status?: "active" | "completed"; limit?: number; offset?: number } = {},
+  ): Promise<SessionList> {
+    return this.request<SessionList>("/api/development-sessions", {
+      token,
+      query: params,
+    });
+  }
+
+  async getSession(
+    token: string,
+    sessionId: string,
+  ): Promise<DevelopmentSessionRecord> {
+    return this.request<DevelopmentSessionRecord>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}`,
+      { token },
+    );
+  }
+
+  async completeSession(
+    token: string,
+    sessionId: string,
+    payload: SessionCompleteRequest = {},
+  ): Promise<DevelopmentSessionRecord> {
+    return this.request<DevelopmentSessionRecord>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/complete`,
+      { method: "POST", token, body: payload },
+    );
+  }
+
+  async submitEvidence(
+    token: string,
+    sessionId: string,
+    events: EvidenceEventPayload[],
+  ): Promise<EvidenceSubmitResult> {
+    return this.request<EvidenceSubmitResult>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/evidence`,
+      { method: "POST", token, body: { events } },
+    );
+  }
+
+  async getSessionActivity(
+    token: string,
+    sessionId: string,
+    params: { limit?: number; offset?: number } = {},
+  ): Promise<SessionActivity> {
+    return this.request<SessionActivity>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/activity`,
+      { token, query: params },
+    );
+  }
+}

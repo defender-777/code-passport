@@ -35,6 +35,21 @@ class RiskClass(str, enum.Enum):
     HIGH = "high"
 
 
+class DevelopmentSessionStatus(str, enum.Enum):
+    ACTIVE = "active"
+    COMPLETED = "completed"
+
+
+class EvidenceEventType(str, enum.Enum):
+    FILE_CREATED = "file_created"
+    FILE_MODIFIED = "file_modified"
+    FILE_DELETED = "file_deleted"
+    FILE_RENAMED = "file_renamed"
+    SESSION_STARTED = "session_started"
+    SESSION_STOPPED = "session_stopped"
+    BRANCH_CHANGED = "branch_changed"
+
+
 class ArtifactApprovalStatus(str, enum.Enum):
     NOT_REQUIRED = "not_required"
     PENDING = "pending"
@@ -169,3 +184,89 @@ class ApprovalAuditLog(Base):
 
     artifact: Mapped[CodeArtifact] = relationship(back_populates="approval_events")
     reviewer: Mapped[User] = relationship()
+
+
+def _evidence_event_type_values() -> str:
+    return ", ".join(f"'{event_type.value}'" for event_type in EvidenceEventType)
+
+
+class DevelopmentSession(Base):
+    """A developer's tracked IDE work session for one repository.
+
+    Sessions and their evidence are supporting records only: they never assert
+    human or AI authorship.
+    """
+
+    __tablename__ = "development_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'completed')",
+            name="ck_development_sessions_status_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
+    repository_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    start_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    end_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default=DevelopmentSessionStatus.ACTIVE.value, index=True
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    events: Mapped[list[EvidenceEvent]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="EvidenceEvent.occurred_at",
+    )
+
+
+class EvidenceEvent(Base):
+    """Supporting evidence from an IDE session. Never stores source content."""
+
+    __tablename__ = "evidence_events"
+    __table_args__ = (
+        CheckConstraint(
+            f"event_type IN ({_evidence_event_type_values()})",
+            name="ck_evidence_events_type_valid",
+        ),
+        UniqueConstraint(
+            "session_id", "event_id", name="uq_evidence_events_session_event"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    event_id: Mapped[str] = mapped_column(String(64))
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("development_sessions.id", ondelete="CASCADE"), index=True
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    relative_path: Mapped[str] = mapped_column(String(1024))
+    previous_relative_path: Mapped[str | None] = mapped_column(
+        String(1024), nullable=True
+    )
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_source: Mapped[str] = mapped_column(
+        String(100), default="vscode-extension"
+    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    session: Mapped[DevelopmentSession] = relationship(back_populates="events")

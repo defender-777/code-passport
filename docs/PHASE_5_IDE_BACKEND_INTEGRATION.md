@@ -40,12 +40,29 @@ Phase 5 therefore focuses first on proving the complete integration contract and
 - Completed sessions reject late evidence.
 - The test is part of the backend suite and runs in CI.
 
-## Follow-on slices
+## Lifecycle recovery hardening (Phase 5 continuation)
 
-- Add extension/controller tests for startup recovery and queued completion across reconnects.
-- Add a deterministic local integration harness that runs the extension API client against the FastAPI test app.
-- Exercise 401 expiry, network interruption, partial batch retry, session completion, and multi-workspace repository isolation.
-- Add user-visible diagnostics for a queue that cannot be delivered because its server session is already complete or no longer exists.
+The extension queue now validates persisted records before restoring them, serializes sync attempts within an extension host, validates the backend acknowledgement before deleting a batch, and retains the complete batch with retry metadata whenever delivery or acknowledgement validation fails. This protects against malformed local state and overlapping timer/manual sync attempts. Server-side event IDs remain the final idempotency boundary.
+
+Pending session completion is now treated as outstanding work during activation and periodic sync, even when no active session remains in local state. A completion saved before shutdown is retried after reconnect/restart rather than waiting for a user to start another session. A 401 continues to expire and clear the rejected access token; queued evidence and pending completion remain locally persisted until the user reconnects.
+
+### Workspace isolation boundary
+
+VS Code `workspaceState` is scoped to the opened workspace, while credentials remain in `globalState`/SecretStorage. This separates each opened workspace's active-session marker, queue, and pending completion across separate VS Code windows. The current controller still exposes one active session per extension host; simultaneous independent sessions for multiple roots inside a single multi-root workspace are not yet supported and must not be described as implemented.
+
+### Remaining validation work
+
+- Add a VS Code Extension Host integration suite (using the real extension activation/runtime) that launches the FastAPI test app and drives session start, file activity, disconnect, reconnect, and stop.
+- Exercise token expiry at the backend boundary, network interruption during a batch, and a server response lost after acceptance; verify retry is idempotent.
+- Exercise two independent VS Code workspace windows and confirm their queues/session markers never cross.
+- Add diagnostics for evidence rejected because its server session is already complete or no longer exists.
+- Validate graceful shutdown and restart with pending queue data and a pending completion record.
+
+## Security invariants
+
+- The backend remains authoritative for ownership, validation, event sequencing, and event hashes.
+- Client timestamps, paths, hashes, and Git metadata are claims supplied by the client and must not be represented as trusted identity.
+- No extension path may mark attribution verified or bypass reviewer approval/signing policy.
 
 ## Security invariants
 

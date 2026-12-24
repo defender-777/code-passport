@@ -76,15 +76,49 @@ Free model availability is rate-limited and can be shared across users of the sa
 
 If no API key is configured, generation is truthfully unavailable (HTTP 503). Provider failures, malformed responses, and timeouts return a generic unavailable error and do not return credentials or fabricate a result. Review OpenRouter's current pricing, rate limits, model capabilities, and privacy terms before sending prompts or source to a hosted provider.
 
+## Automatic evidence engine (development sessions)
+
+IDE sessions and their evidence are supporting records only: they never assert human or AI authorship. A backend signature proves integrity and signing identity only.
+
+All endpoints below require `Authorization: Bearer <token>` and are owner-scoped (other users receive `404`).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/development-sessions` | Create a session (one active session per user + repository) |
+| `GET` | `/api/development-sessions` | List your sessions (`status`, `limit`, `offset`) |
+| `GET` | `/api/development-sessions/{id}` | Retrieve one owned session |
+| `POST` | `/api/development-sessions/{id}/complete` | Complete a session (idempotent; records end commit and time) |
+| `POST` | `/api/development-sessions/{id}/evidence` | Submit up to 200 metadata-only evidence events; deduplicated by `event_id` and (for commits) by `commit_sha` per session |
+| `GET` | `/api/development-sessions/{id}/activity` | Session activity, event counts, and paginated events with validation |
+| `GET` | `/api/development-sessions/{id}/evidence` | Paginated evidence retrieval with validation (`event_type`, `commit_sha`, `limit`, `offset`) |
+| `GET` | `/api/development-sessions/{id}/timeline` | Correlated session timeline: entries, commits, file activity summary, test/build operations, linked artifacts, validation summary, integrity |
+| `GET` | `/api/development-sessions/{id}/integrity` | Verify the per-session hash chain; report tampered, missing, and unverifiable evidence |
+
+Evidence types (`event_type`): `file_created`, `file_modified`, `file_deleted`, `file_renamed`, `session_started`, `session_stopped`, `branch_changed`, `repository_changed`, `commit_created`, `test_run`, `build_run`.
+
+- **Metadata only**: events carry `event_id`, repository identifier, relative path (and previous path for renames), optional SHA-256 content hash, branch, commit SHA, parent SHA, and `evidence_source`. `commit_created` requires commit details (`changed_paths` with change types, diff stats, truncation flag, merge flag); `test_run`/`build_run` require operation details (operation type, sanitized command label, optional task ID, start/completion timestamps, exit status, success flag, source). `repository_changed` requires previous/current repository identifiers. Unknown fields such as source code, diffs, terminal output, or commit messages are rejected by validation (HTTP 422).
+- **Never claim unexplained success**: test/build evidence with `success: true` is rejected unless `exit_status` is an actual `0`.
+- **Completed session restriction**: completed sessions reject all new evidence with `409 Conflict`; `session_stopped` should be submitted before completion.
+- **Ownership**: session, artifact (`artifact_id`), and repository checks are enforced; optional `artifact_id` must reference an artifact owned by the caller.
+- **Correlation engine** (`app/services/evidence_correlation.py`): links evidence by session ID, repository identifier, commit SHA, artifact ID, event ID, and timestamp. It preserves every record with a validation status and explanation instead of dropping suspicious evidence, flagging `missing_commit_reference`, `duplicate_event`, `duplicate_commit`, `invalid_hash`, `inconsistent_repository_identifier`, `evidence_after_completion`, `evidence_before_session_start`, `missing_evidence`, `hash_mismatch`, `hash_chain_break`, `unverifiable_evidence`, and `operation_result_unverifiable`. Linked artifacts are matched by explicit `artifact_id` or by content-hash equality (explicitly noted as not establishing authorship).
+- **Evidence integrity**: new events are appended with a per-session SHA-256 hash chain over canonical JSON (`crypto.hashing.canonical_json`): `sequence`, `prev_hash`, and `event_hash` computed server-side. Retrieval verifies each stored event; modified fields are reported as `hash_mismatch` (`tampered`), deleted events as sequence gaps (`broken`), and legacy events without chain fields as `unverifiable` (status `partial`). Signing remains exclusively in the backend attestation service; no extension-held private keys or second signing system are introduced.
+- **Timeline & pagination**: `/timeline` returns ordered entries with pagination (`limit`, `offset`, `total_entries`) plus complete commits, operations, file activity summary, validation summary, and integrity summary; `/evidence` supports filters and pagination.
+- **Collection process**: the VS Code extension records metadata during an explicitly started session — file create/modify/delete/rename events with optional SHA-256 hashes, branch changes, commits detected from the session baseline (`git show -s`, `git diff-tree --name-status/--numstat`), repository changes, and test/build runs explicitly triggered by the user (exit status only; output discarded). The backend accepts only validated metadata and computes integrity fields.
+- **Privacy boundaries**: no source content, full diffs, commit messages, terminal output, keystrokes, screenshots, environment variables, or secrets are accepted or stored. The extension holds no signing keys; signing stays in the backend attestation service (signature proves integrity/signing identity only, never authorship).
+- **Known limitations**: commit evidence is detected only from the session baseline onward; changed-path lists are capped at 500 per commit in validation (extension caps at 200 with a truncation flag); legacy events created before hash chaining are reported `unverifiable` rather than rewritten; hash-chain gaps indicate missing rows and are not auto-repaired; validation warnings do not block retrieval; evidence never establishes human or AI authorship.
+- **How to verify evidence**: retrieve `/api/development-sessions/{id}/timeline` or `/evidence` and inspect each event's `validation.status`/`issues`, plus `/integrity` for hash-chain status (`valid`, `partial`, `broken`, `tampered`, `empty`, `verified_events`, `tampered_events`, `missing_sequences`). A `valid` chain means stored event fields match the server-computed SHA-256 chain; it does not prove authorship or external facts beyond the recorded metadata.
+
 ## Migrations
 
 The migration chain is linear:
 
 ```text
-0001_initial -> 0002_rekor_evidence -> 0003_auth_approval_security (head)
+0001_initial -> 0002_rekor_evidence -> 0003_auth_approval_security
+-> 0004_development_sessions -> 0005_active_session_uniqueness
+-> 0006_automatic_evidence_engine (head)
 ```
 
-The existing Rekor migration `0002_rekor_evidence.py` is preserved. The 0003 migration adds auth/role fields, ownership and reviewer audit records, plus server-owned generation hashes and their artifact link.
+The existing Rekor migration `0002_rekor_evidence.py` is preserved. `0003_auth_approval_security` adds auth/role fields, ownership and reviewer audit records, plus server-owned generation hashes and their artifact link. `0004` adds development sessions and evidence events, `0005` enforces one active session per owner/repository, and `0006` adds git/test/build evidence metadata (repository identifier, parent SHA, artifact link, JSON details), per-session hash-chain fields, the extra event-type CHECK values, and a partial unique index for commit evidence per session. `0006` downgrade deletes rows using the new event types before restoring the old constraint; back up first.
 
 ```bash
 cd backend
@@ -120,4 +154,4 @@ PYTHONPATH=backend:. backend/.venv/bin/pytest -q tests backend/tests
 backend/.venv/bin/ruff check agent crypto tests backend/app backend/migrations backend/tests
 ```
 
-The tests cover auth and role enforcement, inactive accounts and JWT validation, ownership, independent audited approval, inconclusive attribution, server-owned OpenRouter generation hashes, safe provider failures, Ed25519/DSSE signing, Rekor behavior, bundle export, and offline verification. OpenRouter tests use a mocked provider; they do not require a live key or make paid calls.
+The tests cover auth and role enforcement, inactive accounts and JWT validation, ownership, independent audited approval, inconclusive attribution, server-owned OpenRouter generation hashes, safe provider failures, Ed25519/DSSE signing, Rekor behavior, bundle export, offline verification, development sessions, git commit evidence and deduplication, branch/repository change evidence, test/build evidence validation, hash-chain integrity (tampering and missing events), legacy evidence compatibility, correlation warnings, timeline pagination, linked artifacts, ownership checks, and completed-session restrictions. OpenRouter tests use a mocked provider; they do not require a live key or make paid calls.

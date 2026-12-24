@@ -10,7 +10,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import DevelopmentSession, DevelopmentSessionStatus, EvidenceEvent, User
+from app.models import (
+    CodeArtifact,
+    DevelopmentSession,
+    DevelopmentSessionStatus,
+    EvidenceEvent,
+    EvidenceEventType,
+    User,
+)
 from app.schemas import (
     ApiResponse,
     DevelopmentSessionActivity,
@@ -19,10 +26,20 @@ from app.schemas import (
     DevelopmentSessionList,
     DevelopmentSessionRead,
     EvidenceBatchCreate,
+    EvidenceEventCreate,
+    EvidenceEventList,
     EvidenceEventRead,
     EvidenceSubmitResult,
+    IntegritySummary,
+    SessionTimeline,
 )
 from app.security import get_current_user
+from app.services.evidence_chain import compute_event_hash
+from app.services.evidence_correlation import (
+    analyze_session,
+    build_session_timeline,
+    event_validation_for,
+)
 
 router = APIRouter(prefix="/api/development-sessions", tags=["development-sessions"])
 DbSession = Annotated[Session, Depends(get_db)]
@@ -227,7 +244,29 @@ def submit_evidence_events(
             )
         ).all()
     )
+    existing_commit_shas = set(
+        db.scalars(
+            select(EvidenceEvent.commit_sha).where(
+                EvidenceEvent.session_id == development_session.id,
+                EvidenceEvent.event_type == EvidenceEventType.COMMIT_CREATED.value,
+                EvidenceEvent.commit_sha.is_not(None),
+            )
+        ).all()
+    )
+    chain_tail = db.execute(
+        select(EvidenceEvent.sequence, EvidenceEvent.event_hash)
+        .where(
+            EvidenceEvent.session_id == development_session.id,
+            EvidenceEvent.event_hash.is_not(None),
+        )
+        .order_by(EvidenceEvent.sequence.desc())
+        .limit(1)
+    ).first()
+    next_sequence = (chain_tail[0] or 0) + 1 if chain_tail else 1
+    prev_hash = chain_tail[1] if chain_tail else None
+
     seen_in_batch: set[str] = set()
+    seen_commit_shas_in_batch: set[str] = set()
     duplicates = 0
     new_events: list[EvidenceEvent] = []
     for event in payload.events:
@@ -239,30 +278,52 @@ def submit_evidence_events(
         if (
             event.repository_identifier is not None
             and event.repository_identifier != development_session.repository_identifier
+            and event.event_type != EvidenceEventType.REPOSITORY_CHANGED
         ):
             raise HTTPException(
                 status_code=422,
                 detail="Event repository_identifier does not match the target session",
             )
+        if event.artifact_id is not None:
+            artifact = db.scalar(
+                select(CodeArtifact.id).where(
+                    CodeArtifact.id == event.artifact_id,
+                    CodeArtifact.owner_id == user.id,
+                )
+            )
+            if artifact is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="artifact_id does not reference an artifact owned by you",
+                )
         if event.event_id in existing_event_ids or event.event_id in seen_in_batch:
             duplicates += 1
             continue
+        if (
+            event.event_type == EvidenceEventType.COMMIT_CREATED
+            and event.commit_sha is not None
+            and (
+                event.commit_sha in existing_commit_shas
+                or event.commit_sha in seen_commit_shas_in_batch
+            )
+        ):
+            # Commit evidence is deduplicated per session by commit SHA.
+            duplicates += 1
+            continue
         seen_in_batch.add(event.event_id)
+        if event.event_type == EvidenceEventType.COMMIT_CREATED and event.commit_sha:
+            seen_commit_shas_in_batch.add(event.commit_sha)
         new_events.append(
-            EvidenceEvent(
-                event_id=event.event_id,
-                session_id=development_session.id,
-                owner_id=user.id,
-                event_type=event.event_type.value,
-                relative_path=event.relative_path,
-                previous_relative_path=event.previous_relative_path,
-                content_sha256=event.content_sha256,
-                git_branch=event.git_branch,
-                commit_sha=event.commit_sha,
-                evidence_source=event.evidence_source,
-                occurred_at=_ensure_utc(event.occurred_at),
+            _build_event_record(
+                event,
+                development_session,
+                user,
+                sequence=next_sequence,
+                prev_hash=prev_hash,
             )
         )
+        next_sequence += 1
+        prev_hash = new_events[-1].event_hash
     if new_events:
         db.add_all(new_events)
         try:
@@ -283,6 +344,52 @@ def submit_evidence_events(
     )
 
 
+def _build_event_record(
+    event: EvidenceEventCreate,
+    development_session: DevelopmentSession,
+    user: User,
+    *,
+    sequence: int,
+    prev_hash: str | None,
+) -> EvidenceEvent:
+    repository_identifier = event.repository_identifier
+    if repository_identifier is None:
+        repository_identifier = development_session.repository_identifier
+        if event.event_type == EvidenceEventType.REPOSITORY_CHANGED and event.details:
+            repository_identifier = event.details.get(
+                "current_repository_identifier", repository_identifier
+            )
+    record = EvidenceEvent(
+        event_id=event.event_id,
+        session_id=development_session.id,
+        owner_id=user.id,
+        event_type=event.event_type.value,
+        relative_path=event.relative_path,
+        previous_relative_path=event.previous_relative_path,
+        content_sha256=event.content_sha256,
+        git_branch=event.git_branch,
+        commit_sha=event.commit_sha,
+        parent_sha=event.parent_sha,
+        repository_identifier=repository_identifier,
+        artifact_id=event.artifact_id,
+        details=event.details,
+        sequence=sequence,
+        prev_hash=prev_hash,
+        evidence_source=event.evidence_source,
+        occurred_at=_ensure_utc(event.occurred_at),
+    )
+    record.event_hash = compute_event_hash(record)
+    return record
+
+
+def _all_session_events(db: Session, session_id: UUID) -> list[EvidenceEvent]:
+    return list(
+        db.scalars(
+            select(EvidenceEvent).where(EvidenceEvent.session_id == session_id)
+        ).all()
+    )
+
+
 @router.get(
     "/{session_id}/activity", response_model=ApiResponse[DevelopmentSessionActivity]
 )
@@ -295,6 +402,8 @@ def get_session_activity(
 ) -> ApiResponse[DevelopmentSessionActivity]:
     development_session = _get_owned_session(db, session_id, user)
     total = _event_count(db, development_session.id)
+    all_events = _all_session_events(db, development_session.id)
+    analysis = analyze_session(development_session, all_events)
     events = db.scalars(
         select(EvidenceEvent)
         .where(EvidenceEvent.session_id == development_session.id)
@@ -307,13 +416,112 @@ def get_session_activity(
         .where(EvidenceEvent.session_id == development_session.id)
         .group_by(EvidenceEvent.event_type)
     ).all()
+    event_payloads = []
+    for event in events:
+        payload = EvidenceEventRead.model_validate(event)
+        event_payloads.append(
+            payload.model_copy(
+                update={"validation": event_validation_for(analysis, event)}
+            )
+        )
     return ApiResponse(
         data=DevelopmentSessionActivity(
             session=_session_read(db, development_session),
-            events=[EvidenceEventRead.model_validate(event) for event in events],
+            events=event_payloads,
             total_events=total,
             event_counts={event_type: count for event_type, count in count_rows},
             limit=limit,
             offset=offset,
         )
     )
+
+
+@router.get("/{session_id}/evidence", response_model=ApiResponse[EvidenceEventList])
+def list_session_evidence(
+    session_id: UUID,
+    db: DbSession,
+    user: CurrentUser,
+    event_type: Annotated[EvidenceEventType | None, Query()] = None,
+    commit_sha: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ApiResponse[EvidenceEventList]:
+    development_session = _get_owned_session(db, session_id, user)
+    filters = [EvidenceEvent.session_id == development_session.id]
+    if event_type is not None:
+        filters.append(EvidenceEvent.event_type == event_type.value)
+    if commit_sha is not None:
+        filters.append(EvidenceEvent.commit_sha == commit_sha)
+    total = (
+        db.scalar(select(func.count()).select_from(EvidenceEvent).where(*filters)) or 0
+    )
+    selected = db.scalars(
+        select(EvidenceEvent)
+        .where(*filters)
+        .order_by(
+            EvidenceEvent.occurred_at.asc(),
+            EvidenceEvent.sequence.asc(),
+            EvidenceEvent.created_at.asc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    all_events = _all_session_events(db, development_session.id)
+    analysis = analyze_session(development_session, all_events)
+    count_rows = db.execute(
+        select(EvidenceEvent.event_type, func.count())
+        .where(EvidenceEvent.session_id == development_session.id)
+        .group_by(EvidenceEvent.event_type)
+    ).all()
+    items = []
+    for event in selected:
+        payload = EvidenceEventRead.model_validate(event)
+        items.append(
+            payload.model_copy(
+                update={"validation": event_validation_for(analysis, event)}
+            )
+        )
+    return ApiResponse(
+        data=EvidenceEventList(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            event_counts={
+                event_type_key: count for event_type_key, count in count_rows
+            },
+        )
+    )
+
+
+@router.get("/{session_id}/timeline", response_model=ApiResponse[SessionTimeline])
+def get_session_timeline(
+    session_id: UUID,
+    db: DbSession,
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ApiResponse[SessionTimeline]:
+    development_session = _get_owned_session(db, session_id, user)
+    all_events = _all_session_events(db, development_session.id)
+    timeline = build_session_timeline(
+        db,
+        development_session,
+        all_events,
+        event_count=len(all_events),
+        limit=limit,
+        offset=offset,
+    )
+    return ApiResponse(data=timeline)
+
+
+@router.get("/{session_id}/integrity", response_model=ApiResponse[IntegritySummary])
+def get_session_integrity(
+    session_id: UUID,
+    db: DbSession,
+    user: CurrentUser,
+) -> ApiResponse[IntegritySummary]:
+    development_session = _get_owned_session(db, session_id, user)
+    all_events = _all_session_events(db, development_session.id)
+    analysis = analyze_session(development_session, all_events)
+    return ApiResponse(data=analysis.integrity)

@@ -50,6 +50,10 @@ class EvidenceEventType(str, enum.Enum):
     SESSION_STARTED = "session_started"
     SESSION_STOPPED = "session_stopped"
     BRANCH_CHANGED = "branch_changed"
+    COMMIT_CREATED = "commit_created"
+    REPOSITORY_CHANGED = "repository_changed"
+    TEST_RUN = "test_run"
+    BUILD_RUN = "build_run"
 
 
 class ArtifactApprovalStatus(str, enum.Enum):
@@ -242,7 +246,12 @@ class DevelopmentSession(Base):
 
 
 class EvidenceEvent(Base):
-    """Supporting evidence from an IDE session. Never stores source content."""
+    """Supporting evidence from an IDE session. Never stores source content.
+
+    Newer events carry a per-session hash chain (sequence, prev_hash, event_hash)
+    computed server-side from canonical JSON. Legacy events created before the
+    chain existed keep null chain fields and are reported as unverifiable.
+    """
 
     __tablename__ = "evidence_events"
     __table_args__ = (
@@ -252,6 +261,20 @@ class EvidenceEvent(Base):
         ),
         UniqueConstraint(
             "session_id", "event_id", name="uq_evidence_events_session_event"
+        ),
+        Index(
+            "uq_evidence_events_session_commit",
+            "session_id",
+            "commit_sha",
+            unique=True,
+            sqlite_where=text("event_type = 'commit_created'"),
+            postgresql_where=text("event_type = 'commit_created'"),
+        ),
+        Index(
+            "ix_evidence_events_session_sequence",
+            "session_id",
+            "sequence",
+            unique=False,
         ),
     )
 
@@ -271,6 +294,17 @@ class EvidenceEvent(Base):
     content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    repository_identifier: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("code_artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    event_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     evidence_source: Mapped[str] = mapped_column(
         String(100), default="vscode-extension"
     )

@@ -49,9 +49,55 @@ function emptyState(): EvidenceQueueState {
   };
 }
 
+function isEvidenceEvent(value: unknown): value is EvidenceEventPayload {
+  if (!value || typeof value !== "object") return false;
+  const event = value as Partial<EvidenceEventPayload>;
+  return (
+    typeof event.event_id === "string" &&
+    event.event_id.length > 0 &&
+    typeof event.session_id === "string" &&
+    event.session_id.length > 0 &&
+    typeof event.repository_identifier === "string" &&
+    typeof event.event_type === "string" &&
+    typeof event.occurred_at === "string" &&
+    typeof event.evidence_source === "string"
+  );
+}
+
+function normalizeState(value: unknown): EvidenceQueueState {
+  if (!value || typeof value !== "object") return emptyState();
+  const stored = value as Partial<EvidenceQueueState>;
+  const items = Array.isArray(stored.items)
+    ? stored.items.filter(
+        (item): item is QueuedEvidence =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          isEvidenceEvent(item.event) &&
+          Number.isInteger(item.attempts) &&
+          item.attempts >= 0,
+      )
+    : [];
+  const recentSyncedEventIds = Array.isArray(stored.recentSyncedEventIds)
+    ? stored.recentSyncedEventIds.filter(
+        (id): id is string => typeof id === "string",
+      ).slice(-MAX_RECENT_SYNCED_IDS)
+    : [];
+  return {
+    items,
+    recentSyncedEventIds,
+    syncedCount:
+      typeof stored.syncedCount === "number" && Number.isFinite(stored.syncedCount)
+        ? Math.max(0, stored.syncedCount)
+        : 0,
+    lastSyncAt:
+      typeof stored.lastSyncAt === "string" ? stored.lastSyncAt : null,
+  };
+}
+
 export class EvidenceQueue {
   private state: EvidenceQueueState;
   private changeListener?: () => void;
+  private syncInProgress = false;
 
   constructor(
     private readonly storage: QueueStorage,
@@ -62,22 +108,16 @@ export class EvidenceQueue {
 
   private readState(): EvidenceQueueState {
     try {
-      const stored = this.storage.get<EvidenceQueueState | undefined>(
-        this.storageKey,
-        undefined,
+      return normalizeState(
+        this.storage.get<EvidenceQueueState | undefined>(
+          this.storageKey,
+          undefined,
+        ),
       );
-      if (stored && Array.isArray(stored.items)) {
-        return {
-          items: stored.items,
-          recentSyncedEventIds: stored.recentSyncedEventIds ?? [],
-          syncedCount: stored.syncedCount ?? 0,
-          lastSyncAt: stored.lastSyncAt ?? null,
-        };
-      }
     } catch {
-      // Corrupted queue state falls back to an empty queue.
+      // Corrupted workspace storage must not prevent extension activation.
+      return emptyState();
     }
-    return emptyState();
   }
 
   onChange(listener: () => void): void {
@@ -96,7 +136,7 @@ export class EvidenceQueue {
 
   getState(): EvidenceQueueState {
     return {
-      items: [...this.state.items],
+      items: this.state.items.map((item) => ({ ...item, event: { ...item.event } })),
       recentSyncedEventIds: [...this.state.recentSyncedEventIds],
       syncedCount: this.state.syncedCount,
       lastSyncAt: this.state.lastSyncAt,
@@ -119,16 +159,17 @@ export class EvidenceQueue {
     const pendingIds = new Set(this.state.items.map((item) => item.event.event_id));
     const recentIds = new Set(this.state.recentSyncedEventIds);
     for (const event of events) {
+      if (!isEvidenceEvent(event)) {
+        continue;
+      }
       if (pendingIds.has(event.event_id) || recentIds.has(event.event_id)) {
         continue;
       }
       pendingIds.add(event.event_id);
-      this.state.items.push({ event, attempts: 0 });
+      this.state.items.push({ event: { ...event }, attempts: 0 });
       accepted += 1;
     }
-    if (accepted > 0) {
-      await this.persist();
-    }
+    if (accepted > 0) await this.persist();
     return accepted;
   }
 
@@ -136,11 +177,8 @@ export class EvidenceQueue {
     let pending = 0;
     let failed = 0;
     for (const item of this.state.items) {
-      if (item.attempts > 0) {
-        failed += 1;
-      } else {
-        pending += 1;
-      }
+      if (item.attempts > 0) failed += 1;
+      else pending += 1;
     }
     return { pending, failed, total: this.state.items.length };
   }
@@ -148,16 +186,39 @@ export class EvidenceQueue {
   hasDue(now: Date = new Date()): boolean {
     const nowMs = now.getTime();
     return this.state.items.some((item) => {
-      if (!item.nextAttemptAt) {
-        return true;
-      }
-      return new Date(item.nextAttemptAt).getTime() <= nowMs;
+      if (!item.nextAttemptAt) return true;
+      const dueAt = Date.parse(item.nextAttemptAt);
+      return !Number.isFinite(dueAt) || dueAt <= nowMs;
     });
   }
 
   async sync(
     sendBatch: EvidenceBatchSender,
     options: { now?: Date; ignoreBackoff?: boolean } = {},
+  ): Promise<SyncResult> {
+    if (this.syncInProgress) {
+      const counts = this.counts();
+      return {
+        ok: false,
+        accepted: 0,
+        duplicates: 0,
+        syncedEvents: 0,
+        pending: counts.pending,
+        failed: counts.failed,
+        error: "Evidence sync is already in progress",
+      };
+    }
+    this.syncInProgress = true;
+    try {
+      return await this.performSync(sendBatch, options);
+    } finally {
+      this.syncInProgress = false;
+    }
+  }
+
+  private async performSync(
+    sendBatch: EvidenceBatchSender,
+    options: { now?: Date; ignoreBackoff?: boolean },
   ): Promise<SyncResult> {
     const now = options.now ?? new Date();
     const nowMs = now.getTime();
@@ -167,18 +228,26 @@ export class EvidenceQueue {
 
     while (this.state.items.length > 0) {
       const eligible = this.state.items.filter((item) => {
-        if (options.ignoreBackoff || !item.nextAttemptAt) {
-          return true;
-        }
-        return new Date(item.nextAttemptAt).getTime() <= nowMs;
+        if (options.ignoreBackoff || !item.nextAttemptAt) return true;
+        const dueAt = Date.parse(item.nextAttemptAt);
+        return !Number.isFinite(dueAt) || dueAt <= nowMs;
       });
-      if (eligible.length === 0) {
-        break;
-      }
+      if (eligible.length === 0) break;
+
       const batch = eligible.slice(0, MAX_BATCH_SIZE);
       const batchIds = new Set(batch.map((item) => item.event.event_id));
       try {
         const result = await sendBatch(batch.map((item) => item.event));
+        if (
+          !result ||
+          !Number.isInteger(result.accepted) ||
+          !Number.isInteger(result.duplicates) ||
+          result.accepted < 0 ||
+          result.duplicates < 0 ||
+          result.accepted + result.duplicates !== batch.length
+        ) {
+          throw new Error("Backend returned an inconsistent evidence acknowledgement");
+        }
         accepted += result.accepted;
         duplicates += result.duplicates;
         syncedEvents += batch.length;
@@ -193,9 +262,7 @@ export class EvidenceQueue {
         const message =
           error instanceof Error ? error.message : "Evidence sync failed";
         for (const item of this.state.items) {
-          if (!batchIds.has(item.event.event_id)) {
-            continue;
-          }
+          if (!batchIds.has(item.event.event_id)) continue;
           item.attempts += 1;
           item.lastError = message;
           item.nextAttemptAt = new Date(
@@ -203,13 +270,14 @@ export class EvidenceQueue {
           ).toISOString();
         }
         await this.persist();
+        const counts = this.counts();
         return {
           ok: false,
           accepted,
           duplicates,
           syncedEvents,
-          pending: this.counts().pending,
-          failed: this.counts().failed,
+          pending: counts.pending,
+          failed: counts.failed,
           error: message,
         };
       }

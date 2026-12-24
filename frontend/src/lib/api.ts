@@ -220,3 +220,80 @@ export async function decideArtifact(artifactId: string, decision: "approve" | "
 export async function listAuditLogs(limit = 100, offset = 0): Promise<ApprovalAudit[]> {
   return request(`/api/audit-logs?limit=${limit}&offset=${offset}`);
 }
+
+
+export interface DevelopmentSessionRead {
+  id: string;
+  repository_identifier: string;
+  repository_name: string | null;
+  git_branch: string | null;
+  start_commit_sha: string | null;
+  end_commit_sha: string | null;
+  status: "active" | "completed";
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  event_count: number;
+}
+
+export interface DevelopmentSessionPage {
+  items: DevelopmentSessionRead[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface VerificationFinding {
+  code: string;
+  severity: string;
+  message: string;
+}
+
+export interface SessionVerificationReport {
+  session_id: string;
+  repository_identifier: string;
+  session_status: string;
+  attribution: "INCONCLUSIVE" | string;
+  verification_status: "invalid" | "review_required" | "evidence_consistent" | string;
+  integrity: {
+    status: string;
+    verified_events?: number;
+    unverifiable_events?: number;
+    tampered_events?: number;
+    missing_sequences?: number[];
+  } | null;
+  validation: {
+    total_events?: number;
+    valid_events?: number;
+    invalid_events?: number;
+    unverifiable_events?: number;
+  } | null;
+  counts: {
+    total_events: number;
+    commit_events: number;
+    file_events: number;
+    test_events: number;
+    build_events: number;
+    commit_paths: number;
+    observed_file_paths: number;
+    unmatched_commit_paths: number;
+    uncommitted_activity_paths: number;
+  };
+  correlation: {
+    unmatched_commit_paths: string[];
+    uncommitted_activity_paths: string[];
+    path_lists_truncated: boolean;
+  };
+  findings: VerificationFinding[];
+  limitations: string[];
+  review_required: boolean;
+  signing_allowed: boolean;
+}
+
+export async function listDevelopmentSessions(limit = 50, offset = 0): Promise<DevelopmentSessionPage> {
+  return request(`/api/development-sessions?limit=${limit}&offset=${offset}`);
+}
+
+export async function getSessionVerification(sessionId: string): Promise<SessionVerificationReport> {
+  return request(`/api/development-sessions/${encodeURIComponent(sessionId)}/verification`);
+}

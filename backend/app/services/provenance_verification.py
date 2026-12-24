@@ -37,7 +37,9 @@ def build_verification_report(
     integrity = analysis.integrity
     validation = analysis.validation_summary
     if integrity is None or validation is None:
-        add("analysis_unavailable", "error", "Evidence analysis could not be completed.")
+        add(
+            "analysis_unavailable", "error", "Evidence analysis could not be completed."
+        )
     else:
         if integrity.status != "valid":
             add(
@@ -119,7 +121,11 @@ def build_verification_report(
 
     event_types = Counter(event.event_type for event in events)
     if not events:
-        add("no_evidence", "warning", "No evidence events were recorded for this session.")
+        add(
+            "no_evidence",
+            "warning",
+            "No evidence events were recorded for this session.",
+        )
 
     # Evidence can support integrity and chronology checks, but does not establish
     # authorship. A stronger conclusion requires independently trusted evidence.

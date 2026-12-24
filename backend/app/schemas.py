@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import (
@@ -206,6 +206,14 @@ _SESSION_PATH_EVENT_TYPES = {
     EvidenceEventType.SESSION_STARTED,
     EvidenceEventType.SESSION_STOPPED,
     EvidenceEventType.BRANCH_CHANGED,
+    EvidenceEventType.COMMIT_CREATED,
+    EvidenceEventType.REPOSITORY_CHANGED,
+    EvidenceEventType.TEST_RUN,
+    EvidenceEventType.BUILD_RUN,
+}
+_OPERATION_EVENT_TYPES = {
+    EvidenceEventType.TEST_RUN: "test",
+    EvidenceEventType.BUILD_RUN: "build",
 }
 
 
@@ -245,6 +253,114 @@ def _validate_relative_path(value: str, *, allow_root: bool) -> str:
     if any(segment in {"", ".", ".."} for segment in segments):
         raise ValueError("relative_path must not contain empty, '.', or '..' segments")
     return value
+
+
+def _validate_details_path(value: str, field_name: str = "path") -> str:
+    if not value or len(value) > 1024:
+        raise ValueError(f"{field_name} must be between 1 and 1024 characters")
+    try:
+        return _validate_relative_path(value, allow_root=False)
+    except ValueError as exc:
+        raise ValueError(f"{field_name}: {exc}") from None
+
+
+class CommitChangedPath(BaseModel):
+    """Metadata about one path changed by a commit; never file content."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=1024)
+    change_type: Literal["created", "modified", "deleted", "renamed"]
+    previous_path: str | None = Field(default=None, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        return _validate_details_path(value)
+
+    @field_validator("previous_path")
+    @classmethod
+    def validate_previous_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_details_path(value, "previous_path")
+
+    @model_validator(mode="after")
+    def validate_rename(self) -> CommitChangedPath:
+        if self.change_type == "renamed":
+            if self.previous_path is None:
+                raise ValueError("previous_path is required for renamed paths")
+        elif self.previous_path is not None:
+            raise ValueError("previous_path is only valid for renamed paths")
+        return self
+
+
+class CommitStats(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    files_changed: int = Field(ge=0, le=1_000_000)
+    insertions: int = Field(ge=0, le=1_000_000_000)
+    deletions: int = Field(ge=0, le=1_000_000_000)
+
+
+class CommitDetails(BaseModel):
+    """Commit evidence: paths, change types and diff stats only, no diffs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    changed_paths: list[CommitChangedPath] = Field(default_factory=list, max_length=500)
+    changed_paths_truncated: bool = False
+    stats: CommitStats
+    is_merge: bool = False
+
+
+class OperationDetails(BaseModel):
+    """Explicitly triggered test/build execution evidence. No output or secrets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_type: Literal["test", "build"]
+    command_label: str = Field(min_length=1, max_length=120)
+    task_id: str | None = Field(default=None, max_length=120)
+    started_at: datetime
+    completed_at: datetime
+    exit_status: int | None = Field(default=None, ge=-255, le=255)
+    success: bool
+    source: Literal["manual-command", "vscode-task", "detected-task"]
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def validate_operation_times(cls, value: datetime) -> datetime:
+        return _require_utc_datetime(value)
+
+    @field_validator("command_label", "task_id")
+    @classmethod
+    def validate_labels(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_blank_text(value, "label")
+
+    @model_validator(mode="after")
+    def validate_operation_shape(self) -> OperationDetails:
+        if self.completed_at < self.started_at:
+            raise ValueError("completed_at must not be earlier than started_at")
+        if self.success and self.exit_status != 0:
+            raise ValueError(
+                "success may only be claimed when exit_status is an actual zero exit"
+            )
+        return self
+
+
+class RepositoryChangeDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    previous_repository_identifier: str = Field(min_length=1, max_length=255)
+    current_repository_identifier: str = Field(min_length=1, max_length=255)
+
+    @field_validator("previous_repository_identifier", "current_repository_identifier")
+    @classmethod
+    def validate_identifiers(cls, value: str) -> str:
+        return _reject_blank_text(value, "repository_identifier")
 
 
 class DevelopmentSessionCreate(BaseModel):
@@ -304,6 +420,9 @@ class EvidenceEventCreate(BaseModel):
     content_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     git_branch: str | None = Field(default=None, max_length=255)
     commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    parent_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    artifact_id: UUID | None = None
+    details: dict | None = None
     occurred_at: datetime
     evidence_source: str = Field(
         default="vscode-extension",
@@ -360,7 +479,48 @@ class EvidenceEventCreate(BaseModel):
             raise ValueError(
                 "previous_relative_path is only valid for file_renamed events"
             )
+        self._validate_event_specific_fields()
         return self
+
+    def _validate_event_specific_fields(self) -> None:
+        validated: BaseModel | None = None
+        if self.event_type == EvidenceEventType.COMMIT_CREATED:
+            if self.commit_sha is None:
+                raise ValueError("commit_sha is required for commit_created events")
+            if self.details is None:
+                raise ValueError("details are required for commit_created events")
+            validated = CommitDetails.model_validate(self.details)
+        elif self.event_type in _OPERATION_EVENT_TYPES:
+            expected = _OPERATION_EVENT_TYPES[self.event_type]
+            if self.details is None:
+                raise ValueError(
+                    "details are required for test/build execution evidence"
+                )
+            validated = OperationDetails.model_validate(self.details)
+            if validated.operation_type != expected:
+                raise ValueError(
+                    f"operation_type must be {expected!r} for {self.event_type.value}"
+                )
+            if self.commit_sha is None:
+                raise ValueError(
+                    "commit_sha is required for test/build execution evidence"
+                )
+        elif self.event_type == EvidenceEventType.REPOSITORY_CHANGED:
+            if self.details is None:
+                raise ValueError("details are required for repository_changed events")
+            validated = RepositoryChangeDetails.model_validate(self.details)
+        elif self.details is not None:
+            raise ValueError(
+                "details are only valid for commit/test/build/repository events"
+            )
+        if (
+            self.parent_sha is not None
+            and self.event_type != EvidenceEventType.COMMIT_CREATED
+        ):
+            raise ValueError("parent_sha is only valid for commit_created events")
+        if validated is not None:
+            # Store the validated, normalized representation only.
+            self.details = validated.model_dump(mode="json")
 
 
 class EvidenceBatchCreate(BaseModel):
@@ -375,6 +535,17 @@ class EvidenceSubmitResult(BaseModel):
     total_events: int
 
 
+class ValidationIssue(BaseModel):
+    code: str
+    message: str
+    severity: Literal["warning", "error"] = "warning"
+
+
+class EventValidation(BaseModel):
+    status: Literal["valid", "warning", "invalid", "unverifiable"]
+    issues: list[ValidationIssue] = Field(default_factory=list)
+
+
 class EvidenceEventRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -387,14 +558,30 @@ class EvidenceEventRead(BaseModel):
     content_sha256: str | None
     git_branch: str | None
     commit_sha: str | None
+    parent_sha: str | None = None
+    repository_identifier: str | None = None
+    artifact_id: UUID | None = None
+    details: dict | None = None
+    sequence: int | None = None
+    prev_hash: str | None = None
+    event_hash: str | None = None
     evidence_source: str
     occurred_at: datetime
     created_at: datetime
+    validation: EventValidation | None = None
 
     @field_validator("occurred_at", "created_at")
     @classmethod
     def normalize_timestamps(cls, value: datetime) -> datetime:
         return _ensure_utc_datetime(value)
+
+
+class EvidenceEventList(BaseModel):
+    items: list[EvidenceEventRead]
+    total: int
+    limit: int
+    offset: int
+    event_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class DevelopmentSessionRead(BaseModel):
@@ -432,5 +619,109 @@ class DevelopmentSessionActivity(BaseModel):
     events: list[EvidenceEventRead]
     total_events: int
     event_counts: dict[str, int]
+    limit: int
+    offset: int
+
+
+class IntegritySummary(BaseModel):
+    status: Literal["valid", "partial", "broken", "tampered", "empty"]
+    verified_events: int = 0
+    unverifiable_events: int = 0
+    tampered_events: int = 0
+    missing_sequences: list[int] = Field(default_factory=list)
+    issues: list[ValidationIssue] = Field(default_factory=list)
+    checked_at: datetime
+
+
+class CommitSummary(BaseModel):
+    event_id: str
+    commit_sha: str
+    parent_sha: str | None
+    git_branch: str | None
+    occurred_at: datetime
+    changed_paths: list[CommitChangedPath] = Field(default_factory=list)
+    changed_paths_truncated: bool = False
+    stats: CommitStats | None = None
+    is_merge: bool = False
+    validation: EventValidation
+
+
+class FileActivitySummary(BaseModel):
+    total_events: int = 0
+    unique_paths: int = 0
+    created: int = 0
+    modified: int = 0
+    deleted: int = 0
+    renamed: int = 0
+
+
+class OperationSummary(BaseModel):
+    event_id: str
+    operation_type: Literal["test", "build"]
+    command_label: str | None
+    task_id: str | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    exit_status: int | None
+    success: bool
+    commit_sha: str | None
+    git_branch: str | None
+    source: str | None
+    validation: EventValidation
+
+
+class LinkedArtifact(BaseModel):
+    id: UUID
+    passport_id: str
+    language: str
+    content_hash: str
+    authorship_type: str
+    link_basis: Literal["artifact_id", "content_hash_match"]
+    note: str
+
+
+class TimelineEntry(BaseModel):
+    kind: Literal[
+        "session",
+        "commit",
+        "branch",
+        "file_activity",
+        "test",
+        "build",
+        "repository",
+        "other",
+    ]
+    timestamp: datetime
+    event_id: str
+    event_type: EvidenceEventType
+    summary: str
+    relative_path: str | None = None
+    previous_relative_path: str | None = None
+    commit_sha: str | None = None
+    git_branch: str | None = None
+    validation: EventValidation
+
+
+class TimelineValidationSummary(BaseModel):
+    status: Literal["valid", "warning", "invalid", "unverifiable"]
+    total_events: int
+    valid_events: int
+    warning_events: int
+    invalid_events: int
+    unverifiable_events: int
+    issue_counts: dict[str, int] = Field(default_factory=dict)
+    issues: list[ValidationIssue] = Field(default_factory=list)
+
+
+class SessionTimeline(BaseModel):
+    session: DevelopmentSessionRead
+    entries: list[TimelineEntry]
+    commits: list[CommitSummary]
+    file_activity_summary: FileActivitySummary
+    operations: list[OperationSummary]
+    linked_artifacts: list[LinkedArtifact]
+    validation: TimelineValidationSummary
+    integrity: IntegritySummary
+    total_entries: int
     limit: int
     offset: int

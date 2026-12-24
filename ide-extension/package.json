@@ -21,7 +21,10 @@
     "onCommand:codePassport.startSession",
     "onCommand:codePassport.stopSession",
     "onCommand:codePassport.syncEvidence",
-    "onCommand:codePassport.viewActivity"
+    "onCommand:codePassport.viewActivity",
+    "onCommand:codePassport.recordTestRun",
+    "onCommand:codePassport.recordBuildRun",
+    "onCommand:codePassport.refreshTimeline"
   ],
   "contributes": {
     "commands": [
@@ -52,6 +55,18 @@
       {
         "command": "codePassport.refresh",
         "title": "Code Passport: Refresh"
+      },
+      {
+        "command": "codePassport.recordTestRun",
+        "title": "Code Passport: Record Test Run"
+      },
+      {
+        "command": "codePassport.recordBuildRun",
+        "title": "Code Passport: Record Build Run"
+      },
+      {
+        "command": "codePassport.refreshTimeline",
+        "title": "Code Passport: Refresh Evidence Timeline"
       }
     ],
     "viewsContainers": {
@@ -103,6 +118,16 @@
           "type": "boolean",
           "default": false,
           "description": "Reserved opt-in for source-content capture. Disabled by default; this MVP never captures or uploads source content even when enabled."
+        },
+        "codePassport.testCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Optional command used by 'Record Test Run'. Only a sanitized command label and the exit status are recorded; arguments, output, and secrets are never uploaded."
+        },
+        "codePassport.buildCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Optional command used by 'Record Build Run'. Only a sanitized command label and the exit status are recorded; arguments, output, and secrets are never uploaded."
         }
       }
     }

@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Uuid,
     false,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -202,6 +204,14 @@ class DevelopmentSession(Base):
         CheckConstraint(
             "status IN ('active', 'completed')",
             name="ck_development_sessions_status_valid",
+        ),
+        Index(
+            "uq_development_sessions_active_owner_repo",
+            "owner_id",
+            "repository_identifier",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
         ),
     )
 

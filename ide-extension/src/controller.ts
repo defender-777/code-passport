@@ -700,6 +700,13 @@ export class PassportController implements vscode.Disposable {
     if (token) {
       try {
         const api = this.auth.createApiClient();
+        // Flush queued evidence before completing: completed sessions reject evidence.
+        await this.attemptSync(false, false, true);
+        if (this.queue.counts().total > 0) {
+          throw new Error(
+            "Pending evidence could not be synced; session completion will retry after evidence sync",
+          );
+        }
         await api.completeSession(token, session.id, {
           end_commit_sha: endCommitSha,
           ended_at: endedAt,
@@ -786,7 +793,11 @@ export class PassportController implements vscode.Disposable {
     await this.attemptSync(manual, manual);
   }
 
-  private async attemptSync(manual: boolean, showErrors: boolean): Promise<void> {
+  private async attemptSync(
+    manual: boolean,
+    showErrors: boolean,
+    force = false,
+  ): Promise<void> {
     if (this.busySyncing) {
       return;
     }
@@ -854,8 +865,12 @@ export class PassportController implements vscode.Disposable {
     };
 
     try {
-      const result = await this.queue.sync(sender, { ignoreBackoff: manual });
-      await this.tryCompletePending(api, token);
+      const result = await this.queue.sync(sender, {
+        ignoreBackoff: manual || force,
+      });
+      if (result.ok) {
+        await this.tryCompletePending(api, token);
+      }
       this.refreshEvidenceState(false);
       if (result.ok) {
         this.state = {

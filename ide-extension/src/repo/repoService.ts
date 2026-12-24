@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 
@@ -207,7 +207,13 @@ export class FileActivityTracker {
   }
 
   private async hashRelativePath(root: string, relativePath: string): Promise<string | undefined> {
-    return hashFileIfSmall(join(root, relativePath));
+    const resolvedRoot = resolve(root);
+    const candidate = resolve(resolvedRoot, relativePath);
+    const rel = relative(resolvedRoot, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+      return undefined;
+    }
+    return hashFileIfSmall(candidate, { root: resolvedRoot });
   }
 
   async establishBaseline(root: string): Promise<void> {
@@ -216,8 +222,16 @@ export class FileActivityTracker {
 
   async collectChanges(root: string): Promise<FileChange[]> {
     const next = await this.captureSnapshot(root);
+    const resolvedRoot = resolve(root);
     const changes = diffWorkingTreeSnapshots(this.previousSnapshot, next, {
-      fileExists: (relativePath) => existsSync(join(root, relativePath)),
+      fileExists: (relativePath) => {
+        const candidate = resolve(resolvedRoot, relativePath);
+        const rel = relative(resolvedRoot, candidate);
+        if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+          return false;
+        }
+        return existsSync(candidate);
+      },
     });
     this.previousSnapshot = next;
     return changes;

@@ -142,6 +142,6 @@ describe("CodePassportApiClient", () => {
   it("builds clients from a trailing-slash base URL", () => {
     const client = new CodePassportApiClient("http://localhost:8000///");
     expect(client.getBaseUrl()).toBe("http://localhost:8000");
-    expect(trimUrl("http://example.test/").getBaseUrl()).toBe("http://example.test");
+    expect(trimUrl("https://example.test/").getBaseUrl()).toBe("https://example.test");
   });
 });

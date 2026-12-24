@@ -74,7 +74,7 @@ Evidence events carry: `event_id`, `session_id`, repository identifier, `event_t
 
 Run **Code Passport: Connect** (or click **Connect** in the sidebar). You will be asked for:
 
-1. Backend base URL (defaults to `codePassport.apiBaseUrl`, e.g. `http://localhost:8000`)
+1. Backend base URL (defaults to `codePassport.apiBaseUrl`, e.g. `http://localhost:8000`). Remote backends must use `https://`; `http://` is accepted only for `localhost`/loopback addresses, and URLs containing embedded credentials are rejected.
 2. Email and password for your existing Code Passport account
 
 The password is only used for the login request and is never stored. The returned access token is stored in VS Code **SecretStorage** (`codePassport.accessToken`); non-secret session metadata (email, username, base URL, expiry) is stored in VS Code global state. Account registration is done through the backend or the existing frontend; the extension only signs in to existing accounts.

@@ -9,6 +9,7 @@ import {
   SessionList,
   UserInfo,
 } from "./types";
+import { normalizeBackendBaseUrl } from "./url";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -42,7 +43,7 @@ export class CodePassportApiClient {
   private readonly fetchImpl: FetchLike;
 
   constructor(baseUrl: string, fetchImpl: FetchLike = fetch) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.baseUrl = normalizeBackendBaseUrl(baseUrl);
     this.fetchImpl = fetchImpl;
   }
 

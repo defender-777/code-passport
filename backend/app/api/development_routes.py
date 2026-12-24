@@ -105,7 +105,14 @@ def create_development_session(
         started_at=started_at,
     )
     db.add(development_session)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
     db.refresh(development_session)
     return ApiResponse(data=_session_read(db, development_session))
 
@@ -184,7 +191,14 @@ def complete_development_session(
     if payload is not None and payload.end_commit_sha is not None:
         development_session.end_commit_sha = payload.end_commit_sha
     db.add(development_session)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
     db.refresh(development_session)
     return ApiResponse(data=_session_read(db, development_session))
 
@@ -201,6 +215,11 @@ def submit_evidence_events(
     user: CurrentUser,
 ) -> ApiResponse[EvidenceSubmitResult]:
     development_session = _get_owned_session(db, session_id, user)
+    if development_session.status == DevelopmentSessionStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot add evidence to a completed development session",
+        )
     existing_event_ids = set(
         db.scalars(
             select(EvidenceEvent.event_id).where(

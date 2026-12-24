@@ -407,15 +407,15 @@ def test_complete_session_is_idempotent_and_validated(client):
     assert retry.json()["data"]["end_commit_sha"] == "c" * 40
     assert datetime.fromisoformat(retry.json()["data"]["ended_at"]) == ended_at
 
-    # Evidence queued offline can still sync after completion.
+    # Completed sessions reject new evidence; offline queues must sync first.
     event = make_event(session_id)
     late = client.post(
         f"/api/development-sessions/{session_id}/evidence",
         headers=auth(token),
         json={"events": [event]},
     )
-    assert late.status_code == 201
-    assert late.json()["data"]["accepted"] == 1
+    assert late.status_code == 409
+    assert "completed" in late.json()["error"]["message"].lower()
 
 
 def test_list_filters_by_status_and_paginates(client):
@@ -542,3 +542,138 @@ def test_session_storage_never_contains_source_fields(client):
         assert "source_code" not in columns
         assert "content" not in columns
         assert stored.content_sha256 is not None
+
+
+def test_evidence_valid_before_completion_and_rejected_after(client):
+    token = make_user(client)
+    created = create_session(client, token)
+    session_id = created["id"]
+
+    event = make_event(session_id, event_id="before-completion")
+    accepted = client.post(
+        f"/api/development-sessions/{session_id}/evidence",
+        headers=auth(token),
+        json={"events": [event]},
+    )
+    assert accepted.status_code == 201
+    assert accepted.json()["data"]["accepted"] == 1
+
+    completed = client.post(
+        f"/api/development-sessions/{session_id}/complete", headers=auth(token)
+    )
+    assert completed.status_code == 200
+
+    rejected = client.post(
+        f"/api/development-sessions/{session_id}/evidence",
+        headers=auth(token),
+        json={"events": [make_event(session_id), make_event(session_id)]},
+    )
+    assert rejected.status_code == 409
+    assert "completed" in rejected.json()["error"]["message"].lower()
+
+    activity = client.get(
+        f"/api/development-sessions/{session_id}/activity", headers=auth(token)
+    )
+    assert activity.status_code == 200
+    assert activity.json()["data"]["total_events"] == 1
+
+
+def test_active_session_partial_unique_constraint_at_database_level(client):
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import DevelopmentSession
+
+    token = make_user(client)
+    created = create_session(client, token)
+    session_factory = client.app.state.test_session
+    db = session_factory()
+    try:
+        existing = db.get(DevelopmentSession, uuid.UUID(created["id"]))
+        assert existing is not None
+        duplicate = DevelopmentSession(
+            owner_id=existing.owner_id,
+            repository_identifier=existing.repository_identifier,
+            status="active",
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(duplicate)
+        try:
+            db.commit()
+            raise AssertionError("duplicate active session insert should fail")
+        except IntegrityError:
+            db.rollback()
+
+        existing.status = "completed"
+        existing.ended_at = datetime.now(timezone.utc)
+        db.commit()
+        replacement = DevelopmentSession(
+            owner_id=existing.owner_id,
+            repository_identifier=existing.repository_identifier,
+            status="active",
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(replacement)
+        db.commit()
+        assert replacement.id is not None
+    finally:
+        db.close()
+
+
+def test_concurrent_active_session_creation_allows_only_one(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
+
+    from app.db import Base, get_db
+    from app.main import create_app
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'concurrency.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=NullPool,
+    )
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    Base.metadata.create_all(engine)
+
+    def override_get_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    application = create_app()
+    application.dependency_overrides[get_db] = override_get_db
+    with TestClient(application) as setup_client:
+        token = make_user(setup_client)
+
+    def create_in_thread() -> int:
+        with TestClient(application) as thread_client:
+            response = thread_client.post(
+                "/api/development-sessions",
+                headers=auth(token),
+                json={
+                    "repository_identifier": "acme/concurrent",
+                    "repository_name": "concurrent",
+                    "git_branch": "main",
+                    "start_commit_sha": "a" * 40,
+                },
+            )
+            return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda _: create_in_thread(), range(2)))
+    assert sorted(statuses) == [201, 409]
+
+    with TestClient(application) as check_client:
+        listed = check_client.get(
+            "/api/development-sessions",
+            headers=auth(token),
+            params={"status": "active"},
+        )
+        assert listed.status_code == 200
+        assert listed.json()["data"]["total"] == 1
+    engine.dispose()

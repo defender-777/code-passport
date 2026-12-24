@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 
+import { generateNonce } from "../core/nonce";
 import { EvidenceEventRecord, PassportState, SessionActivity } from "../core/types";
 
 function escapeHtml(value: string): string {
@@ -44,7 +45,7 @@ function eventsTable(events: EvidenceEventRecord[]): string {
   </table>`;
 }
 
-function renderActivityHtml(
+export function renderActivityHtml(
   state: PassportState,
   remoteActivity: SessionActivity | null,
   loadingMessage: string | null,
@@ -212,7 +213,7 @@ export class ActivityPanel implements vscode.Disposable {
     if (!this.panel) {
       return;
     }
-    const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const nonce = generateNonce();
     this.panel.webview.html = renderActivityHtml(
       this.deps.getState(),
       this.latestRemote,

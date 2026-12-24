@@ -3,6 +3,7 @@ import * as vscode from "vscode";
 import { readConfig } from "../config";
 import { ApiError, CodePassportApiClient } from "../core/apiClient";
 import { ConnectionState } from "../core/types";
+import { normalizeBackendBaseUrl, validateBackendBaseUrl } from "../core/url";
 import { Logger } from "../logging/output";
 
 interface AuthMeta {
@@ -130,18 +131,20 @@ export class AuthService implements vscode.Disposable {
       prompt: "Base URL of your Code Passport backend",
       value: config.apiBaseUrl,
       ignoreFocusOut: true,
-      validateInput: (value) => {
-        const trimmed = value.trim();
-        if (!/^https?:\/\/[^\s/]+/i.test(trimmed)) {
-          return "Enter an http:// or https:// URL";
-        }
-        return undefined;
-      },
+      validateInput: (value) => validateBackendBaseUrl(value),
     });
     if (baseUrlInput === undefined) {
       return false;
     }
-    const baseUrl = baseUrlInput.trim().replace(/\/+$/, "");
+    let baseUrl: string;
+    try {
+      baseUrl = normalizeBackendBaseUrl(baseUrlInput);
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `Code Passport: ${error instanceof Error ? error.message : "Invalid backend URL"}`,
+      );
+      return false;
+    }
 
     const emailInput = await vscode.window.showInputBox({
       title: "Code Passport: Connect (2/3)",

@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 
+import { generateNonce } from "../core/nonce";
 import { PassportState } from "../core/types";
 
 function escapeHtml(value: string): string {
@@ -233,7 +234,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     if (!this.view) {
       return;
     }
-    const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const nonce = generateNonce();
     this.view.webview.html = renderSidebarHtml(this.state, nonce);
   }
 }

@@ -54,7 +54,7 @@ function VerificationContent() {
     <main className="mx-auto max-w-[1440px] px-5 py-10 sm:px-8 lg:px-12">
       <header className="mb-8 flex flex-wrap items-end justify-between gap-4">
         <div><p className="mb-3 text-xs font-bold uppercase tracking-[.22em] text-cyan-200">Phase 4 · Verification</p><h1 className="text-4xl text-white sm:text-5xl">Session verification</h1><p className="mt-4 max-w-3xl leading-7 text-slate-300">Inspect evidence-chain integrity, validation findings, and commit-to-file activity correlation for your development sessions.</p></div>
-        <button className="btn btn-secondary" disabled={loadingSessions} onClick={() => { void loadSessions(); }} type="button><RefreshCw aria-hidden="true" className="h-4 w-4" />Refresh sessions</button>
+        <button className="btn btn-secondary" disabled={loadingSessions} onClick={() => { void loadSessions(); }} type="button"><RefreshCw aria-hidden="true" className="h-4 w-4" />Refresh sessions</button>
       </header>
 
       {error && <div className="mb-6 flex gap-3 rounded-xl border border-rose-300/25 bg-rose-300/[.05] p-4 text-sm text-rose-100" role="alert"><AlertCircle aria-hidden="true" className="h-5 w-5 shrink-0" />{error}</div>}

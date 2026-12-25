@@ -23,6 +23,7 @@ export interface ApiArtifact {
   prompt_hash: string | null;
   content_hash: string;
   risk_class: RiskClass;
+  source_origin: "server_generated" | "user_submitted";
   approval_status: ApprovalStatus;
   created_at: string;
 }
@@ -34,6 +35,7 @@ export interface ApiPassport {
     id: string;
     predicate_type: string;
     rekor_log_index: number | null;
+    rekor_verified: boolean;
     created_at: string;
   }>;
 }
@@ -185,6 +187,21 @@ export async function getArtifact(artifactId: string): Promise<ApiArtifact> {
 
 export async function getPassport(passportId: string): Promise<ApiPassport> {
   return request(`/api/passports/${encodeURIComponent(passportId)}`);
+}
+
+export async function attestArtifact(artifactId: string): Promise<ApiPassport["attestations"][number]> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}/attest`, { method: "POST" });
+}
+
+export interface RekorVerificationResult {
+  valid: boolean;
+  log_index?: number | null;
+  uuid?: string | null;
+  error?: string | null;
+}
+
+export async function verifyRekorEvidence(passportId: string): Promise<RekorVerificationResult> {
+  return request(`/api/passports/${encodeURIComponent(passportId)}/rekor/verify`);
 }
 
 export interface GeneratedCodeResult {

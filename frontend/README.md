@@ -64,3 +64,15 @@ npm audit
 ```
 
 The repository currently has no dedicated frontend unit/browser-test runner. Manually verify registration, login/logout, reload/session expiry, protected routes, authenticated API calls, owner isolation, generation/import, source-change hash invalidation, reviewer queue decisions, audit display, and narrow/mobile layouts against a test backend.
+
+
+## Code Passport workspace lifecycle
+
+The workspace supports two server-recorded intake paths:
+
+- **Generate with server**: the backend calls the configured OpenRouter provider and stores a generation record with server-computed prompt and output SHA-256 digests and provider-reported model metadata.
+- **Submit existing source**: the user supplies source code; the artifact is marked `user_submitted`.
+
+The `source_origin` field is an intake-path record, not proof of human or AI authorship. Authorship remains `INCONCLUSIVE` unless independent origin evidence is available. Both paths require independent reviewer approval before an attestation can be created.
+
+After approval, the artifact owner can create a DSSE/in-toto attestation from the workspace. If Rekor publication is configured, the workspace can request a fresh inclusion-proof verification against the backend's configured Rekor trust anchor. A signed local attestation and a verified transparency-log inclusion proof are displayed as separate states.

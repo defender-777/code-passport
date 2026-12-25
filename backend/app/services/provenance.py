@@ -100,6 +100,12 @@ class Ed25519RekorProvenanceService:
                 artifact_metadata={
                     "language": artifact.language,
                     "artifact_id": str(artifact.id),
+                    # Intake origin is server-derived. It does not assert authorship.
+                    "source_origin": (
+                        "server_generated"
+                        if artifact.generation_record_id is not None
+                        else "user_submitted"
+                    ),
                 },
             )
             if not signed.get("ok"):

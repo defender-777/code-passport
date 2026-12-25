@@ -53,6 +53,7 @@ class ArtifactRead(BaseModel):
     id: UUID
     passport_id: str
     owner_id: UUID | None
+    generation_record_id: UUID | None
     source_code: str
     language: str
     authorship_type: AuthorshipType
@@ -61,6 +62,15 @@ class ArtifactRead(BaseModel):
     prompt_hash: str | None
     content_hash: str
     risk_class: RiskClass
+
+    @computed_field
+    @property
+    def source_origin(self) -> Literal["server_generated", "user_submitted"]:
+        # This records the intake path, not proof of human or AI authorship.
+        if self.generation_record_id is not None:
+            return "server_generated"
+        return "user_submitted"
+
     approval_status: ArtifactApprovalStatus
     created_at: datetime
 

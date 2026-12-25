@@ -20,12 +20,16 @@ depends_on = None
 def upgrade() -> None:
     # Preflight: fail loudly BEFORE altering the table if legacy data already
     # violates the constraint, instead of aborting mid-migration.
-    duplicates = op.get_bind().execute(
-        sa.text(
-            "SELECT artifact_id, COUNT(*) FROM attestations "
-            "GROUP BY artifact_id HAVING COUNT(*) > 1"
+    duplicates = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT artifact_id, COUNT(*) FROM attestations "
+                "GROUP BY artifact_id HAVING COUNT(*) > 1"
+            )
         )
-    ).fetchall()
+        .fetchall()
+    )
     if duplicates:
         listing = ", ".join(f"{row[0]} ({row[1]} rows)" for row in duplicates)
         raise RuntimeError(
@@ -35,9 +39,7 @@ def upgrade() -> None:
             "re-running the upgrade."
         )
     with op.batch_alter_table("attestations", recreate="always") as batch:
-        batch.create_unique_constraint(
-            "uq_attestations_artifact_id", ["artifact_id"]
-        )
+        batch.create_unique_constraint("uq_attestations_artifact_id", ["artifact_id"])
 
 
 def downgrade() -> None:

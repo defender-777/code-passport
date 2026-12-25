@@ -72,9 +72,7 @@ def ensure_pending_review(artifact: CodeArtifact) -> None:
         )
 
 
-def authorize_attestation(
-    db: Session, artifact: CodeArtifact, requester: User
-) -> None:
+def authorize_attestation(db: Session, artifact: CodeArtifact, requester: User) -> None:
     """Gate every attestation issuance path.
 
     Independently revalidates the persisted review decision for the exact

@@ -224,9 +224,12 @@ def test_client_supplied_fields_cannot_impersonate_or_approve(client):
 
     # A non-reviewer submitting a real reviewer's ID is still unauthorized.
     assistant = create_account(client, "assistant@example.com", "assistant")
-    assert approve(
-        client, assistant, artifact["id"], {"reviewer_id": reviewer_id}
-    ).status_code == 403
+    assert (
+        approve(
+            client, assistant, artifact["id"], {"reviewer_id": reviewer_id}
+        ).status_code
+        == 403
+    )
 
     # Attestation stays blocked without a persisted independent decision.
     assert attest(client, owner, artifact["id"]).status_code == 409
@@ -398,7 +401,12 @@ def test_client_approved_true_does_not_bypass_the_gate(client):
     artifact = create_artifact(client, owner)
     # The attest endpoint accepts no approval fields; sending them changes nothing.
     assert (
-        attest(client, owner, artifact["id"], {"approved": True, "reviewer_id": str(uuid4())}).status_code
+        attest(
+            client,
+            owner,
+            artifact["id"],
+            {"approved": True, "reviewer_id": str(uuid4())},
+        ).status_code
         == 409
     )
     with client.app.state.test_session() as db:
@@ -416,7 +424,10 @@ def test_stale_approval_request_cannot_overwrite_a_newer_decision(client):
         client, "reviewer@example.com", "reviewer", role="reviewer"
     )
     artifact = create_artifact(client, owner)
-    assert reject(client, reviewer_token, artifact["id"], {"reason": "later"}).status_code == 200
+    assert (
+        reject(client, reviewer_token, artifact["id"], {"reason": "later"}).status_code
+        == 200
+    )
     # A replayed earlier approval request must not flip the persisted decision.
     assert approve(client, reviewer_token, artifact["id"]).status_code == 409
     rows = audit_rows(client)

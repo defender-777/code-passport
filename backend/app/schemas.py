@@ -61,6 +61,13 @@ class ArtifactRead(BaseModel):
     prompt_hash: str | None
     content_hash: str
     risk_class: RiskClass
+    source_origin: Literal["server_generated", "user_submitted"]
+
+    @computed_field
+    @property
+    def source_origin(self) -> Literal["server_generated", "user_submitted"]:
+        # This records the intake path, not proof of human or AI authorship.
+        return "server_generated" if self.generation_record_id is not None else "user_submitted"
     approval_status: ArtifactApprovalStatus
     created_at: datetime
 

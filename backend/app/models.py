@@ -138,6 +138,9 @@ class CodeArtifact(Base):
 
 class Attestation(Base):
     __tablename__ = "attestations"
+    __table_args__ = (
+        UniqueConstraint("artifact_id", name="uq_attestations_artifact_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     artifact_id: Mapped[uuid.UUID] = mapped_column(

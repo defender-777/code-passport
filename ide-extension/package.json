@@ -119,6 +119,11 @@
           "default": false,
           "description": "Reserved opt-in for source-content capture. Disabled by default; this MVP never captures or uploads source content even when enabled."
         },
+        "codePassport.e2eTestMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enables the test-only credential provider used by automated Extension Host tests. Never enable in production; it does not bypass backend authorization."
+        },
         "codePassport.testCommand": {
           "type": "string",
           "default": "",

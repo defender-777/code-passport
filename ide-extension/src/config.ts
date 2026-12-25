@@ -6,6 +6,7 @@ export interface ExtensionConfig {
   syncIntervalSeconds: number;
   hashFileContents: boolean;
   captureSourceContent: boolean;
+  e2eTestMode: boolean;
   testCommand: string;
   buildCommand: string;
 }
@@ -29,6 +30,7 @@ export function readConfig(): ExtensionConfig {
     syncIntervalSeconds,
     hashFileContents: config.get<boolean>("hashFileContents", true),
     captureSourceContent: config.get<boolean>("captureSourceContent", false),
+    e2eTestMode: config.get<boolean>("e2eTestMode", false),
     testCommand: (config.get<string>("testCommand", "") ?? "").trim(),
     buildCommand: (config.get<string>("buildCommand", "") ?? "").trim(),
   };

@@ -10,11 +10,11 @@ function registerCommand(
   context: vscode.ExtensionContext,
   logger: Logger,
   command: string,
-  action: () => Promise<void> | void,
+  action: (...args: unknown[]) => Promise<unknown> | unknown,
 ): void {
-  const disposable = vscode.commands.registerCommand(command, async () => {
+  const disposable = vscode.commands.registerCommand(command, async (...args: unknown[]) => {
     try {
-      await action();
+      await action(...args);
     } catch (error) {
       logger.error(`Command ${command} failed`, error);
       void vscode.window.showErrorMessage(
@@ -56,6 +56,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   registerCommand(context, logger, "codePassport.connect", () =>
     controller.connect(),
+  );
+  registerCommand(context, logger, "codePassport.connectWithTestCredentials", (...args: unknown[]) =>
+    controller.connectWithTestCredentials(args[0]),
   );
   registerCommand(context, logger, "codePassport.disconnect", () =>
     controller.disconnect(),

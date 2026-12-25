@@ -465,6 +465,25 @@ export class PassportController implements vscode.Disposable {
     }
   }
 
+  async connectWithTestCredentials(credentials: unknown): Promise<boolean> {
+    if (
+      !credentials ||
+      typeof credentials !== "object" ||
+      typeof (credentials as { baseUrl?: unknown }).baseUrl !== "string" ||
+      typeof (credentials as { email?: unknown }).email !== "string" ||
+      typeof (credentials as { password?: unknown }).password !== "string"
+    ) {
+      throw new Error("Disposable runtime-provided test credentials are required");
+    }
+    const test = credentials as { baseUrl: string; email: string; password: string };
+    const connected = await this.auth.connectWithTestCredentials(test);
+    if (connected) {
+      await this.refreshRepository();
+      await this.refreshTimeline();
+    }
+    return connected;
+  }
+
   async connect(): Promise<void> {
     const connected = await this.auth.connect();
     if (connected) {

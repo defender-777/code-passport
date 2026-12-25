@@ -236,7 +236,7 @@ def test_approved_artifact_can_be_attested_and_retrieved(client):
     )
 
     class FakeProvenanceService:
-        async def create_attestation(self, artifact):
+        async def create_attestation(self, artifact, git_evidence=None):
             return AttestationResult(
                 predicate_type="https://in-toto.io/Statement/v1",
                 statement={"subject": [{"name": str(artifact.id)}]},
@@ -397,7 +397,7 @@ def test_bundle_export_and_offline_verification_after_approved_attestation(clien
     pair = generate_keypair()
 
     class SignedProvenanceService:
-        async def create_attestation(self, artifact):
+        async def create_attestation(self, artifact, git_evidence=None):
             statement = build_statement(
                 artifact_name=artifact.passport_id,
                 content_hash=artifact.content_hash,

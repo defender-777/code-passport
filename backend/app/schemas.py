@@ -106,6 +106,34 @@ class ApprovalAuditRead(BaseModel):
     created_at: datetime
 
 
+class GitEvidencePayload(BaseModel):
+    """Raw Git object evidence submitted for independent server-side verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository_identifier: str = Field(min_length=1, max_length=255)
+    file_path: str = Field(min_length=1, max_length=1024)
+    commit_sha: str = Field(pattern=r"^[a-f0-9]{40}([a-f0-9]{24})?$")
+    blob_sha: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}([a-f0-9]{24})?$")
+    committed: bool = True
+    commit_object: str | None = Field(
+        default=None, description="base64 zlib-compressed commit object"
+    )
+    tree_objects: dict[str, str] | None = Field(
+        default=None, description="oid -> base64 zlib-compressed tree objects"
+    )
+    blob_object: str | None = Field(
+        default=None, description="base64 zlib-compressed blob object"
+    )
+    repository_config: str | None = Field(default=None, max_length=65536)
+
+
+class AttestationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    git_evidence: GitEvidencePayload | None = None
+
+
 class AttestationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

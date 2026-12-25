@@ -123,6 +123,25 @@ def verify_offline_passport(
             "error": "trusted Rekor checkpoint key not supplied",
         }
 
+    # Git binding evidence is part of the signed statement, so any tampering
+    # with repository, commit, path, blob or digest already invalidates the
+    # DSSE signature above. Offline verification additionally checks internal
+    # consistency and keeps the three claims separate.
+    git_binding = None
+    git_binding_verified = None
+    try:
+        metadata = ((statement.get("predicate") or {}).get("artifactMetadata")) or {}
+        candidate = metadata.get("git_binding")
+        if isinstance(candidate, dict):
+            git_binding = candidate
+            if candidate.get("status") == "verified_commit_binding":
+                digest = candidate.get("artifact_digest")
+                git_binding_verified = digest == expected_hash
+            else:
+                git_binding_verified = False
+    except (AttributeError, TypeError):
+        git_binding_verified = None
+
     valid = content_hash_valid is not False and rekor_valid is not False
     return {
         "valid": valid,
@@ -130,6 +149,8 @@ def verify_offline_passport(
         "content_hash_valid": content_hash_valid,
         "rekor_inclusion_valid": rekor_valid,
         "rekor_verification": rekor_result,
+        "git_binding_status": (git_binding or {}).get("status"),
+        "git_binding_verified": git_binding_verified,
         "content_hash": expected_hash,
         "actual_content_hash": actual_hash,
         "artifact_name": subject["name"],

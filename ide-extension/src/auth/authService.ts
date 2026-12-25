@@ -13,6 +13,12 @@ interface AuthMeta {
   expiresAt: number;
 }
 
+export interface TestCredentials {
+  baseUrl: string;
+  email: string;
+  password: string;
+}
+
 const TOKEN_SECRET_KEY = "codePassport.accessToken";
 const AUTH_META_KEY = "codePassport.authMeta.v1";
 
@@ -224,6 +230,50 @@ export class AuthService implements vscode.Disposable {
       }
       return false;
     }
+  }
+
+  /**
+   * Test-only authentication seam for automated Extension Host tests.
+   *
+   * Requires the explicit ``codePassport.e2eTestMode`` flag, accepts only
+   * disposable runtime-provided credentials (never hardcoded), and stores the
+   * resulting token through SecretStorage exactly like the production flow.
+   * Tokens are never logged. Production mode is unchanged.
+   */
+  async connectWithTestCredentials(credentials: TestCredentials): Promise<boolean> {
+    if (!readConfig().e2eTestMode) {
+      throw new Error(
+        "Test authentication requires the codePassport.e2eTestMode flag",
+      );
+    }
+    const baseUrl = normalizeBackendBaseUrl(credentials.baseUrl);
+    const api = this.createApiClient(baseUrl);
+    const login = await api.login(credentials.email, credentials.password);
+    let username = credentials.email.split("@")[0];
+    try {
+      const me = await api.getCurrentUser(login.access_token);
+      username = me.username;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        throw error;
+      }
+    }
+    const meta: AuthMeta = {
+      email: credentials.email,
+      username,
+      baseUrl,
+      expiresAt: Date.now() + login.expires_in * 1000,
+    };
+    await this.context.secrets.store(TOKEN_SECRET_KEY, login.access_token);
+    await this.writeMeta(meta);
+    this.connection = {
+      status: "connected",
+      email: credentials.email,
+      username,
+      baseUrl,
+    };
+    this.onDidChange();
+    return true;
   }
 
   async disconnect(): Promise<void> {

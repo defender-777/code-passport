@@ -295,7 +295,10 @@ def test_real_ed25519_signer_attests_approved_inconclusive_artifact(
     statement = attestation["statement"]
     assert statement["predicate"]["authorship"]["type"] == "INCONCLUSIVE"
     assert statement["predicate"]["authorship"]["declared"] is False
-    assert statement["predicate"]["artifactMetadata"]["source_origin"] == "user_submitted"
+    assert (
+        statement["predicate"]["artifactMetadata"]["source_origin"]
+        == "user_submitted"
+    )
     assert statement["predicate"]["risk"]["level"] == "MEDIUM"
     assert statement["predicate"]["approval"]["required"] is True
     assert statement["predicate"]["approval"]["approved"] is True

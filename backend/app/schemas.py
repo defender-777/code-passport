@@ -61,8 +61,6 @@ class ArtifactRead(BaseModel):
     prompt_hash: str | None
     content_hash: str
     risk_class: RiskClass
-    source_origin: Literal["server_generated", "user_submitted"]
-
     @computed_field
     @property
     def source_origin(self) -> Literal["server_generated", "user_submitted"]:

@@ -73,6 +73,7 @@ def test_artifact_creation_uses_server_hash_and_inconclusive_pending_defaults(cl
     assert artifact["content_hash"] == hashlib.sha256(source.encode()).hexdigest()
     assert artifact["prompt_hash"] is None
     assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["source_origin"] == "user_submitted"
     assert artifact["human_author"] is None
     assert artifact["ai_model"] is None
     assert artifact["risk_class"] == "medium"
@@ -201,6 +202,7 @@ def test_generated_code_hashes_are_server_owned_and_generation_is_single_use(cli
         headers=auth(owner_token),
     ).json()["data"]
     assert artifact["authorship_type"] == "inconclusive"
+    assert artifact["source_origin"] == "server_generated"
     assert artifact["approval_status"] == "pending"
     assert artifact["ai_model"] == "openai/gpt-4o-mini"
     assert artifact["prompt_hash"] == expected_prompt_hash

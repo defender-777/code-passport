@@ -194,8 +194,7 @@ export async function attestArtifact(artifactId: string): Promise<ApiPassport["a
 }
 
 export interface RekorVerificationResult {
-  ok: boolean;
-  verified: boolean;
+  valid: boolean;
   log_index?: number | null;
   uuid?: string | null;
   error?: string | null;

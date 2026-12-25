@@ -6,7 +6,7 @@ import { AlertCircle, ArrowRight, Copy, Fingerprint, ShieldCheck, Zap } from "lu
 import Navigation from "@/components/Navigation";
 import AuthGuard from "@/components/AuthGuard";
 import { useAuth } from "@/components/AuthProvider";
-import { analyzeProvenance, createArtifact, generateCode, getPassport, type ApiPassport, type GeneratedCodeResult, type ProvenanceAnalysis } from "@/lib/api";
+import { analyzeProvenance, attestArtifact, createArtifact, generateCode, getPassport, verifyRekorEvidence, type ApiPassport, type GeneratedCodeResult, type ProvenanceAnalysis, type RekorVerificationResult } from "@/lib/api";
 
 const LANGUAGES = ["python", "javascript", "typescript", "java", "c", "cpp", "sql", "go", "rust", "text"];
 type Stage = "create" | "evidence" | "passport";
@@ -35,6 +35,7 @@ function WorkspaceContent() {
   const [analysis, setAnalysis] = useState<AnalysisSnapshot | null>(null);
   const [generation, setGeneration] = useState<GeneratedCodeResult | null>(null);
   const [passport, setPassport] = useState<ApiPassport | null>(null);
+  const [rekorVerification, setRekorVerification] = useState<RekorVerificationResult | null>(null);
 
   useEffect(() => {
     setStage("create");
@@ -48,6 +49,7 @@ function WorkspaceContent() {
     setAnalysis(null);
     setGeneration(null);
     setPassport(null);
+    setRekorVerification(null);
   }, [session?.id]);
 
   const updateSource = (value: string): void => {
@@ -55,6 +57,7 @@ function WorkspaceContent() {
     setAnalysis(null);
     setGeneration(null);
     setPassport(null);
+    setRekorVerification(null);
     setStage("create");
     setNotice(null);
   };
@@ -109,9 +112,40 @@ function WorkspaceContent() {
       const created = await createArtifact({ source_code: code, language, generation_id: generation?.generation_id });
       const record = await getPassport(created.passport_id);
       setPassport(record);
+      setRekorVerification(null);
       setStage("passport");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to create this artifact.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signPassport = async (): Promise<void> => {
+    if (!passport || passport.artifact.approval_status !== "approved") return;
+    setError(null);
+    setBusy(true);
+    try {
+      await attestArtifact(passport.artifact.id);
+      const refreshed = await getPassport(passport.passport_id);
+      setPassport(refreshed);
+      setNotice("A signed attestation was created. Check Rekor status separately; a local signature does not imply transparency-log inclusion.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to sign this passport.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checkRekor = async (): Promise<void> => {
+    if (!passport) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const result = await verifyRekorEvidence(passport.passport_id);
+      setRekorVerification(result);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to verify Rekor evidence.");
     } finally {
       setBusy(false);
     }
@@ -155,7 +189,11 @@ function WorkspaceContent() {
         </div>
       </section>}
 
-      {stage === "passport" && passport && <section className="grid gap-6 lg:grid-cols-2"><article className="card border-cyan-300/20 p-8"><div className="mb-8 flex items-center gap-3"><Fingerprint aria-hidden="true" className="h-8 w-8 text-cyan-200" /><h2 className="text-2xl text-white">Artifact record</h2></div><dl className="space-y-5 text-sm"><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Passport ID</dt><dd className="break-all font-mono text-cyan-100">{passport.passport_id}</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Attribution</dt><dd className="font-semibold text-amber-100">INCONCLUSIVE</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Review status</dt><dd className="capitalize text-white">{passport.artifact.approval_status.replace(/_/g, " ")}</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Content SHA-256</dt><dd className="break-all font-mono text-xs text-slate-200">{passport.artifact.content_hash}</dd></div>{passport.artifact.prompt_hash && <div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Server-recorded prompt SHA-256</dt><dd className="break-all font-mono text-xs text-slate-200">{passport.artifact.prompt_hash}</dd></div>}<div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Provider-reported model</dt><dd className="text-slate-200">{passport.artifact.ai_model ?? "Not recorded"} (not authorship verification)</dd></div></dl></article><div className="space-y-4"><article className="card"><h2 className="mb-4 text-lg text-white">Record state</h2><ul className="space-y-3 text-sm text-slate-200"><li>Artifact persisted: <span className="text-emerald-200">Yes</span></li><li>Content digest: <span className="text-emerald-200">Server returned</span></li><li>Attribution: <span className="text-amber-100">Inconclusive</span></li><li>Attestations: {passport.attestations.length ? "Present; inspect separately" : "None"}</li></ul></article><article className="card border-amber-200/15"><h2 className="mb-2 font-semibold text-amber-100">No authorship verification</h2><p className="text-sm leading-6 text-slate-300">A saved artifact record and digest do not establish authorship or a trusted signature. Client-provided author, model, and prompt values are not used as provenance evidence.</p></article><Link className="block text-sm font-semibold text-cyan-100 hover:text-white" href="/dashboard">Return to dashboard</Link><button className="btn btn-secondary w-full" onClick={() => { setStage("create"); setCode(""); setPrompt(""); setAnalysis(null); setGeneration(null); setPassport(null); setNotice(null); }} type="button">Create another artifact</button></div></section>}
+      {stage === "passport" && passport && <section className="grid gap-6 lg:grid-cols-2"><article className="card border-cyan-300/20 p-8"><div className="mb-8 flex items-center gap-3"><Fingerprint aria-hidden="true" className="h-8 w-8 text-cyan-200" /><h2 className="text-2xl text-white">Artifact record</h2></div><dl className="space-y-5 text-sm"><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Passport ID</dt><dd className="break-all font-mono text-cyan-100">{passport.passport_id}</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Authorship assessment</dt><dd className="font-semibold text-amber-100">INCONCLUSIVE</dd><dd className="mt-1 text-xs text-slate-400">Intake path: {passport.artifact.source_origin === "server_generated" ? "Server-generated (provider-reported)" : "User-submitted code"} · not proof of authorship</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Review status</dt><dd className="capitalize text-white">{passport.artifact.approval_status.replace(/_/g, " ")}</dd></div><div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Content SHA-256</dt><dd className="break-all font-mono text-xs text-slate-200">{passport.artifact.content_hash}</dd></div>{passport.artifact.prompt_hash && <div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Server-recorded prompt SHA-256</dt><dd className="break-all font-mono text-xs text-slate-200">{passport.artifact.prompt_hash}</dd></div>}<div><dt className="mb-1 text-xs uppercase tracking-wider text-slate-300">Provider-reported model</dt><dd className="text-slate-200">{passport.artifact.ai_model ?? "Not recorded"} (not authorship verification)</dd></div></dl></article><div className="space-y-4"><article className="card"><h2 className="mb-4 text-lg text-white">Record state</h2><ul className="space-y-3 text-sm text-slate-200"><li>Artifact persisted: <span className="text-emerald-200">Yes</span></li><li>Content digest: <span className="text-emerald-200">Server returned</span></li><li>Attribution: <span className="text-amber-100">Inconclusive</span></li><li>Signed attestation: {passport.attestations.length ? "Present" : "Not yet signed"}</li><li>Rekor inclusion verified: {passport.attestations[0]?.rekor_log_index != null ? (passport.attestations[0] as ApiPassport["attestations"][number] & { rekor_verified?: boolean }).rekor_verified ? "Yes" : "Not verified" : "No entry recorded"}</li></ul>
+          {passport.artifact.approval_status === "approved" && passport.attestations.length === 0 && <button className="btn btn-primary mt-5 w-full disabled:opacity-50" disabled={busy} onClick={() => { void signPassport(); }} type="button">{busy ? "Signing…" : "Create cryptographic attestation"}</button>}
+          {passport.attestations.length > 0 && passport.attestations[0].rekor_log_index != null && <button className="btn btn-secondary mt-3 w-full disabled:opacity-50" disabled={busy} onClick={() => { void checkRekor(); }} type="button">{busy ? "Verifying…" : "Verify Rekor inclusion"}</button>}
+          {rekorVerification && <p className={`mt-3 text-sm ${rekorVerification.verified ? "text-emerald-200" : "text-amber-100"}`}>{rekorVerification.verified ? "Rekor inclusion proof verified against the configured trust anchor." : rekorVerification.error ?? "Rekor inclusion could not be verified."}</p>}
+        </article><article className="card border-amber-200/15"><h2 className="mb-2 font-semibold text-amber-100">No authorship verification</h2><p className="text-sm leading-6 text-slate-300">A saved artifact record and digest do not establish authorship or a trusted signature. Client-provided author, model, and prompt values are not used as provenance evidence.</p></article><Link className="block text-sm font-semibold text-cyan-100 hover:text-white" href="/dashboard">Return to dashboard</Link><button className="btn btn-secondary w-full" onClick={() => { setStage("create"); setCode(""); setPrompt(""); setAnalysis(null); setGeneration(null); setPassport(null); setNotice(null); }} type="button">Create another artifact</button></div></section>}
     </div>
   </>;
 }

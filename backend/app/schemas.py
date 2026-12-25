@@ -67,7 +67,9 @@ class ArtifactRead(BaseModel):
     @property
     def source_origin(self) -> Literal["server_generated", "user_submitted"]:
         # This records the intake path, not proof of human or AI authorship.
-        return "server_generated" if self.generation_record_id is not None else "user_submitted"
+        if self.generation_record_id is not None:
+            return "server_generated"
+        return "user_submitted"
 
     approval_status: ArtifactApprovalStatus
     created_at: datetime

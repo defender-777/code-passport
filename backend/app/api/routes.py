@@ -40,14 +40,6 @@ from app.schemas import (
 )
 from app.services.attribution import analyze_provenance
 from app.security import get_current_user, require_roles
-from app.services.review_authorization import (
-    ReviewAuthorizationError,
-    authorize_attestation,
-    authorize_review_decision,
-    can_read_artifact,
-    ensure_pending_review,
-    load_artifact_for_review,
-)
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from crypto.offline import verify_offline_passport
@@ -59,6 +51,10 @@ router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 Reviewer = Annotated[User, Depends(require_roles("reviewer", "admin"))]
+
+
+def _can_read_artifact(artifact: CodeArtifact, user: User) -> bool:
+    return user.role in {"reviewer", "admin"} or artifact.owner_id == user.id
 
 
 @router.post(
@@ -184,7 +180,7 @@ def get_artifact(
     artifact_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ArtifactRead]:
     artifact = db.get(CodeArtifact, artifact_id)
-    if artifact is None or not can_read_artifact(artifact, user):
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
         )
@@ -252,21 +248,37 @@ async def attest_artifact(
         select(CodeArtifact)
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.id == artifact_id)
-        # Row-level lock: hold the artifact row from the authorization check
-        # until the attestation commit, so a concurrent approval change or
-        # rejection cannot invalidate the decision (TOCTOU guard).
-        .with_for_update()
     )
-    if artifact is None or not can_read_artifact(artifact, user):
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
         )
-    try:
-        # Centralized gate: revalidates the persisted review record for THIS
-        # artifact; client-supplied approval fields can never satisfy it.
-        authorize_attestation(db, artifact, user)
-    except ReviewAuthorizationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    if artifact.approval_status != ArtifactApprovalStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Artifact must be approved before it can be attested",
+        )
+    approval = db.scalar(
+        select(ApprovalAuditLog)
+        .where(
+            ApprovalAuditLog.artifact_id == artifact.id,
+            ApprovalAuditLog.decision == ArtifactApprovalStatus.APPROVED.value,
+        )
+        .order_by(ApprovalAuditLog.created_at.desc())
+    )
+    approver = db.get(User, approval.reviewer_id) if approval is not None else None
+    if (
+        artifact.owner_id is None
+        or approval is None
+        or approval.reviewer_id == artifact.owner_id
+        or approver is None
+        or not approver.is_active
+        or approver.role not in {"reviewer", "admin"}
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A recorded independent reviewer approval is required",
+        )
     if artifact.attestations:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -294,17 +306,7 @@ async def attest_artifact(
         rekor_verified=result.rekor_verified,
     )
     db.add(attestation)
-    try:
-        db.commit()
-    except IntegrityError:
-        # A concurrent request created the attestation first (unique constraint
-        # on attestations.artifact_id); surface the same conflict the pre-check
-        # would have produced.
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Artifact already has an attestation",
-        ) from None
+    db.commit()
     db.refresh(attestation)
     return ApiResponse(data=attestation)
 
@@ -318,7 +320,7 @@ def get_passport(
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.passport_id == passport_id)
     )
-    if artifact is None or not can_read_artifact(artifact, user):
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Passport not found"
         )
@@ -378,12 +380,28 @@ def _set_approval(
     decision: ArtifactApprovalStatus,
     payload: ApprovalRequest | None,
 ) -> ApiResponse[ApprovalResult]:
-    try:
-        artifact = load_artifact_for_review(db, artifact_id)
-        authorize_review_decision(artifact, reviewer)
-        ensure_pending_review(artifact)
-    except ReviewAuthorizationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    artifact = db.scalar(
+        select(CodeArtifact).where(CodeArtifact.id == artifact_id).with_for_update()
+    )
+    if artifact is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+        )
+    if artifact.owner_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Legacy artifact requires verified ownership before review",
+        )
+    if artifact.owner_id == reviewer.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Independent review required: users cannot approve or reject their own artifacts",
+        )
+    if artifact.approval_status != ArtifactApprovalStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Artifact approval is already {artifact.approval_status}",
+        )
     artifact.approval_status = decision.value
     db.add(
         ApprovalAuditLog(
@@ -415,7 +433,7 @@ def export_passport_bundle(
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.passport_id == passport_id)
     )
-    if artifact is None or not can_read_artifact(artifact, user):
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(status_code=404, detail="Passport not found")
     if not artifact.attestations:
         raise HTTPException(
@@ -485,7 +503,7 @@ async def retrieve_and_verify_rekor_evidence(
         .options(selectinload(CodeArtifact.attestations))
         .where(CodeArtifact.passport_id == passport_id)
     )
-    if artifact is None or not can_read_artifact(artifact, user):
+    if artifact is None or not _can_read_artifact(artifact, user):
         raise HTTPException(status_code=404, detail="Passport not found")
     if not artifact.attestations or not artifact.attestations[0].rekor_uuid:
         raise HTTPException(status_code=404, detail="Passport has no Rekor entry")

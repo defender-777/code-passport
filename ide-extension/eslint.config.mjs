@@ -1,4 +1,5 @@
-import js from "@eslint/js";
+import js from "eslint/config";
+import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
@@ -33,9 +34,7 @@ export default tseslint.config(
     files: ["test/e2e/**/*.js"],
     languageOptions: {
       globals: {
-        require: "readonly",
-        module: "readonly",
-        setTimeout: "readonly",
+        ...globals.node,
         fetch: "readonly",
       },
     },

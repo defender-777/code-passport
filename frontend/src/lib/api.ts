@@ -35,6 +35,7 @@ export interface ApiPassport {
     id: string;
     predicate_type: string;
     rekor_log_index: number | null;
+    rekor_verified: boolean;
     created_at: string;
   }>;
 }

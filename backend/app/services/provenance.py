@@ -30,11 +30,15 @@ class ProvenanceUnavailableError(RuntimeError):
 
 
 class ProvenanceService(Protocol):
-    async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult: ...
+    async def create_attestation(
+        self, artifact: CodeArtifact, git_evidence: dict | None = None
+    ) -> AttestationResult: ...
 
 
 class UnconfiguredProvenanceService:
-    async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult:
+    async def create_attestation(
+        self, artifact: CodeArtifact, git_evidence: dict | None = None
+    ) -> AttestationResult:
         raise ProvenanceUnavailableError("Provenance signing is not configured.")
 
 
@@ -62,13 +66,16 @@ class Ed25519RekorProvenanceService:
         )
         self.rekor_origin = rekor_origin or os.getenv("REKOR_ORIGIN")
 
-    async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult:
+    async def create_attestation(
+        self, artifact: CodeArtifact, git_evidence: dict | None = None
+    ) -> AttestationResult:
         try:
             if artifact.approval_status != "approved" or artifact.owner_id is None:
                 raise ProvenanceUnavailableError(
                     "Independent approval and verified ownership are required before signing."
                 )
             from agent.passport_service import create_attestation
+            from app.services.git_binding import evaluate_git_evidence
             from crypto.intoto import PREDICATE_TYPE
             from crypto.rekor import RekorClient
             from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
@@ -81,6 +88,12 @@ class Ed25519RekorProvenanceService:
                 "INCONCLUSIVE",
             }:
                 raise ValueError("Unsupported authorship scenario")
+
+            # The Git binding is evaluated server-side from raw object bytes and
+            # embedded in the statement BEFORE DSSE signing, so the signature
+            # covers the repository identity, commit, path, blob and digest.
+            git_binding = evaluate_git_evidence(git_evidence, artifact.source_code)
+
             signed = await asyncio.to_thread(
                 create_attestation,
                 artifact.source_code,
@@ -106,6 +119,7 @@ class Ed25519RekorProvenanceService:
                         if artifact.generation_record_id is not None
                         else "user_submitted"
                     ),
+                    "git_binding": git_binding,
                 },
             )
             if not signed.get("ok"):
@@ -113,7 +127,7 @@ class Ed25519RekorProvenanceService:
             envelope = signed["envelope"]
             statement = signed["statement"]
             public_pem = signed["public_key_pem"]
-            rekor_data = {}
+            rekor_data: dict = {}
             verified = False
             if self.rekor_enabled:
                 client = RekorClient(base_url=self.rekor_url, enabled=True)
@@ -121,42 +135,55 @@ class Ed25519RekorProvenanceService:
                     client.submit_attestation, envelope, public_pem
                 )
                 if rekor_data.get("ok"):
-                    raw = rekor_data.get("raw") or {}
-                    entry = raw.get(rekor_data.get("uuid"), {})
-                    verification = entry.get("verification") or {}
-                    inclusion = verification.get("inclusionProof")
-                    canonical_body = entry.get("body")
-                    proof = None
-                    if isinstance(inclusion, dict):
-                        proof = {
-                            "logIndex": inclusion.get("logIndex"),
-                            "treeSize": inclusion.get("treeSize"),
-                            "rootHash": inclusion.get("rootHash"),
-                            "hashes": inclusion.get("hashes", []),
-                            "checkpoint": inclusion.get("checkpoint"),
-                        }
-                        if isinstance(canonical_body, str):
-                            proof["canonicalized_entry_b64"] = canonical_body
-                    if (
-                        proof
-                        and isinstance(canonical_body, str)
-                        and self.trusted_rekor_public_key
-                    ):
-                        try:
-                            canonicalized = base64.b64decode(
-                                canonical_body, validate=True
-                            )
-                            verify_rekor_inclusion(
-                                canonicalized_entry=canonicalized,
-                                inclusion_proof=proof,
-                                trusted_log_public_key_pem=self.trusted_rekor_public_key,
-                                expected_origin=self.rekor_origin,
-                            )
-                            verified = True
-                        except (RekorProofError, ValueError, TypeError):
-                            verified = False
-                    rekor_data["inclusion_proof"] = proof
-                    rekor_data["verified"] = verified
+                    # Retrieve the entry independently; never trust the
+                    # submission response alone as evidence of inclusion.
+                    fetched = await asyncio.to_thread(
+                        client.get_entry, rekor_data.get("uuid")
+                    )
+                    if not fetched.get("ok"):
+                        rekor_data["verification_error"] = fetched.get(
+                            "error", "entry retrieval failed"
+                        )
+                        rekor_data["verification_code"] = fetched.get("code")
+                    else:
+                        record = fetched.get("raw") or {}
+                        rekor_data["log_index"] = record.get("logIndex")
+                        rekor_data["integrated_time"] = record.get("integratedTime")
+                        rekor_data["log_id"] = record.get("logID")
+                        verification = record.get("verification") or {}
+                        inclusion = verification.get("inclusionProof")
+                        canonical_body = record.get("body")
+                        proof = None
+                        if isinstance(inclusion, dict):
+                            proof = {
+                                "logIndex": inclusion.get("logIndex"),
+                                "treeSize": inclusion.get("treeSize"),
+                                "rootHash": inclusion.get("rootHash"),
+                                "hashes": inclusion.get("hashes", []),
+                                "checkpoint": inclusion.get("checkpoint"),
+                            }
+                            if isinstance(canonical_body, str):
+                                proof["canonicalized_entry_b64"] = canonical_body
+                        if (
+                            proof
+                            and isinstance(canonical_body, str)
+                            and self.trusted_rekor_public_key
+                        ):
+                            try:
+                                canonicalized = base64.b64decode(
+                                    canonical_body, validate=True
+                                )
+                                verify_rekor_inclusion(
+                                    canonicalized_entry=canonicalized,
+                                    inclusion_proof=proof,
+                                    trusted_log_public_key_pem=self.trusted_rekor_public_key,
+                                    expected_origin=self.rekor_origin,
+                                )
+                                verified = True
+                            except (RekorProofError, ValueError, TypeError):
+                                verified = False
+                        rekor_data["inclusion_proof"] = proof
+                        rekor_data["verified"] = verified
             return AttestationResult(
                 predicate_type=statement.get("predicateType", PREDICATE_TYPE),
                 statement=statement,

@@ -28,6 +28,7 @@ from app.schemas import (
     ApprovalRequest,
     ArtifactCreate,
     ArtifactCreated,
+    AttestationCreate,
     ArtifactList,
     ArtifactRead,
     ApprovalResult,
@@ -247,6 +248,7 @@ async def attest_artifact(
     db: DbSession,
     request: Request,
     user: CurrentUser,
+    payload: AttestationCreate | None = None,
 ) -> ApiResponse[AttestationRead]:
     artifact = db.scalar(
         select(CodeArtifact)
@@ -273,8 +275,13 @@ async def attest_artifact(
             detail="Artifact already has an attestation",
         )
     service: ProvenanceService = request.app.state.provenance_service
+    git_evidence = (
+        payload.git_evidence.model_dump()
+        if payload is not None and payload.git_evidence is not None
+        else None
+    )
     try:
-        result = await service.create_attestation(artifact)
+        result = await service.create_attestation(artifact, git_evidence=git_evidence)
     except ProvenanceUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)

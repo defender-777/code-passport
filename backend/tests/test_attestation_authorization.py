@@ -25,7 +25,9 @@ PASSWORD = "correct-horse-battery-staple"
 class StubProvenanceService:
     """Signing stub: authorization is NOT mocked — only the signature step is."""
 
-    async def create_attestation(self, artifact: CodeArtifact) -> AttestationResult:
+    async def create_attestation(
+        self, artifact: CodeArtifact, git_evidence: dict | None = None
+    ) -> AttestationResult:
         return AttestationResult(
             predicate_type="test/passport/v1",
             statement={"artifact": artifact.content_hash},
@@ -399,16 +401,19 @@ def test_client_approved_true_does_not_bypass_the_gate(client):
     owner = create_account(client, "owner@example.com", "owner")
     client.app.state.provenance_service = StubProvenanceService()
     artifact = create_artifact(client, owner)
-    # The attest endpoint accepts no approval fields; sending them changes nothing.
-    assert (
-        attest(
-            client,
-            owner,
-            artifact["id"],
-            {"approved": True, "reviewer_id": str(uuid4())},
-        ).status_code
-        == 409
+    # The attest schema forbids unknown fields (AttestationCreate uses
+    # extra="forbid"), so forged approval fields are rejected as invalid input
+    # with 422 before any authorization logic runs. Client-supplied approval is
+    # never trusted either way; reviewer identity comes only from the
+    # authenticated server-side session and the persisted independent approval.
+    response = attest(
+        client,
+        owner,
+        artifact["id"],
+        {"approved": True, "reviewer_id": str(uuid4())},
     )
+    assert response.status_code == 422
+    # No attestation may be created from the forged request.
     with client.app.state.test_session() as db:
         assert db.scalar(select(func.count()).select_from(Attestation)) == 0
 

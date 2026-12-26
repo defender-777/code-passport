@@ -128,9 +128,7 @@ def test_attest_with_wrong_commit_sha_stays_unverified(
     assert binding["status"] == "unverified_client_claim"
 
 
-def test_attest_without_git_evidence_has_no_binding_claim(
-    client, approved_artifact
-):
+def test_attest_without_git_evidence_has_no_binding_claim(client, approved_artifact):
     response = client.post(
         f"/api/artifacts/{approved_artifact['artifact']['id']}/attest",
         headers=auth(approved_artifact["token"]),
@@ -180,9 +178,7 @@ def test_offline_verification_rejects_tampered_git_binding(
     # exercise the tamper path by swapping the signed commit SHA in the
     # statement, which must fail signature verification with any key.
     envelope = dict(attestation["dsse_envelope"])
-    envelope["payload"] = base64.b64encode(
-        b'{"tampered": true}'
-    ).decode()
+    envelope["payload"] = base64.b64encode(b'{"tampered": true}').decode()
     bundle["dsse_envelope"] = envelope
     result = verify_offline_passport(
         bundle,

@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import hashlib
+from datetime import datetime, timezone
 from typing import Protocol
 
 import httpx
@@ -14,6 +15,14 @@ class GeneratedCode:
     ai_model: str | None
     prompt_hash: str
     content_hash: str
+    requested_model: str | None = None
+    provider: str | None = None
+    provider_response_id: str | None = None
+    temperature: float | None = None
+    usage: dict | None = None
+    finish_reason: str | None = None
+    provider_metadata: dict | None = None
+    generation_timestamp: str | None = None
 
 
 class GenerationService(Protocol):
@@ -99,19 +108,49 @@ class OpenRouterGenerationService:
                 )
             else:
                 source_code = content
-            returned_model = data.get("model") or model
+            # The actual model is whatever the provider reports in the
+            # response. Never present the requested model as the actual one:
+            # if the response omits it, the actual model is unavailable.
+            raw_model = data.get("model")
+            returned_model = str(raw_model) if raw_model else None
+            provider_response_id = data.get("id")
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+            choice = data.get("choices", [{}])[0]
+            finish_reason = (
+                choice.get("finish_reason") if isinstance(choice, dict) else None
+            )
+            provider_metadata = data.get("provider_metadata") or data.get("provider")
+            if not isinstance(provider_metadata, dict):
+                provider_metadata = None
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise GenerationUnavailableError(
                 "The configured AI provider could not complete code generation."
             ) from exc
         if not isinstance(source_code, str) or not source_code.strip():
             raise GenerationUnavailableError("The AI provider returned empty code.")
+        provider = None
+        if provider_metadata and isinstance(provider_metadata.get("name"), str):
+            provider = provider_metadata["name"]
+        if provider is None and returned_model and "/" in returned_model:
+            provider = returned_model.split("/", 1)[0]
         return GeneratedCode(
             source_code=source_code.strip(),
             language=request.language,
-            ai_model=str(returned_model),
+            ai_model=returned_model,
             prompt_hash=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
             content_hash=hashlib.sha256(
                 source_code.strip().encode("utf-8")
             ).hexdigest(),
+            requested_model=model,
+            provider=provider,
+            provider_response_id=str(provider_response_id)
+            if provider_response_id
+            else None,
+            temperature=0.2,
+            usage=usage,
+            finish_reason=str(finish_reason) if finish_reason else None,
+            provider_metadata=provider_metadata,
+            generation_timestamp=datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
         )

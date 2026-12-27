@@ -14,7 +14,7 @@ from app.api.development_routes import router as development_router
 from app.api.routes import router
 from app.api.verification_routes import router as verification_router
 from app.config import get_settings
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.errors import install_error_handlers
 from app.schemas import ApiResponse, HealthRead
 from app.services.generation import (
@@ -62,6 +62,7 @@ def create_app(
     application.state.provenance_service = (
         provenance_service
         or Ed25519RekorProvenanceService(
+            session_factory=SessionLocal,
             rekor_enabled=settings.rekor_enabled,
             rekor_url=settings.rekor_url,
             trusted_rekor_public_key=settings.rekor_public_key,

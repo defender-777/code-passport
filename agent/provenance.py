@@ -135,16 +135,27 @@ def normalize_model_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     if not provider and isinstance(model, str) and "/" in model:
         provider = model.split("/", 1)[0]
     usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else None
+    trusted = (
+        bool(raw.get("server_generated"))
+        or raw.get("attribution_type") == "provider_reported"
+    )
     normalized: dict[str, Any] = {
         "used": bool(model) or raw.get("ai_used", False),
         "model": model,
         "provider": provider,
         "promptHash": raw.get("prompt_hash") or raw.get("promptHash"),
+        "requestedModel": raw.get("requested_model") or raw.get("requestedModel"),
+        "generationId": raw.get("generation_id") or raw.get("generationId"),
+        "providerResponseId": raw.get("provider_response_id")
+        or raw.get("providerResponseId"),
         "temperature": raw.get("temperature"),
         "generationTimestamp": raw.get("generation_timestamp")
         or raw.get("timestamp")
         or raw.get("generated_at"),
         "usage": usage,
+        "attributionType": (
+            "provider_reported" if trusted else raw.get("attribution_type")
+        ),
         "raw": raw,
     }
     return normalized
@@ -300,10 +311,25 @@ class ProvenanceOfficer:
             level = "MEDIUM"
 
         normalized_model = normalize_model_metadata(model_metadata)
-        if scenario == AuthorshipScenario.INCONCLUSIVE.value:
+        # INCONCLUSIVE clears client-declared model claims, but server-owned
+        # generation metadata (loaded from the trusted GenerationRecord by
+        # the backend, never from client input) is preserved. Recording the
+        # provider-reported model is generation provenance, not an authorship
+        # claim: authorship stays INCONCLUSIVE either way.
+        trusted_server_generation = normalized_model.get("attributionType") == (
+            "provider_reported"
+        )
+        if (
+            scenario == AuthorshipScenario.INCONCLUSIVE.value
+            and not trusted_server_generation
+        ):
             normalized_model["used"] = None
             normalized_model["model"] = None
             normalized_model["provider"] = None
+            normalized_model["raw"] = {}
+        elif trusted_server_generation:
+            # Signed statements must not embed the caller-supplied raw dict;
+            # the normalized, explicit fields above are the trusted record.
             normalized_model["raw"] = {}
         approval_required, approval_reason = self.policy.requires_approval(
             scenario, level

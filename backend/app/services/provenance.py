@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.models import CodeArtifact
+from app.models import CodeArtifact, GenerationRecord
 
 
 @dataclass(frozen=True)
@@ -49,12 +49,18 @@ class Ed25519RekorProvenanceService:
     def __init__(
         self,
         *,
+        session_factory=None,
         rekor_enabled: bool | None = None,
         rekor_url: str | None = None,
         trusted_rekor_public_key: str | None = None,
         rekor_origin: str | None = None,
         rekor_timeout: float | None = None,
     ):
+        # Optional DB session factory used to load the trusted, server-owned
+        # GenerationRecord for provenance. Wired in app.main; when absent the
+        # artifact's server-copied columns are used (they are only ever
+        # populated from the GenerationRecord at artifact creation).
+        self._session_factory = session_factory
         self.rekor_enabled = (
             os.getenv("REKOR_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
             if rekor_enabled is None
@@ -68,6 +74,73 @@ class Ed25519RekorProvenanceService:
         )
         self.rekor_origin = rekor_origin or os.getenv("REKOR_ORIGIN")
         self.rekor_timeout = rekor_timeout or float(os.getenv("REKOR_TIMEOUT", "30"))
+
+    def _trusted_model_metadata(self, artifact: CodeArtifact) -> dict:
+        """Build model metadata exclusively from server-owned records.
+
+        The GenerationRecord is reloaded and re-validated (ownership + content
+        hash) at signing time; client input is never consulted. When no
+        generation record exists (user-submitted artifact) the result is an
+        explicitly untrusted/empty claim that the provenance officer redacts
+        for INCONCLUSIVE artifacts.
+        """
+        if artifact.generation_record_id is None:
+            return {"used": False, "model": None}
+        generation: GenerationRecord | None = None
+        if self._session_factory is not None:
+            with self._session_factory() as db:
+                generation = db.get(GenerationRecord, artifact.generation_record_id)
+                if generation is not None:
+                    # Detach the values we need before the session closes.
+                    generation = GenerationRecord(
+                        id=generation.id,
+                        owner_id=generation.owner_id,
+                        ai_model=generation.ai_model,
+                        requested_model=generation.requested_model,
+                        provider=generation.provider,
+                        provider_response_id=generation.provider_response_id,
+                        temperature=generation.temperature,
+                        usage=generation.usage,
+                        finish_reason=generation.finish_reason,
+                        provider_metadata=generation.provider_metadata,
+                        generation_timestamp=generation.generation_timestamp,
+                        prompt_hash=generation.prompt_hash,
+                        content_hash=generation.content_hash,
+                    )
+        if generation is None:
+            # Fall back to the artifact's server-copied columns (populated
+            # only from the GenerationRecord at creation time).
+            return {
+                "used": bool(artifact.ai_model),
+                "model": artifact.ai_model,
+                "requested_model": None,
+                "generation_id": str(artifact.generation_record_id),
+                "prompt_hash": artifact.prompt_hash,
+                "attribution_type": "provider_reported",
+                "server_generated": True,
+            }
+        if (
+            generation.owner_id != artifact.owner_id
+            or generation.content_hash != artifact.content_hash
+        ):
+            raise ProvenanceUnavailableError(
+                "Generation record does not match the artifact; "
+                "refusing to sign inconsistent model provenance."
+            )
+        return {
+            "used": generation.ai_model is not None,
+            "model": generation.ai_model,
+            "provider": generation.provider,
+            "requested_model": generation.requested_model,
+            "generation_id": str(generation.id),
+            "provider_response_id": generation.provider_response_id,
+            "prompt_hash": generation.prompt_hash,
+            "temperature": generation.temperature,
+            "generation_timestamp": generation.generation_timestamp,
+            "usage": generation.usage,
+            "attribution_type": "provider_reported",
+            "server_generated": True,
+        }
 
     async def create_attestation(
         self, artifact: CodeArtifact, git_evidence: dict | None = None
@@ -98,6 +171,8 @@ class Ed25519RekorProvenanceService:
             }:
                 raise ValueError("Unsupported authorship scenario")
 
+            model_metadata = self._trusted_model_metadata(artifact)
+
             # The Git binding is evaluated server-side from raw object bytes and
             # embedded in the statement BEFORE DSSE signing, so the signature
             # covers the repository identity, commit, path, blob and digest.
@@ -109,10 +184,7 @@ class Ed25519RekorProvenanceService:
                 artifact_name=artifact.passport_id,
                 authorship_scenario=authorship,
                 human_author=artifact.human_author,
-                model_metadata={
-                    "used": bool(artifact.ai_model),
-                    "model": artifact.ai_model,
-                },
+                model_metadata=model_metadata,
                 prompt_hash=artifact.prompt_hash,
                 approval={
                     "required": True,

@@ -204,6 +204,32 @@ export async function verifyRekorEvidence(passportId: string): Promise<RekorVeri
   return request(`/api/passports/${encodeURIComponent(passportId)}/rekor/verify`);
 }
 
+export async function downloadPassportBundle(passportId: string): Promise<void> {
+  const token = getActiveToken();
+  let response: Response;
+  try {
+    const headers = new Headers({ Accept: JSON_CONTENT_TYPE });
+    if (token) headers.set(AUTHORIZATION_HEADER, `Bearer ${token}`);
+    response = await fetch(`${API_BASE_URL}/api/passports/${encodeURIComponent(passportId)}/bundle`, { headers, cache: "no-store" });
+  } catch {
+    throw new ApiError("Cannot reach the Code Passport API. Start the FastAPI server and check NEXT_PUBLIC_API_URL.", 0);
+  }
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 401) clearAccessToken();
+    throw new ApiError(readErrorMessage(payload, response.status), response.status);
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: JSON_CONTENT_TYPE });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${passportId}-bundle.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export interface GeneratedCodeResult {
   source_code: string;
   language: string;

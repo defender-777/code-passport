@@ -179,6 +179,11 @@ class GenerationResultRead(BaseModel):
     language: str
     generation_id: UUID
     ai_model: str | None
+    requested_model: str | None = None
+    provider: str | None = None
+    provider_response_id: str | None = None
+    temperature: float | None = None
+    generation_timestamp: str | None = None
     prompt_hash: str
     content_hash: str
 

@@ -1,0 +1,60 @@
+# Code Passport — Render Blueprint
+# Deploy with: Render Dashboard -> New -> Blueprint -> select this repo/branch.
+# Secrets marked sync:false must be supplied in the Render dashboard (never committed):
+#   OPENROUTER_API_KEY, AUTH_SECRET_KEY, PASSPORT_PRIVATE_KEY_PATH contents are
+#   generated/persisted via a Render secret file or disk (see README deployment notes).
+services:
+  - type: web
+    name: code-passport-backend
+    runtime: python
+    region: singapore
+    plan: free
+    branch: feat/signed-ai-generation-provenance
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt && PYTHONPATH=/opt/render/project/src:/opt/render/project/src/backend alembic upgrade head
+    startCommand: PYTHONPATH=/opt/render/project/src:/opt/render/project/src/backend uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: APP_ENV
+        value: production
+      - key: OPENROUTER_BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: OPENROUTER_MODEL
+        value: openrouter/free
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: AUTH_SECRET_KEY
+        sync: false
+      - key: DATABASE_URL
+        value: sqlite:////tmp/code_passport.db
+      - key: PASSPORT_PUBLIC_KEY_PATH
+        value: keys/public_key.pem
+      - key: PASSPORT_PRIVATE_KEY_PATH
+        value: keys/private_key.pem
+      - key: PASSPORT_AUTO_GENERATE_KEYS
+        value: "true"
+      - key: REKOR_ENABLED
+        value: "true"
+      - key: REKOR_URL
+        value: https://rekor.sigstore.dev
+      - key: REKOR_ORIGIN
+        value: rekor.sigstore.dev
+      - key: CORS_ORIGINS
+        value: https://code-passport-frontend.onrender.com
+
+  - type: web
+    name: code-passport-frontend
+    runtime: static
+    region: singapore
+    plan: free
+    branch: feat/signed-ai-generation-provenance
+    rootDir: frontend
+    buildCommand: pnpm install --frozen-lockfile=false && pnpm build
+    staticPublishPath: .next
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: NEXT_PUBLIC_API_URL
+        value: https://code-passport-backend.onrender.com

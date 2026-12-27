@@ -364,6 +364,14 @@ async def generate_code(
     generation = GenerationRecord(
         owner_id=user.id,
         ai_model=result.ai_model,
+        requested_model=result.requested_model,
+        provider=result.provider,
+        provider_response_id=result.provider_response_id,
+        temperature=result.temperature,
+        usage=result.usage,
+        finish_reason=result.finish_reason,
+        provider_metadata=result.provider_metadata,
+        generation_timestamp=result.generation_timestamp,
         prompt_hash=prompt_hash,
         content_hash=content_hash,
     )
@@ -376,6 +384,11 @@ async def generate_code(
             language=payload.language,
             generation_id=generation.id,
             ai_model=generation.ai_model,
+            requested_model=generation.requested_model,
+            provider=generation.provider,
+            provider_response_id=generation.provider_response_id,
+            temperature=generation.temperature,
+            generation_timestamp=generation.generation_timestamp,
             prompt_hash=generation.prompt_hash,
             content_hash=generation.content_hash,
         )
@@ -433,6 +446,37 @@ def export_passport_bundle(
             status_code=404, detail="Passport has no signed attestation"
         )
     attestation = artifact.attestations[0]
+    # Readable (unsigned) mirror of the signed generation provenance. The
+    # authoritative record is predicate.aiModel inside the DSSE payload;
+    # offline verification compares this section against the signed values
+    # and reports any mismatch.
+    generation = None
+    if artifact.generation_record_id is not None:
+        generation = db.get(GenerationRecord, artifact.generation_record_id)
+    if generation is not None:
+        ai_generation_provenance = {
+            "requested_model": generation.requested_model,
+            "actual_model": generation.ai_model,
+            "provider": generation.provider,
+            "generation_id": str(generation.id),
+            "provider_response_id": generation.provider_response_id,
+            "prompt_hash": generation.prompt_hash,
+            "content_hash": generation.content_hash,
+            "generation_timestamp": generation.generation_timestamp,
+            "attribution_type": "provider_reported",
+        }
+    else:
+        ai_generation_provenance = {
+            "requested_model": None,
+            "actual_model": None,
+            "provider": None,
+            "generation_id": None,
+            "provider_response_id": None,
+            "prompt_hash": None,
+            "content_hash": artifact.content_hash,
+            "generation_timestamp": None,
+            "attribution_type": None,
+        }
     return {
         "schema_version": "code-passport.bundle.v1",
         "passport_id": artifact.passport_id,
@@ -445,6 +489,7 @@ def export_passport_bundle(
             if artifact.created_at
             else None,
         },
+        "ai_generation_provenance": ai_generation_provenance,
         "attestation": {
             "predicate_type": attestation.predicate_type,
             "statement": attestation.statement,
@@ -477,6 +522,7 @@ def verify_passport_bundle(payload: dict[str, Any]) -> dict[str, Any]:
     result = verify_offline_passport(
         {
             "dsse_envelope": attestation.get("dsse_envelope"),
+            "ai_generation_provenance": bundle.get("ai_generation_provenance"),
             "rekor": (attestation.get("rekor") or {}),
         },
         trusted_public_key_pem=trusted_key,

@@ -235,6 +235,11 @@ export interface GeneratedCodeResult {
   language: string;
   generation_id: string;
   ai_model: string | null;
+  requested_model?: string | null;
+  provider?: string | null;
+  provider_response_id?: string | null;
+  temperature?: number | null;
+  generation_timestamp?: string | null;
   prompt_hash: string;
   content_hash: string;
 }

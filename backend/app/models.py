@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -94,6 +95,17 @@ class GenerationRecord(Base):
         Uuid, ForeignKey("users.id"), index=True
     )
     ai_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Additive generation-provenance metadata (migration 0008). All nullable:
+    # rows recorded before this migration keep NULLs and are never assigned
+    # invented identities.
+    requested_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provider_response_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
+    usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    finish_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    generation_timestamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
     prompt_hash: Mapped[str] = mapped_column(String(64))
     content_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(

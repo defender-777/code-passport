@@ -161,11 +161,94 @@ def verify_offline_passport(
     except (AttributeError, TypeError):
         git_binding_verified = None
 
-    valid = content_hash_valid is not False and rekor_valid is not False
+    # --- AI generation provenance (signed predicate.aiModel) ---------------
+    # The model identity is trusted only because it sits inside the
+    # signature-verified DSSE payload. The readable outer
+    # `ai_generation_provenance` section of an exported bundle is unsigned:
+    # it is compared against the signed values and never promoted.
+    predicate = statement.get("predicate") or {}
+    ai_model = predicate.get("aiModel") if isinstance(predicate, dict) else None
+    if not isinstance(ai_model, dict):
+        ai_model = {}
+    signed_model = ai_model.get("model")
+    signed_requested = ai_model.get("requestedModel")
+    signed_generation_id = ai_model.get("generationId")
+    signed_provider = ai_model.get("provider")
+    signed_prompt_hash = ai_model.get("promptHash") or predicate.get("promptHash")
+    signed_content_hash = ai_model.get("contentHash")
+    attribution_type = ai_model.get("attributionType")
+    provenance_present = bool(signed_model)
+    provenance_issues: list[str] = []
+    if signed_content_hash and signed_content_hash != expected_hash:
+        provenance_issues.append(
+            "signed aiModel.contentHash does not match the subject digest"
+        )
+    if (
+        ai_model.get("used") is True
+        and signed_generation_id is None
+        and provenance_present
+    ):
+        provenance_issues.append(
+            "signed aiModel claims generation but has no generationId"
+        )
+    if signed_requested and not signed_model:
+        provenance_issues.append(
+            "signed aiModel has a requested model but no actual model"
+        )
+    outer = bundle.get("ai_generation_provenance")
+    outer_consistent = None
+    if isinstance(outer, dict):
+        outer_consistent = True
+        comparisons = (
+            ("actual_model", signed_model),
+            ("requested_model", signed_requested),
+            ("provider", signed_provider),
+            ("generation_id", signed_generation_id),
+            ("prompt_hash", signed_prompt_hash),
+            ("content_hash", signed_content_hash or expected_hash),
+        )
+        for outer_key, signed_value in comparisons:
+            if outer.get(outer_key) != signed_value:
+                outer_consistent = False
+                provenance_issues.append(
+                    f"outer {outer_key} does not match the signed DSSE payload"
+                )
+        outer_attribution = outer.get("attribution_type")
+        if outer_attribution != attribution_type:
+            outer_consistent = False
+            provenance_issues.append(
+                "outer attribution_type does not match the signed DSSE payload"
+            )
+    ai_provenance = {
+        "present": provenance_present,
+        "status": (
+            "recorded_and_signed" if provenance_present else "unavailable_or_legacy"
+        ),
+        "model": signed_model,
+        "requested_model": signed_requested,
+        "provider": signed_provider,
+        "generation_id": signed_generation_id,
+        "provider_response_id": ai_model.get("providerResponseId"),
+        "prompt_hash": signed_prompt_hash,
+        "content_hash": signed_content_hash,
+        "generation_timestamp": ai_model.get("generationTimestamp"),
+        "attribution_type": attribution_type,
+        "signature_covered": True,
+        "outer_metadata_present": isinstance(outer, dict),
+        "metadata_consistent": outer_consistent,
+        "issues": provenance_issues,
+    }
+
+    valid = (
+        content_hash_valid is not False
+        and rekor_valid is not False
+        and not provenance_issues
+    )
     return {
         "valid": valid,
         "signature_valid": True,
         "content_hash_valid": content_hash_valid,
+        "ai_generation_provenance": ai_provenance,
         "rekor_inclusion_valid": rekor_valid,
         "rekor_status": rekor_status,
         "rekor_verification": rekor_result,
@@ -175,5 +258,7 @@ def verify_offline_passport(
         "actual_content_hash": actual_hash,
         "artifact_name": subject["name"],
         "signer_key_id": signature_result.get("signer_key_id"),
-        "error": None if valid else "content or transparency proof verification failed",
+        "error": None
+        if valid
+        else "content, transparency, or AI generation provenance verification failed",
     }

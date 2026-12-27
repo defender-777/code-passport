@@ -24,14 +24,15 @@ def _online_fixture(tmp_path, monkeypatch, **record_kwargs):
     install_env_keys(monkeypatch)
     rekor_pair = generate_keypair()
     attestation = make_attestation()
-    uuid = "b" * 64
     record = make_rekor_record(
         attestation["envelope"],
         attestation["public_key_pem"],
-        uuid=uuid,
         checkpoint_keypair=rekor_pair,
+        log_index=42,
+        proof_log_index=0,
         **record_kwargs,
     )
+    uuid = record["uuid"]
     result = bundle_mod.create_bundle_from_attestation(
         tmp_path / "bundle",
         attestation,
@@ -144,9 +145,7 @@ def test_online_rekor_body_mismatch_with_bundle_fails(tmp_path, monkeypatch):
     )
     assert report["status"] == INVALID
     assert report["checks"]["rekor_inclusion"]["status"] == FAIL
-    assert (
-        report["checks"]["rekor_inclusion"]["error_code"] == "rekor_evidence_mismatch"
-    )
+    assert report["checks"]["rekor_inclusion"]["error_code"] == "rekor_uuid_mismatch"
 
 
 def test_online_requested_without_rekor_reference_is_incomplete(tmp_path, monkeypatch):

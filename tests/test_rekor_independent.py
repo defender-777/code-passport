@@ -46,11 +46,18 @@ def _checkpoint_signature(key_private, origin: str, root: bytes) -> str:
 
 
 def _inclusion_entry(envelope, log_private, origin="rekor.test"):
+    payload = base64.b64decode(envelope["payload"])
     entry = json.dumps(
         {
             "kind": "dsse",
             "apiVersion": "0.0.1",
-            "spec": {},
+            "spec": {
+                "payloadHash": {
+                    "algorithm": "sha256",
+                    "value": hashlib.sha256(payload).hexdigest(),
+                },
+                "signatures": [{"signature": envelope["signatures"][0]["sig"]}],
+            },
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -65,7 +72,7 @@ def _inclusion_entry(envelope, log_private, origin="rekor.test"):
             "hashes": [],
             "checkpoint": _checkpoint_signature(log_private, origin, root),
         },
-        hashlib.sha256(entry).hexdigest(),
+        hashlib.sha256(b"\x00" + entry).hexdigest(),
     )
 
 
@@ -91,15 +98,15 @@ def test_independent_retrieval_and_trusted_verification(tmp_path):
             "body": base64.b64encode(entry).decode(),
             "integratedTime": 1767225600,
             "logIndex": 0,
-            "logID": "aaa1",
+            "logID": "a" * 64,
             "verification": {"inclusionProof": proof},
         }
     }
-    submitted = {}
+    calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
         if request.method == "POST":
-            submitted["called"] = True
             return httpx.Response(201, json=record)
         if request.method == "GET":
             return httpx.Response(200, json=record)
@@ -111,9 +118,14 @@ def test_independent_retrieval_and_trusted_verification(tmp_path):
         transport=httpx.MockTransport(handler),
     )
     submit = client.submit_attestation(envelope, pair["public_key_pem"])
-    assert submit["ok"] is True and submitted["called"] is True
+    assert submit["ok"] is True
     fetched = client.get_entry(submit["uuid"])
     assert fetched["ok"] is True
+    assert calls == [
+        ("POST", "/api/v1/log/entries"),
+        ("GET", f"/api/v1/log/entries/{submit['uuid']}"),
+    ]
+    assert fetched["uuid"] == submit["uuid"]
     verified = verify_rekor_inclusion(
         canonicalized_entry=entry,
         inclusion_proof=proof,
@@ -186,22 +198,27 @@ def test_invalid_merkle_proof_is_rejected():
 
 def test_entry_mismatch_is_detected():
     pair, envelope = _signed_statement()
-    other_pair, other_envelope = _signed_statement()
+    _other_pair, other_envelope = _signed_statement()
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives import serialization
 
     log_private = Ed25519PrivateKey.generate()
-    trusted_pem = (
-        log_private.public_key()
-        .public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        .decode()
-    )
     entry, proof, uuid_hex = _inclusion_entry(other_envelope, log_private)
-    client = RekorClient(base_url="https://rekor.test", enabled=True)
+    record = {
+        uuid_hex: {
+            "body": base64.b64encode(entry).decode(),
+            "integratedTime": 1767225600,
+            "logIndex": 0,
+            "logID": "a" * 64,
+            "verification": {"inclusionProof": proof},
+        }
+    }
+    client = RekorClient(
+        base_url="https://rekor.test",
+        enabled=True,
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json=record)
+        ),
+    )
     result = client.verify_entry(uuid_hex, envelope, pair["public_key_pem"])
-    del trusted_pem, entry, proof
-    # The fetched entry body belongs to a different envelope: binding must fail.
-    assert result.get("verified") is not True or result.get("hash_match") is not True
+    assert result["verified"] is False
+    assert result["entry_binding"]["bound"] is False

@@ -45,17 +45,18 @@ def entry_body_for(envelope):
     }
 
 
-UUID = "1111111111111111111111111111111111111111111111111111111111111111"
-
-
 def rekor_record(envelope):
-    body = base64.b64encode(json.dumps(entry_body_for(envelope)).encode()).decode()
+    canonical_body = json.dumps(
+        entry_body_for(envelope), separators=(",", ":"), sort_keys=True
+    ).encode()
+    body = base64.b64encode(canonical_body).decode()
+    uuid = hashlib.sha256(b"\x00" + canonical_body).hexdigest()
     return {
-        UUID: {
+        uuid: {
             "body": body,
             "integratedTime": 1767225600,
             "logIndex": 42,
-            "logID": "abc123",
+            "logID": "a" * 64,
         }
     }
 
@@ -77,10 +78,10 @@ def test_submit_attestation_captures_entry_reference():
     )
     result = client.submit_attestation(envelope, pair["public_key_pem"])
     assert result["ok"] is True
-    assert result["uuid"] == UUID
+    assert len(result["uuid"]) == 64
     assert result["log_index"] == 42
     assert result["integrated_time"] == 1767225600
-    assert result["entry_url"].endswith(UUID)
+    assert result["entry_url"].endswith(result["uuid"])
     assert captured["url"] == "https://rekor.test/api/v1/log/entries"
     assert captured["body"]["kind"] == "dsse"
     proposed = captured["body"]["spec"]["proposedContent"]
@@ -91,10 +92,11 @@ def test_submit_attestation_captures_entry_reference():
 def test_get_and_verify_entry():
     pair, envelope = build_signed_envelope()
     record = rekor_record(envelope)
+    uuid = next(iter(record))
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            assert request.url.path == f"/api/v1/log/entries/{UUID}"
+            assert request.url.path == f"/api/v1/log/entries/{uuid}"
             return httpx.Response(200, json=record)
         raise AssertionError("unexpected request")
 
@@ -102,33 +104,86 @@ def test_get_and_verify_entry():
         base_url="https://rekor.test",
         transport=httpx.MockTransport(handler),
     )
-    fetched = client.get_entry(UUID)
+    fetched = client.get_entry(uuid)
     assert fetched["ok"] is True
     assert fetched["body"]["kind"] == "dsse"
     assert fetched["log_index"] == 42
 
-    verified = client.verify_entry(UUID, envelope, pair["public_key_pem"])
+    verified = client.verify_entry(uuid, envelope, pair["public_key_pem"])
     assert verified["ok"] is True
     assert verified["verified"] is True
     assert verified["signature_valid"] is True
     assert verified["hash_match"] is True
-    assert verified["uuid"] == UUID
+    assert verified["uuid"] == uuid
 
 
 def test_verify_entry_detects_tampered_envelope():
     pair, envelope = build_signed_envelope()
     record = rekor_record(envelope)
+    uuid = next(iter(record))
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=record)
 
-    client = RekorClient(base_url="https://rekor.test", transport=httpx.MockTransport(handler))
+    client = RekorClient(
+        base_url="https://rekor.test", transport=httpx.MockTransport(handler)
+    )
     tampered = json.loads(json.dumps(envelope))
     tampered["signatures"][0]["sig"] = base64.b64encode(b"\x00" * 64).decode()
-    result = client.verify_entry(UUID, tampered, pair["public_key_pem"])
+    result = client.verify_entry(uuid, tampered, pair["public_key_pem"])
     assert result["verified"] is False
     assert result["signature_valid"] is False
     assert result["hash_match"] is True
+
+
+def test_get_entry_rejects_incorrect_uuid_and_body_pairing():
+    _pair, envelope = build_signed_envelope()
+    record = rekor_record(envelope)
+    actual_uuid, value = next(iter(record.items()))
+    incorrect_uuid = "f" * 64
+    client = RekorClient(
+        base_url="https://rekor.test",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={incorrect_uuid: value})
+        ),
+    )
+    mismatched = client.get_entry(incorrect_uuid)
+    assert mismatched["ok"] is False
+    assert mismatched["code"] == "rekor_uuid_mismatch"
+    assert mismatched["rekor_available"] is True
+
+    wrong_key = RekorClient(
+        base_url="https://rekor.test",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={actual_uuid: value})
+        ),
+    )
+    absent = wrong_key.get_entry(incorrect_uuid)
+    assert absent["ok"] is False
+    assert absent["code"] == "rekor_invalid_response"
+
+
+def test_submission_rejects_server_errors_and_invalid_json():
+    pair, envelope = build_signed_envelope()
+    server_error = RekorClient(
+        base_url="https://rekor.test",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(500, json={"message": "unavailable"})
+        ),
+    )
+    assert (
+        server_error.submit_attestation(envelope, pair["public_key_pem"])["ok"] is False
+    )
+
+    invalid_json = RekorClient(
+        base_url="https://rekor.test",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(201, text="not JSON")
+        ),
+    )
+    assert invalid_json.submit_attestation(envelope, pair["public_key_pem"])[
+        "code"
+    ] == ("rekor_invalid_response")
 
 
 def test_unavailable_rekor_fails_gracefully():
@@ -137,7 +192,9 @@ def test_unavailable_rekor_fails_gracefully():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("rekor down")
 
-    client = RekorClient(base_url="https://rekor.test", transport=httpx.MockTransport(handler))
+    client = RekorClient(
+        base_url="https://rekor.test", transport=httpx.MockTransport(handler)
+    )
     result = client.submit_attestation(envelope, pair["public_key_pem"])
     assert result["ok"] is False
     assert result["rekor_available"] is False
@@ -145,7 +202,9 @@ def test_unavailable_rekor_fails_gracefully():
 
     timeout_client = RekorClient(
         base_url="https://rekor.test",
-        transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow"))),
+        transport=httpx.MockTransport(
+            lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow"))
+        ),
     )
     result = timeout_client.submit_attestation(envelope, pair["public_key_pem"])
     assert result["ok"] is False
@@ -158,7 +217,9 @@ def test_rekor_http_errors_and_disabled():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"message": "invalid entry"})
 
-    client = RekorClient(base_url="https://rekor.test", transport=httpx.MockTransport(handler))
+    client = RekorClient(
+        base_url="https://rekor.test", transport=httpx.MockTransport(handler)
+    )
     result = client.submit_attestation(envelope, pair["public_key_pem"])
     assert result["ok"] is False
     assert result["code"] == "rekor_rejected"
@@ -168,7 +229,7 @@ def test_rekor_http_errors_and_disabled():
         base_url="https://rekor.test",
         transport=httpx.MockTransport(lambda r: httpx.Response(404, json={})),
     )
-    assert not_found.get_entry(UUID)["code"] == "rekor_not_found"
+    assert not_found.get_entry("1" * 64)["code"] == "rekor_not_found"
 
     disabled = RekorClient(base_url="https://rekor.test", enabled=False)
     skipped = disabled.submit_attestation(envelope, pair["public_key_pem"])

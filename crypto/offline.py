@@ -91,21 +91,27 @@ def verify_offline_passport(
     rekor_result = None
     rekor = bundle.get("rekor") or {}
     proof = rekor.get("inclusion_proof") if isinstance(rekor, dict) else None
-    if proof is not None and trusted_rekor_public_key_pem is not None:
+    rekor_status = rekor.get("status") if isinstance(rekor, dict) else None
+    if isinstance(proof, dict) and isinstance(proof.get("status"), str):
+        rekor_status = proof["status"]
+    has_inclusion_bytes = isinstance(proof, dict) and isinstance(
+        proof.get("canonicalized_entry_b64"), str
+    )
+    if has_inclusion_bytes and trusted_rekor_public_key_pem is not None:
         try:
             encoded_entry = proof.get("canonicalized_entry_b64")
-            if not isinstance(encoded_entry, str):
-                raise RekorProofError(
-                    "bundle does not contain canonicalized Rekor entry bytes"
-                )
             canonical_entry = base64.b64decode(encoded_entry, validate=True)
             expected_uuid = rekor.get("uuid")
-            if (
-                expected_uuid
-                and hashlib.sha256(canonical_entry).hexdigest() != expected_uuid
+            leaf_hash = hashlib.sha256(b"\x00" + canonical_entry).hexdigest()
+            if expected_uuid and (
+                len(str(expected_uuid)) not in {64, 80}
+                or any(
+                    char not in "0123456789abcdefABCDEF" for char in str(expected_uuid)
+                )
+                or not str(expected_uuid).lower().endswith(leaf_hash)
             ):
                 raise RekorProofError(
-                    "canonicalized entry digest does not match Rekor UUID"
+                    "canonicalized entry leaf hash does not match Rekor UUID"
                 )
             rekor_result = verify_rekor_inclusion(
                 canonicalized_entry=canonical_entry,
@@ -117,10 +123,23 @@ def verify_offline_passport(
         except (RekorProofError, ValueError, TypeError) as exc:
             rekor_valid = False
             rekor_result = {"valid": False, "error": str(exc)}
-    elif proof is not None:
+    elif has_inclusion_bytes:
         rekor_result = {
             "valid": None,
+            "status": rekor_status,
             "error": "trusted Rekor checkpoint key not supplied",
+        }
+    elif isinstance(proof, dict) and proof.get("status"):
+        rekor_result = {
+            "valid": None,
+            "status": rekor_status,
+            "error": proof.get("verification_error"),
+        }
+    elif proof is not None:
+        rekor_valid = False
+        rekor_result = {
+            "valid": False,
+            "error": "Rekor inclusion evidence is malformed",
         }
 
     # Git binding evidence is part of the signed statement, so any tampering
@@ -148,6 +167,7 @@ def verify_offline_passport(
         "signature_valid": True,
         "content_hash_valid": content_hash_valid,
         "rekor_inclusion_valid": rekor_valid,
+        "rekor_status": rekor_status,
         "rekor_verification": rekor_result,
         "git_binding_status": (git_binding or {}).get("status"),
         "git_binding_verified": git_binding_verified,

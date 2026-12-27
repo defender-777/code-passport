@@ -477,13 +477,8 @@ def build_bundle_files(
         checkpoint_file = normalize_checkpoint(signed_checkpoint)
 
     if proof_file is not None:
-        if isinstance(proof_file.get("log_index"), int) and entry_file is not None:
-            entry_index = entry_file.get("log_index")
-            if isinstance(entry_index, int) and entry_index != proof_file["log_index"]:
-                raise BundleError(
-                    "inclusion proof log_index does not match the Rekor entry",
-                    code="evidence_mismatch",
-                )
+        # The entry's Rekor v1 log_index is global across shards; the proof's
+        # log_index is local to the signed checkpoint tree.
         if checkpoint_file is not None:
             if (
                 checkpoint_file["tree_size"] != proof_file["tree_size"]

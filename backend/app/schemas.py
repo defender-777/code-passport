@@ -150,6 +150,7 @@ class AttestationRead(BaseModel):
     rekor_entry_url: str | None
     rekor_inclusion_proof: dict | None
     rekor_verified: bool
+    rekor_status: str = "rekor_not_configured"
     created_at: datetime
 
 

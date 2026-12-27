@@ -297,6 +297,49 @@ def test_approved_artifact_proceeds_to_attestation(client):
     assert response.json()["data"]["artifact_id"] == artifact["id"]
 
 
+def test_verified_rekor_status_persists_and_is_exposed_by_passport_api(client):
+    owner = create_account(client, "owner@example.com", "owner")
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+
+    class VerifiedRekorService:
+        async def create_attestation(self, artifact, git_evidence=None):
+            return AttestationResult(
+                predicate_type="test/passport/v1",
+                statement={"artifact": artifact.content_hash},
+                dsse_envelope={"payload": "stub"},
+                signature="stub-signature",
+                rekor_log_index=4595772582,
+                rekor_uuid="a" * 80,
+                rekor_integrated_time=1767225600,
+                rekor_log_id="c" * 64,
+                rekor_entry_url="https://rekor.sigstore.dev/api/v1/log/entries/"
+                + "a" * 80,
+                rekor_inclusion_proof={"status": "inclusion_verified", "logIndex": 0},
+                rekor_verified=True,
+                rekor_status="inclusion_verified",
+            )
+
+    client.app.state.provenance_service = VerifiedRekorService()
+    artifact = create_artifact(client, owner)
+    assert approve(client, reviewer_token, artifact["id"]).status_code == 200
+    response = attest(client, owner, artifact["id"])
+    assert response.status_code == 201
+    assert response.json()["data"]["rekor_status"] == "inclusion_verified"
+
+    passport = client.get(
+        f"/api/passports/{artifact['passport_id']}", headers=auth(owner)
+    )
+    assert passport.status_code == 200
+    attestation = passport.json()["data"]["attestations"][0]
+    assert attestation["rekor_uuid"] == "a" * 80
+    assert attestation["rekor_log_index"] == 4595772582
+    assert attestation["rekor_verified"] is True
+    assert attestation["rekor_status"] == "inclusion_verified"
+    assert attestation["rekor_inclusion_proof"]["logIndex"] == 0
+
+
 def test_duplicate_approve_does_not_corrupt_persisted_state(client):
     owner = create_account(client, "owner@example.com", "owner")
     reviewer_token = create_account(

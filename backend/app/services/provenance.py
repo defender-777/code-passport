@@ -23,6 +23,7 @@ class AttestationResult:
     rekor_entry_url: str | None = None
     rekor_inclusion_proof: dict | None = None
     rekor_verified: bool = False
+    rekor_status: str = "rekor_not_configured"
 
 
 class ProvenanceUnavailableError(RuntimeError):
@@ -52,6 +53,7 @@ class Ed25519RekorProvenanceService:
         rekor_url: str | None = None,
         trusted_rekor_public_key: str | None = None,
         rekor_origin: str | None = None,
+        rekor_timeout: float | None = None,
     ):
         self.rekor_enabled = (
             os.getenv("REKOR_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
@@ -65,6 +67,7 @@ class Ed25519RekorProvenanceService:
             "REKOR_PUBLIC_KEY"
         )
         self.rekor_origin = rekor_origin or os.getenv("REKOR_ORIGIN")
+        self.rekor_timeout = rekor_timeout or float(os.getenv("REKOR_TIMEOUT", "30"))
 
     async def create_attestation(
         self, artifact: CodeArtifact, git_evidence: dict | None = None
@@ -76,9 +79,15 @@ class Ed25519RekorProvenanceService:
                 )
             from agent.passport_service import create_attestation
             from app.services.git_binding import evaluate_git_evidence
+            from crypto.dsse import verify_envelope
             from crypto.intoto import PREDICATE_TYPE
-            from crypto.rekor import RekorClient
-            from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
+            from crypto.rekor import RekorClient, entry_binds_envelope
+            from crypto.rekor_proof import (
+                RekorProofError,
+                verify_rekor_inclusion,
+                verify_signed_checkpoint,
+            )
+            from cryptography.hazmat.primitives import serialization
 
             authorship = artifact.authorship_type.upper()
             if authorship not in {
@@ -129,61 +138,131 @@ class Ed25519RekorProvenanceService:
             public_pem = signed["public_key_pem"]
             rekor_data: dict = {}
             verified = False
+            status = (
+                "rekor_disabled" if not self.rekor_enabled else "rekor_not_configured"
+            )
             if self.rekor_enabled:
-                client = RekorClient(base_url=self.rekor_url, enabled=True)
+                try:
+                    signer_key = serialization.load_pem_public_key(
+                        public_pem.encode("utf-8")
+                    )
+                    envelope_validation = verify_envelope(envelope, signer_key)
+                except Exception as exc:  # noqa: BLE001
+                    raise ProvenanceUnavailableError(
+                        f"Generated DSSE envelope failed validation: {exc}"
+                    ) from exc
+                if not envelope_validation.get("valid"):
+                    raise ProvenanceUnavailableError(
+                        "Generated DSSE envelope failed signature validation: "
+                        + str(envelope_validation.get("error"))
+                    )
+
+                client = RekorClient(
+                    base_url=self.rekor_url,
+                    timeout=self.rekor_timeout,
+                    enabled=True,
+                )
                 rekor_data = await asyncio.to_thread(
                     client.submit_attestation, envelope, public_pem
                 )
-                if rekor_data.get("ok"):
-                    # Retrieve the entry independently; never trust the
-                    # submission response alone as evidence of inclusion.
+                if not rekor_data.get("ok"):
+                    status = "submission_failed"
+                else:
+                    status = "submission_succeeded_entry_retrieval_pending"
                     fetched = await asyncio.to_thread(
                         client.get_entry, rekor_data.get("uuid")
                     )
                     if not fetched.get("ok"):
                         rekor_data["verification_error"] = fetched.get(
-                            "error", "entry retrieval failed"
+                            "error", "independent entry retrieval failed"
                         )
                         rekor_data["verification_code"] = fetched.get("code")
                     else:
-                        record = fetched.get("raw") or {}
-                        rekor_data["log_index"] = record.get("logIndex")
-                        rekor_data["integrated_time"] = record.get("integratedTime")
-                        rekor_data["log_id"] = record.get("logID")
-                        verification = record.get("verification") or {}
-                        inclusion = verification.get("inclusionProof")
-                        canonical_body = record.get("body")
-                        proof = None
-                        if isinstance(inclusion, dict):
-                            proof = {
-                                "logIndex": inclusion.get("logIndex"),
-                                "treeSize": inclusion.get("treeSize"),
-                                "rootHash": inclusion.get("rootHash"),
-                                "hashes": inclusion.get("hashes", []),
-                                "checkpoint": inclusion.get("checkpoint"),
-                            }
-                            if isinstance(canonical_body, str):
-                                proof["canonicalized_entry_b64"] = canonical_body
-                        if (
-                            proof
-                            and isinstance(canonical_body, str)
-                            and self.trusted_rekor_public_key
-                        ):
-                            try:
-                                canonicalized = base64.b64decode(
-                                    canonical_body, validate=True
+                        rekor_data["log_index"] = fetched.get("log_index")
+                        rekor_data["integrated_time"] = fetched.get("integrated_time")
+                        rekor_data["log_id"] = fetched.get("log_id")
+                        fetched_body = fetched.get("body")
+                        binding = entry_binds_envelope(fetched_body, envelope)
+                        rekor_data["entry_binding"] = binding
+                        if not binding.get("bound"):
+                            status = "entry_binding_failed"
+                            rekor_data["verification_error"] = binding.get("reason")
+                        else:
+                            status = "entry_retrieved"
+                            record = fetched.get("raw") or {}
+                            inclusion = (record.get("verification") or {}).get(
+                                "inclusionProof"
+                            )
+                            canonical_body = record.get("body")
+                            proof = None
+                            if isinstance(inclusion, dict) and isinstance(
+                                canonical_body, str
+                            ):
+                                proof = {
+                                    "logIndex": inclusion.get("logIndex"),
+                                    "treeSize": inclusion.get("treeSize"),
+                                    "rootHash": inclusion.get("rootHash"),
+                                    "hashes": inclusion.get("hashes"),
+                                    "checkpoint": inclusion.get("checkpoint"),
+                                    "canonicalized_entry_b64": canonical_body,
+                                    "entry_binding": binding,
+                                }
+                                if not self.trusted_rekor_public_key:
+                                    rekor_data["verification_error"] = (
+                                        "REKOR_PUBLIC_KEY trust anchor is not configured"
+                                    )
+                                elif not self.rekor_origin:
+                                    rekor_data["verification_error"] = (
+                                        "REKOR_ORIGIN is not configured"
+                                    )
+                                else:
+                                    try:
+                                        checkpoint = verify_signed_checkpoint(
+                                            proof.get("checkpoint", ""),
+                                            trusted_log_public_key_pem=self.trusted_rekor_public_key,
+                                            expected_origin=self.rekor_origin,
+                                        )
+                                    except RekorProofError as exc:
+                                        status = "checkpoint_signature_invalid"
+                                        rekor_data["verification_error"] = str(exc)
+                                    else:
+                                        # The record's logIndex is global across
+                                        # Rekor v1 shards; proof.logIndex is local
+                                        # to the tree committed by this checkpoint.
+                                        # The proof verifier checks that local index
+                                        # against the signed tree size and root.
+                                        try:
+                                            verify_rekor_inclusion(
+                                                canonicalized_entry=base64.b64decode(
+                                                    canonical_body, validate=True
+                                                ),
+                                                inclusion_proof=proof,
+                                                trusted_log_public_key_pem=self.trusted_rekor_public_key,
+                                                expected_origin=self.rekor_origin,
+                                            )
+                                            verified = True
+                                            status = "inclusion_verified"
+                                        except (
+                                            RekorProofError,
+                                            ValueError,
+                                            TypeError,
+                                        ) as exc:
+                                            status = "inclusion_proof_invalid"
+                                            rekor_data["verification_error"] = str(exc)
+                            else:
+                                rekor_data["verification_error"] = (
+                                    "retrieved entry has no inclusion proof"
                                 )
-                                verify_rekor_inclusion(
-                                    canonicalized_entry=canonicalized,
-                                    inclusion_proof=proof,
-                                    trusted_log_public_key_pem=self.trusted_rekor_public_key,
-                                    expected_origin=self.rekor_origin,
-                                )
-                                verified = True
-                            except (RekorProofError, ValueError, TypeError):
-                                verified = False
-                        rekor_data["inclusion_proof"] = proof
-                        rekor_data["verified"] = verified
+                            rekor_data["inclusion_proof"] = proof
+
+            evidence = rekor_data.get("inclusion_proof")
+            if not isinstance(evidence, dict):
+                evidence = {}
+            evidence["status"] = status
+            if rekor_data.get("entry_binding"):
+                evidence["entry_binding"] = rekor_data["entry_binding"]
+            if rekor_data.get("verification_error"):
+                evidence["verification_error"] = rekor_data["verification_error"]
             return AttestationResult(
                 predicate_type=statement.get("predicateType", PREDICATE_TYPE),
                 statement=statement,
@@ -194,8 +273,9 @@ class Ed25519RekorProvenanceService:
                 rekor_integrated_time=rekor_data.get("integrated_time"),
                 rekor_log_id=rekor_data.get("log_id"),
                 rekor_entry_url=rekor_data.get("entry_url"),
-                rekor_inclusion_proof=rekor_data.get("inclusion_proof"),
+                rekor_inclusion_proof=evidence,
                 rekor_verified=verified,
+                rekor_status=status,
             )
         except ProvenanceUnavailableError:
             raise

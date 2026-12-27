@@ -57,7 +57,7 @@ def make_rekor_record(
     envelope: dict[str, Any],
     public_key_pem: str,
     *,
-    uuid: str = "a" * 64,
+    uuid: str | None = None,
     log_id: str = "c" * 64,
     origin: str = "rekor.sigstore.dev",
     checkpoint_key: dict[str, str] | None = None,
@@ -69,6 +69,7 @@ def make_rekor_record(
     tamper_binding: bool = False,
     tree_size: int = 1,
     log_index: int = 0,
+    proof_log_index: int | None = None,
 ) -> dict[str, Any]:
     """Build a Rekor-API-shaped record for a signed DSSE envelope."""
     payload = base64.b64decode(envelope["payload"])
@@ -97,11 +98,13 @@ def make_rekor_record(
         body["spec"]["payloadHash"]["value"] = "0" * 64
     body_bytes = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
     leaf_hash = hashlib.sha256(b"\x00" + body_bytes).hexdigest()
+    uuid = uuid or leaf_hash
+    proof_log_index = log_index if proof_log_index is None else proof_log_index
     if tree_size == 1:
         hashes: list[str] = []
         root_hash = leaf_hash
-        log_index = 0
-    elif tree_size == 2 and log_index == 0:
+        proof_log_index = 0
+    elif tree_size == 2 and proof_log_index == 0:
         sibling = hashlib.sha256(b"1sibling").hexdigest()
         hashes = [sibling]
         root_hash = hashlib.sha256(
@@ -117,7 +120,7 @@ def make_rekor_record(
         if tamper_proof:
             proof_root = "0" * 64
         inclusion: dict[str, Any] = {
-            "logIndex": log_index,
+            "logIndex": proof_log_index,
             "treeSize": tree_size,
             "rootHash": proof_root,
             "hashes": proof_hashes,

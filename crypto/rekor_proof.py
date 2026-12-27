@@ -15,6 +15,37 @@ class RekorProofError(ValueError):
     """Invalid or untrusted Rekor inclusion evidence."""
 
 
+def rekor_public_key_fingerprint(public_key_pem: str | bytes) -> dict[str, str]:
+    """Validate a supported Rekor public key and return its Sigstore key ID.
+
+    Sigstore's TUF trusted-root ``logId.keyId`` is base64(SHA-256(DER SPKI));
+    that fingerprint is also the four-byte key hint prefix in signed notes.
+    """
+    try:
+        raw_key = (
+            public_key_pem.encode("utf-8")
+            if isinstance(public_key_pem, str)
+            else public_key_pem
+        )
+        key = serialization.load_pem_public_key(raw_key)
+    except (TypeError, ValueError) as exc:
+        raise RekorProofError(f"invalid Rekor public-key PEM: {exc}") from exc
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        if not isinstance(key.curve, ec.SECP256R1):
+            raise RekorProofError("Rekor ECDSA public key must use P-256")
+    elif not isinstance(key, (ed25519.Ed25519PublicKey, rsa.RSAPublicKey)):
+        raise RekorProofError("unsupported Rekor public-key algorithm")
+    der = key.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    digest = hashlib.sha256(der).digest()
+    return {
+        "key_id": base64.b64encode(digest).decode("ascii"),
+        "fingerprint_sha256": digest.hex(),
+    }
+
+
 def _leaf_hash(data: bytes) -> bytes:
     return hashlib.sha256(b"\x00" + data).digest()
 
@@ -147,7 +178,10 @@ def verify_rekor_inclusion(
     index, size = inclusion_proof.get("logIndex"), inclusion_proof.get("treeSize")
     root, hashes = inclusion_proof.get("rootHash"), inclusion_proof.get("hashes")
     if (
-        not isinstance(index, int)
+        isinstance(index, bool)
+        or not isinstance(index, int)
+        or isinstance(size, bool)
+        or not isinstance(size, int)
         or size != checkpoint["tree_size"]
         or root != checkpoint["root_hash"]
         or not isinstance(hashes, list)

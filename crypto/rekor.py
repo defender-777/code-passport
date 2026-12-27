@@ -31,6 +31,15 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _entry_uuid_matches(uuid: str, canonical_body: bytes) -> bool:
+    if len(uuid) not in {64, 80} or any(
+        char not in "0123456789abcdefABCDEF" for char in uuid
+    ):
+        return False
+    leaf_hash = hashlib.sha256(b"\x00" + canonical_body).hexdigest()
+    return uuid.lower().endswith(leaf_hash)
+
+
 class RekorClient:
     """Thin Sigstore Rekor API client for DSSE envelopes."""
 
@@ -107,6 +116,26 @@ class RekorClient:
                     "code": "missing_public_key",
                 }
 
+        try:
+            signing_key = serialization.load_pem_public_key(
+                public_key_pem.encode("utf-8")
+            )
+            envelope_check = verify_envelope(envelope, signing_key)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": f"DSSE envelope could not be validated: {exc}",
+                "code": "invalid_envelope",
+            }
+        if not envelope_check.get("valid"):
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": envelope_check.get("error", "DSSE signature is invalid"),
+                "code": "invalid_envelope",
+            }
+
         entry = {
             "kind": "dsse",
             "apiVersion": "0.0.1",
@@ -163,13 +192,40 @@ class RekorClient:
                 f"Rekor returned non-JSON response: {exc}",
                 code="rekor_invalid_response",
             )
-        if not isinstance(body, dict) or not body:
+        if not isinstance(body, dict) or len(body) != 1:
             return self._unavailable(
-                "Rekor returned an empty entry response", code="rekor_invalid_response"
+                "Rekor returned an invalid entry response",
+                code="rekor_invalid_response",
             )
 
         uuid = next(iter(body.keys()))
-        record = body[uuid] if isinstance(body[uuid], dict) else {}
+        record = body[uuid]
+        if (
+            not isinstance(uuid, str)
+            or not uuid
+            or not isinstance(record, dict)
+            or not isinstance(record.get("logIndex"), int)
+            or isinstance(record.get("logIndex"), bool)
+            or not isinstance(record.get("integratedTime"), int)
+            or isinstance(record.get("integratedTime"), bool)
+            or not isinstance(record.get("logID"), str)
+            or len(record["logID"]) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in record["logID"])
+        ):
+            return self._unavailable(
+                "Rekor returned an incomplete entry reference",
+                code="rekor_invalid_response",
+            )
+        encoded_body = record.get("body")
+        try:
+            canonical_body = base64.b64decode(encoded_body, validate=True)
+        except (TypeError, ValueError):
+            canonical_body = b""
+        if not _entry_uuid_matches(uuid, canonical_body):
+            return self._unavailable(
+                "Rekor submission UUID does not end in the RFC 6962 leaf hash of its canonical entry body",
+                code="rekor_invalid_response",
+            )
         result = {
             "ok": True,
             "rekor_available": True,
@@ -232,18 +288,36 @@ class RekorClient:
         try:
             body = response.json()
         except Exception as exc:  # noqa: BLE001
-            return self._unavailable(
-                f"Rekor returned non-JSON response: {exc}",
-                code="rekor_invalid_response",
-            )
-        record = body.get(uuid) if isinstance(body, dict) and uuid in body else None
-        if record is None and isinstance(body, dict) and len(body) == 1:
-            record = next(val for val in body.values() if isinstance(val, dict))
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": f"Rekor returned non-JSON response: {exc}",
+                "code": "rekor_invalid_response",
+            }
+        record = body.get(uuid) if isinstance(body, dict) else None
         if not isinstance(record, dict):
-            return self._unavailable(
-                "Rekor response did not contain an entry", code="rekor_invalid_response"
-            )
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": "Rekor response did not contain the requested UUID",
+                "code": "rekor_invalid_response",
+            }
         decoded = self._decode_record(record)
+        if not isinstance(decoded, dict):
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": "Rekor entry body could not be decoded as a JSON object",
+                "code": "rekor_invalid_response",
+            }
+        canonical_body = base64.b64decode(record["body"], validate=True)
+        if not _entry_uuid_matches(uuid, canonical_body):
+            return {
+                "ok": False,
+                "rekor_available": True,
+                "error": "Rekor UUID does not end in the RFC 6962 leaf hash of the independently retrieved entry body",
+                "code": "rekor_uuid_mismatch",
+            }
         return {
             "ok": True,
             "rekor_available": True,
@@ -263,8 +337,9 @@ class RekorClient:
         if not isinstance(body, str):
             return None
         try:
-            decoded = base64.b64decode(body)
-            return json.loads(decoded.decode("utf-8"))
+            decoded = base64.b64decode(body, validate=True)
+            parsed = json.loads(decoded.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
         except Exception:  # noqa: BLE001
             return None
 
@@ -314,7 +389,8 @@ class RekorClient:
                 hash_matches.append(value in candidates)
         hash_match = all(hash_matches) if hash_matches else None
 
-        verified = signature_valid and (hash_match is not False)
+        binding = entry_binds_envelope(body, envelope)
+        verified = signature_valid and binding["bound"]
         return {
             "ok": True,
             "rekor_available": True,
@@ -327,6 +403,10 @@ class RekorClient:
             "signature_valid": signature_valid,
             "signature_error": signature_error,
             "hash_match": hash_match,
+            "entry_binding": binding,
+            "code": "inclusion_binding_verified"
+            if verified
+            else "entry_binding_failed",
             "entry_hashes": checked_hashes,
             "entry_body": body,
         }

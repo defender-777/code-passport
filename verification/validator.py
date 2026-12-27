@@ -973,14 +973,9 @@ def _check_rekor_evidence(
             "rekor_leaf_mismatch",
             details,
         )
-    if entry_meta.get("log_index") is not None and proof.get(
-        "log_index"
-    ) != entry_meta.get("log_index"):
-        return _rekor_fail(
-            "inclusion proof log_index does not match the Rekor entry",
-            "rekor_log_index_mismatch",
-            details,
-        )
+    # Rekor v1's entry metadata can expose a global index across shards,
+    # whereas proof.log_index is local to the checkpoint's Merkle tree.
+    # The proof verifier below validates that local index against tree_size.
     proof_log_id = proof.get("log_id")
     if isinstance(proof_log_id, str) and entry_log_id_norm is not None:
         if str(proof_log_id).lower().removeprefix("sha256:") != entry_log_id_norm:

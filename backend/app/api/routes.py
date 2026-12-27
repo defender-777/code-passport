@@ -52,8 +52,12 @@ from app.services.review_authorization import (
 from app.services.generation import GenerationService, GenerationUnavailableError
 from app.services.provenance import ProvenanceService, ProvenanceUnavailableError
 from crypto.offline import verify_offline_passport
-from crypto.rekor import RekorClient
-from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
+from crypto.rekor import RekorClient, entry_binds_envelope
+from crypto.rekor_proof import (
+    RekorProofError,
+    verify_rekor_inclusion,
+    verify_signed_checkpoint,
+)
 from app.services.risk import RiskAssessmentService
 
 router = APIRouter()
@@ -453,6 +457,7 @@ def export_passport_bundle(
                 "entry_url": attestation.rekor_entry_url,
                 "inclusion_proof": attestation.rekor_inclusion_proof,
                 "verified_at_creation": attestation.rekor_verified,
+                "status": attestation.rekor_status,
             },
         },
     }
@@ -501,8 +506,14 @@ async def retrieve_and_verify_rekor_evidence(
         raise HTTPException(
             status_code=503, detail="REKOR_PUBLIC_KEY trust anchor is not configured"
         )
+    if not settings.rekor_origin:
+        raise HTTPException(status_code=503, detail="REKOR_ORIGIN is not configured")
     attestation = artifact.attestations[0]
-    client = RekorClient(base_url=settings.rekor_url, enabled=True)
+    client = RekorClient(
+        base_url=settings.rekor_url,
+        timeout=settings.rekor_timeout,
+        enabled=True,
+    )
     fetched = await asyncio.to_thread(client.get_entry, attestation.rekor_uuid)
     if not fetched.get("ok"):
         raise HTTPException(
@@ -526,6 +537,38 @@ async def retrieve_and_verify_rekor_evidence(
     }
     try:
         canonicalized = base64.b64decode(encoded_body, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=502, detail="Rekor entry body is invalid"
+        ) from exc
+    binding = entry_binds_envelope(fetched.get("body"), attestation.dsse_envelope)
+    proof["entry_binding"] = binding
+    if not binding.get("bound"):
+        proof.update(
+            status="entry_binding_failed",
+            verification_error=binding.get("reason"),
+        )
+        attestation.rekor_verified = False
+        attestation.rekor_inclusion_proof = proof
+        db.commit()
+        return {
+            "data": {
+                "valid": False,
+                "status": "entry_binding_failed",
+                "error": binding.get("reason"),
+                "uuid": attestation.rekor_uuid,
+            }
+        }
+    try:
+        checkpoint = verify_signed_checkpoint(
+            proof.get("checkpoint", ""),
+            trusted_log_public_key_pem=settings.rekor_public_key,
+            expected_origin=settings.rekor_origin,
+        )
+        # Rekor v1's top-level log_index is global across shards; the inclusion
+        # proof's logIndex is local to the tree named by the signed checkpoint.
+        # verify_rekor_inclusion validates that proof index against the signed
+        # tree size and root, so the two index values are not interchangeable.
         verified = verify_rekor_inclusion(
             canonicalized_entry=canonicalized,
             inclusion_proof=proof,
@@ -533,22 +576,34 @@ async def retrieve_and_verify_rekor_evidence(
             expected_origin=settings.rekor_origin,
         )
     except (RekorProofError, ValueError, TypeError) as exc:
+        checkpoint_failed = (
+            "checkpoint" in str(exc).lower() or "signature" in str(exc).lower()
+        )
+        verification_status = (
+            "checkpoint_signature_invalid"
+            if checkpoint_failed
+            else "inclusion_proof_invalid"
+        )
+        proof.update(status=verification_status, verification_error=str(exc))
         attestation.rekor_verified = False
         attestation.rekor_inclusion_proof = proof
         db.commit()
         return {
             "data": {
                 "valid": False,
+                "status": verification_status,
                 "error": str(exc),
                 "uuid": attestation.rekor_uuid,
             }
         }
+    proof["status"] = "inclusion_verified"
     attestation.rekor_inclusion_proof = proof
     attestation.rekor_verified = True
     db.commit()
     return {
         "data": {
             "valid": True,
+            "status": "inclusion_verified",
             "uuid": attestation.rekor_uuid,
             "log_index": fetched.get("log_index"),
             "integrated_time": fetched.get("integrated_time"),

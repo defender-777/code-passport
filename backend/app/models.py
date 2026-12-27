@@ -166,6 +166,18 @@ class Attestation(Base):
     )
     artifact: Mapped[CodeArtifact] = relationship(back_populates="attestations")
 
+    @property
+    def rekor_status(self) -> str:
+        evidence = self.rekor_inclusion_proof or {}
+        status = evidence.get("status") if isinstance(evidence, dict) else None
+        if isinstance(status, str):
+            return status
+        if self.rekor_verified:
+            return "inclusion_verified"
+        if self.rekor_uuid:
+            return "submission_succeeded_entry_retrieval_pending"
+        return "rekor_not_configured"
+
 
 class ApprovalAuditLog(Base):
     """Append-only decision record. No API exposes update or delete operations."""

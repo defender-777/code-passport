@@ -57,7 +57,7 @@ def _bundle():
                 statement, load_private_key(pair["private_key_pem"])
             ),
             "rekor": {
-                "uuid": hashlib.sha256(entry).hexdigest(),
+                "uuid": hashlib.sha256(b"\x00" + entry).hexdigest(),
                 "inclusion_proof": {
                     "logIndex": 0,
                     "treeSize": 1,

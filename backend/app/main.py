@@ -66,6 +66,7 @@ def create_app(
             rekor_url=settings.rekor_url,
             trusted_rekor_public_key=settings.rekor_public_key,
             rekor_origin=settings.rekor_origin,
+            rekor_timeout=settings.rekor_timeout,
         )
     )
     application.add_middleware(

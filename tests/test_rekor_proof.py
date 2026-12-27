@@ -112,3 +112,40 @@ def test_accepts_ecdsa_sigstore_checkpoint_key():
     )
     result = verify_signed_checkpoint(checkpoint, trusted_log_public_key_pem=public_pem)
     assert result["valid"] is True
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["origin", "signature", "tree_size", "root_hash", "log_index", "proof_hash"],
+)
+def test_rejects_tampered_checkpoint_or_inclusion_metadata(tamper):
+    public, entry, proof = _fixture()
+    changed = dict(proof)
+    if tamper == "origin":
+        with pytest.raises(RekorProofError):
+            verify_rekor_inclusion(
+                canonicalized_entry=entry,
+                inclusion_proof=changed,
+                trusted_log_public_key_pem=public,
+                expected_origin="attacker.example.test",
+            )
+        return
+    if tamper == "signature":
+        changed["checkpoint"] = changed["checkpoint"].replace(
+            "— rekor.example.test", "— attacker.example.test"
+        )
+    elif tamper == "tree_size":
+        changed["treeSize"] = 2
+    elif tamper == "root_hash":
+        changed["rootHash"] = "00" * 32
+    elif tamper == "log_index":
+        changed["logIndex"] = 1
+    else:
+        changed["hashes"] = ["00" * 32]
+    with pytest.raises(RekorProofError):
+        verify_rekor_inclusion(
+            canonicalized_entry=entry,
+            inclusion_proof=changed,
+            trusted_log_public_key_pem=public,
+            expected_origin="rekor.example.test",
+        )

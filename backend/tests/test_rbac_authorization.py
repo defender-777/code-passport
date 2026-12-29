@@ -161,7 +161,9 @@ def test_full_rbac_workflow(client):
     )
 
     # --- Owner attestation on the approved artifact (real Ed25519 DSSE) ---
-    attested = client.post(f"/api/artifacts/{artifact['id']}/attest", headers=owner_headers)
+    attested = client.post(
+        f"/api/artifacts/{artifact['id']}/attest", headers=owner_headers
+    )
     assert attested.status_code == 201, attested.text
     passport = client.get(
         f"/api/passports/{artifact['passport_id']}", headers=owner_headers
@@ -179,16 +181,12 @@ def test_full_rbac_workflow(client):
     assert users.status_code == 200, users.text
     users_data = users.json()["data"]
     assert users_data["total"] == 4
-    target = next(
-        u for u in users_data["items"] if u["email"] == "plain@example.com"
-    )
+    target = next(u for u in users_data["items"] if u["email"] == "plain@example.com")
     admin_row = next(
         u for u in users_data["items"] if u["email"] == "admin@example.com"
     )
 
-    search = client.get(
-        "/api/admin/users?query=plain", headers=admin_headers
-    )
+    search = client.get("/api/admin/users?query=plain", headers=admin_headers)
     assert search.status_code == 200
     assert search.json()["data"]["total"] == 1
 
@@ -238,9 +236,7 @@ def test_full_rbac_workflow(client):
     }
     assert {e["reason"] for e in entries} == {"onboarding", "rotation"}
     assert all(e["admin_id"] is not None for e in entries)
-    assert all(
-        e["target_user_id"] == target["id"] for e in entries
-    )
+    assert all(e["target_user_id"] == target["id"] for e in entries)
 
 
 def test_invalid_credentials_are_rejected_in_any_section(client):

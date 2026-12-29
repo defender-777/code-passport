@@ -69,9 +69,7 @@ def main() -> None:
                 )
             )
             db.commit()
-            print(
-                f"Updated {args.email} role from {previous_role} to {args.role}"
-            )
+            print(f"Updated {args.email} role from {previous_role} to {args.role}")
             return
         db.add(
             User(

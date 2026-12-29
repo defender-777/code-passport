@@ -116,6 +116,4 @@ def list_role_audit(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ApiResponse(
-        data=[RoleAuditRead.model_validate(event) for event in events]
-    )
+    return ApiResponse(data=[RoleAuditRead.model_validate(event) for event in events])

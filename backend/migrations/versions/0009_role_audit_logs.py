@@ -34,17 +34,13 @@ def upgrade() -> None:
             nullable=False,
         ),
     )
-    op.create_index(
-        "ix_role_audit_logs_admin_id", "role_audit_logs", ["admin_id"]
-    )
+    op.create_index("ix_role_audit_logs_admin_id", "role_audit_logs", ["admin_id"])
     op.create_index(
         "ix_role_audit_logs_target_user_id", "role_audit_logs", ["target_user_id"]
     )
 
 
 def downgrade() -> None:
-    op.drop_index(
-        "ix_role_audit_logs_target_user_id", table_name="role_audit_logs"
-    )
+    op.drop_index("ix_role_audit_logs_target_user_id", table_name="role_audit_logs")
     op.drop_index("ix_role_audit_logs_admin_id", table_name="role_audit_logs")
     op.drop_table("role_audit_logs")

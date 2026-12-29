@@ -44,9 +44,7 @@ from app.schemas import (
 from app.security import get_current_user
 from app.services.review_authorization import can_read_artifact
 
-router = APIRouter(
-    prefix="/api/development-passports", tags=["development-passports"]
-)
+router = APIRouter(prefix="/api/development-passports", tags=["development-passports"])
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
@@ -133,10 +131,12 @@ def _session_snapshot(db: Session, session: DevelopmentSession) -> dict:
     }
 
 
-def _build_summary(
-    db: Session, sessions: list[DevelopmentSession], title: str
-) -> dict:
-    snapshots = [_session_snapshot(db, session) for session in sessions]
+def _build_summary(db: Session, sessions: list[DevelopmentSession], title: str) -> dict:
+    # Deterministic ordering: the same sessions must produce a byte-identical
+    # summary (and therefore the same evidence digest) at creation and at
+    # submission time, regardless of query return order.
+    ordered = sorted(sessions, key=lambda s: (s.started_at, str(s.id)))
+    snapshots = [_session_snapshot(db, session) for session in ordered]
     summary = {
         "schema_version": "code-passport.development-passport.v1",
         "title": title,
@@ -196,23 +196,6 @@ def create_development_passport(
                 detail=f"Development session {session_id} not found",
             )
         sessions.append(session)
-    existing = (
-        db.scalar(
-            select(DevelopmentPassport.id).where(
-                DevelopmentPassport.owner_id == user.id,
-                DevelopmentPassport.session_ids.contains(
-                    [str(session.id) for session in sessions]
-                ),
-            )
-        )
-        if len(sessions) == 1
-        else None
-    )
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A development passport already covers this session",
-        )
     summary = _build_summary(db, sessions, payload.title)
     digest = hashlib.sha256(_canonical(summary).encode("utf-8")).hexdigest()
     session_key = {str(session.id) for session in sessions}
@@ -234,9 +217,7 @@ def create_development_passport(
         evidence_digest=digest,
         event_count=sum(s["counts"]["events"] for s in summary["sessions"]),
         commit_count=sum(s["counts"]["commits"] for s in summary["sessions"]),
-        agent_event_count=sum(
-            s["counts"]["agent_events"] for s in summary["sessions"]
-        ),
+        agent_event_count=sum(s["counts"]["agent_events"] for s in summary["sessions"]),
         attribution_classification="inconclusive",
     )
     db.add(passport)
@@ -306,7 +287,9 @@ def get_development_passport(
     return ApiResponse(data=_passport_read(passport))
 
 
-@router.post("/{passport_id}/submit", response_model=ApiResponse[DevelopmentPassportRead])
+@router.post(
+    "/{passport_id}/submit", response_model=ApiResponse[DevelopmentPassportRead]
+)
 def submit_development_passport(
     passport_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[DevelopmentPassportRead]:
@@ -320,9 +303,7 @@ def submit_development_passport(
     sessions = list(
         db.scalars(
             select(DevelopmentSession).where(
-                DevelopmentSession.id.in_(
-                    [UUID(sid) for sid in passport.session_ids]
-                ),
+                DevelopmentSession.id.in_([UUID(sid) for sid in passport.session_ids]),
                 DevelopmentSession.owner_id == user.id,
             )
         ).all()

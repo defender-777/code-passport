@@ -98,7 +98,9 @@ def test_session_pause_resume_reopen_lifecycle(client):
     headers = auth(client, "owner@example.com")
     session = create_session(client, headers)
 
-    paused = client.post(f"/api/development-sessions/{session['id']}/pause", headers=headers)
+    paused = client.post(
+        f"/api/development-sessions/{session['id']}/pause", headers=headers
+    )
     assert paused.status_code == 200, paused.text
     assert paused.json()["data"]["status"] == "paused"
 
@@ -106,7 +108,9 @@ def test_session_pause_resume_reopen_lifecycle(client):
     synced = submit_events(client, headers, session["id"], [file_event(session["id"])])
     assert synced.status_code == 201, synced.text
 
-    resumed = client.post(f"/api/development-sessions/{session['id']}/resume", headers=headers)
+    resumed = client.post(
+        f"/api/development-sessions/{session['id']}/resume", headers=headers
+    )
     assert resumed.status_code == 200, resumed.text
     assert resumed.json()["data"]["status"] == "active"
 
@@ -149,13 +153,19 @@ def test_agent_activity_ingestion_classification_and_dedup(client):
     session = create_session(client, headers)
 
     first = submit_events(
-        client, headers, session["id"], [file_event(session["id"]), agent_event(session["id"])]
+        client,
+        headers,
+        session["id"],
+        [file_event(session["id"]), agent_event(session["id"])],
     )
     assert first.status_code == 201, first.text
     assert first.json()["data"]["accepted"] == 2
 
     replay = submit_events(
-        client, headers, session["id"], [file_event(session["id"]), agent_event(session["id"])]
+        client,
+        headers,
+        session["id"],
+        [file_event(session["id"]), agent_event(session["id"])],
     )
     assert replay.status_code == 201
     assert replay.json()["data"]["accepted"] == 0
@@ -179,7 +189,9 @@ def test_agent_activity_ingestion_classification_and_dedup(client):
     assert activity.json()["data"]["event_counts"]["agent_activity"] == 1
 
     # Invalid classification is rejected by the schema contract.
-    bad = agent_event(session["id"], event_id="evt-agent-bad", classification="NOT_A_CLASS")
+    bad = agent_event(
+        session["id"], event_id="evt-agent-bad", classification="NOT_A_CLASS"
+    )
     rejected = submit_events(client, headers, session["id"], [bad])
     assert rejected.status_code == 422
 
@@ -212,7 +224,9 @@ def test_cross_user_session_and_passport_access_denied(client):
     session = create_session(client, owner_headers)
 
     assert (
-        submit_events(client, other_headers, session["id"], [file_event(session["id"])]).status_code
+        submit_events(
+            client, other_headers, session["id"], [file_event(session["id"])]
+        ).status_code
         == 404
     )
     assert (
@@ -254,14 +268,20 @@ def test_development_passport_lifecycle_and_review_binding(client):
     reviewer_headers = auth(client, "reviewer@example.com")
     admin_headers = auth(client, "admin@example.com")
 
-    session_one = create_session(client, owner_headers, repo="repo-a", branch="feat/one")
-    submit_events(client, owner_headers, session_one["id"], [file_event(session_one["id"])])
+    session_one = create_session(
+        client, owner_headers, repo="repo-a", branch="feat/one"
+    )
+    submit_events(
+        client, owner_headers, session_one["id"], [file_event(session_one["id"])]
+    )
     # Only one active session per repository: pause before opening the next.
     paused_one = client.post(
         f"/api/development-sessions/{session_one['id']}/pause", headers=owner_headers
     )
     assert paused_one.status_code == 200, paused_one.text
-    session_two = create_session(client, owner_headers, repo="repo-a", branch="feat/two")
+    session_two = create_session(
+        client, owner_headers, repo="repo-a", branch="feat/two"
+    )
     submit_events(
         client,
         owner_headers,
@@ -305,7 +325,9 @@ def test_development_passport_lifecycle_and_review_binding(client):
     assert empty.status_code == 422
 
     # Session evidence change after creation blocks silent evidence replacement.
-    session_three = create_session(client, owner_headers, repo="repo-c", branch="feat/three")
+    session_three = create_session(
+        client, owner_headers, repo="repo-c", branch="feat/three"
+    )
     third = client.post(
         "/api/development-passports",
         headers=owner_headers,

@@ -82,7 +82,13 @@ def upgrade() -> None:
             nullable=False,
             server_default="inconclusive",
         ),
-        sa.Column("artifact_id", sa.Uuid(), sa.ForeignKey("code_artifacts.id"), nullable=True, unique=True),
+        sa.Column(
+            "artifact_id",
+            sa.Uuid(),
+            sa.ForeignKey("code_artifacts.id"),
+            nullable=True,
+            unique=True,
+        ),
         sa.Column("submitted_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",

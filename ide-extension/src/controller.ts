@@ -131,8 +131,8 @@ export class PassportController implements vscode.Disposable {
       void this.handleAuthChange();
     });
     this.repoService = new RepoService(logger);
-    this.agentRegistry.register(new CopilotAdapter());
-    this.agentRegistry.register(new ContinueAdapter());
+    this.agentRegistry.register(CopilotAdapter);
+    this.agentRegistry.register(ContinueAdapter);
     this.agentRegistry.register(new CursorAdapter());
     this.tracker = new FileActivityTracker(this.repoService, {
       getHashFileContents: () => readConfig().hashFileContents,

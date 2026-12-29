@@ -70,7 +70,7 @@ export class AgentEventNormalizer {
       ),
     ]
       .filter((path) => path && !path.startsWith("/") && !path.startsWith(".."))
-      .sort();
+      .sort((a, b) => a.localeCompare(b));
     const relativePath = affectedPaths[0] ?? "agent-activity";
     const occurredAt =
       input.completedAt ?? input.startedAt ?? new Date().toISOString();

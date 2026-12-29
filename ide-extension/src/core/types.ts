@@ -9,7 +9,10 @@ export type EvidenceEventType =
   | "commit_created"
   | "repository_changed"
   | "test_run"
-  | "build_run";
+  | "build_run"
+  | "agent_activity"
+  | "session_paused"
+  | "session_resumed";
 
 export interface EvidenceEventPayload {
   event_id: string;
@@ -28,6 +31,23 @@ export interface EvidenceEventPayload {
   evidence_source: string;
 }
 
+export interface DevelopmentPassportRecord {
+  id: string;
+  passport_id: string;
+  title: string;
+  repository_identifier: string;
+  git_branch: string | null;
+  session_ids: string[];
+  evidence_digest: string;
+  event_count: number;
+  commit_count: number;
+  agent_event_count: number;
+  attribution_classification: string;
+  artifact_id: string | null;
+  submitted_at: string | null;
+  created_at: string;
+}
+
 export interface DevelopmentSessionRecord {
   id: string;
   repository_identifier: string;
@@ -35,7 +55,7 @@ export interface DevelopmentSessionRecord {
   git_branch: string | null;
   start_commit_sha: string | null;
   end_commit_sha: string | null;
-  status: "active" | "completed";
+  status: "active" | "paused" | "completed";
   started_at: string;
   ended_at: string | null;
   created_at: string;

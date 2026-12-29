@@ -26,6 +26,7 @@ import {
 } from "./core/operationEvidence";
 import {
   ActiveSession,
+  DevelopmentPassportRecord,
   EvidenceEventPayload,
   EvidenceEventType,
   EvidenceState,
@@ -39,6 +40,10 @@ import {
   TimelineUiState,
 } from "./core/types";
 import { Logger } from "./logging/output";
+import { AgentCapabilityRegistry } from "./agents/registry";
+import { CopilotAdapter } from "./agents/adapters/copilot";
+import { ContinueAdapter } from "./agents/adapters/continue";
+import { CursorAdapter } from "./agents/adapters/cursor";
 import { FileActivityTracker, RepoService } from "./repo/repoService";
 
 const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
@@ -47,6 +52,7 @@ const PENDING_COMPLETION_KEY = "codePassport.pendingCompletion.v1";
 const SESSION_COMMITS_KEY = "codePassport.sessionCommits.v1";
 const OPERATION_STATUS_KEY = "codePassport.operationStatus.v1";
 const REPOSITORY_CHANGE_KEY = "codePassport.repositoryChangeRecorded.v1";
+const PAUSED_SESSION_KEY = "codePassport.pausedSession.v1";
 const MAX_RECENT_ITEMS = 50;
 const MAX_SESSION_COMMITS = 50;
 
@@ -103,6 +109,7 @@ export class PassportController implements vscode.Disposable {
   private readonly tracker: FileActivityTracker;
   private readonly queue: EvidenceQueue;
   private readonly gitCollector: GitEvidenceCollector;
+  private readonly agentRegistry = new AgentCapabilityRegistry();
   private readonly commandRunner: CommandRunner;
   private readonly pendingTaskStarts = new Map<object, PendingTaskStart>();
   private readonly disposables: vscode.Disposable[] = [];
@@ -124,6 +131,9 @@ export class PassportController implements vscode.Disposable {
       void this.handleAuthChange();
     });
     this.repoService = new RepoService(logger);
+    this.agentRegistry.register(CopilotAdapter);
+    this.agentRegistry.register(ContinueAdapter);
+    this.agentRegistry.register(new CursorAdapter());
     this.tracker = new FileActivityTracker(this.repoService, {
       getHashFileContents: () => readConfig().hashFileContents,
       getExcludedPatterns: () => readConfig().excludedPaths,
@@ -1665,6 +1675,415 @@ export class PassportController implements vscode.Disposable {
       }
       throw error;
     }
+  }
+
+  async pauseSession(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showInformationMessage(
+        "Code Passport: No active development session to pause.",
+      );
+      return;
+    }
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to your account before pausing the session.",
+      );
+      return;
+    }
+    const repo = this.state.repo;
+    const repoRef: RepoRef = repo
+      ? {
+          identifier: repo.identifier,
+          branch: repo.branch,
+          headSha: repo.headSha ?? null,
+        }
+      : {
+          identifier: session.repositoryIdentifier,
+          branch: session.branch,
+          headSha: null,
+        };
+    try {
+      await this.attemptSync(false, false, true);
+      const pauseEvent = this.buildEvent(
+        "session_paused",
+        "session",
+        session,
+        repoRef,
+      );
+      await this.queue.enqueue([pauseEvent]);
+      await this.recordLocalActivity([pauseEvent]);
+      await this.auth.createApiClient().pauseSession(token, session.id);
+      await this.context.workspaceState.update(PAUSED_SESSION_KEY, session);
+      await this.saveActiveSession(null);
+      this.tracker.reset();
+      this.state = { ...this.state, session: null };
+      this.refreshEvidenceState();
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session paused for ${session.repositoryIdentifier}. Use "Code Passport: Resume Development Session" to continue.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not pause development session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not pause the session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  async resumeSession(): Promise<void> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to resume a paused session.",
+      );
+      return;
+    }
+    const repo = await this.refreshRepository();
+    if (!repo) {
+      void vscode.window.showErrorMessage(
+        "Code Passport: Open a folder inside a Git repository to resume a session.",
+      );
+      return;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const sessions = await api.listSessions(token, { limit: 50 });
+      const paused =
+        sessions.items.find(
+          (item) =>
+            item.status === "paused" &&
+            item.repository_identifier === repo.identifier,
+        ) ?? sessions.items.find((item) => item.status === "paused");
+      if (!paused) {
+        void vscode.window.showInformationMessage(
+          "Code Passport: No paused development session is available to resume.",
+        );
+        return;
+      }
+      await api.resumeSession(token, paused.id);
+      const session: ActiveSession = {
+        id: paused.id,
+        repositoryIdentifier: paused.repository_identifier,
+        repositoryName: paused.repository_name ?? repo.name,
+        branch: paused.git_branch ?? repo.branch,
+        startCommitSha: paused.start_commit_sha,
+        startedAt: paused.started_at,
+        eventCount: paused.event_count,
+        status: "active",
+      };
+      await this.activateSession(session, repo, false);
+      await this.context.workspaceState.update(PAUSED_SESSION_KEY, undefined);
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session resumed for ${session.repositoryIdentifier}.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not resume development session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not resume the session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  async recordAgentActivity(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Start a development session before recording agent activity.",
+      );
+      return;
+    }
+    const pathPick = await vscode.window.showInputBox({
+      title: "Code Passport: Confirm coding-agent activity",
+      prompt:
+        "Repository-relative file path(s) the agent modified (comma-separated). Never paste prompts, responses, or source content.",
+      ignoreFocusOut: true,
+    });
+    if (!pathPick?.trim()) {
+      return;
+    }
+    const agentPick = await vscode.window.showQuickPick(
+      this.agentRegistry.list().map((adapter) => ({
+        label: adapter.declaration.agentName,
+        detail:
+          adapter.declaration.integrationLimitations[0] ??
+          "user-confirmed evidence only",
+        adapter,
+      })),
+      {
+        placeHolder: "Which coding agent performed this activity?",
+        ignoreFocusOut: true,
+      },
+    );
+    if (!agentPick) {
+      return;
+    }
+    const modelPick = await vscode.window.showInputBox({
+      title: "Model identifier (optional)",
+      prompt:
+        "Provider-reported model id, or leave empty. Only supply what the agent actually reported.",
+      ignoreFocusOut: true,
+    });
+    await this.recordAgentActivityFromInput({
+      agentName: agentPick.adapter.declaration.agentName,
+      affectedPaths: pathPick
+        .split(",")
+        .map((path) => path.trim())
+        .filter(Boolean),
+      modelId: modelPick?.trim() || undefined,
+      confirmationLabel: agentPick.label,
+    });
+  }
+
+  /**
+   * Core recording path shared by the UI command and the test-only seam.
+   * Controlled inputs come only from the developer's explicit confirmation;
+   * nothing here reads agent-internal state.
+   */
+  async recordAgentActivityFromInput(input: {
+    agentName: string;
+    affectedPaths: string[];
+    modelId?: string;
+    confirmationLabel?: string;
+    completedAt?: string;
+  }): Promise<EvidenceEventPayload> {
+    const session = this.state.session;
+    if (!session) {
+      throw new Error(
+        "Start a development session before recording agent activity.",
+      );
+    }
+    const adapter = this.agentRegistry.get(input.agentName);
+    if (!adapter) {
+      throw new Error(
+        `No coding-agent adapter is registered for ${input.agentName}`,
+      );
+    }
+    const repo =
+      this.state.repo ??
+      (await this.repoService.detectRepository(readConfig().excludedPaths));
+    let branch = session.branch;
+    let headSha: string | null = session.startCommitSha ?? null;
+    if (repo) {
+      const fresh = await this.repoService.getBranchAndHead(repo.root);
+      branch = fresh.branch;
+      headSha = fresh.headSha ?? headSha;
+    }
+    const event = this.agentRegistry.normalizer.normalize(
+      {
+        agentName: input.agentName,
+        eventKind: "file-edit-confirmed",
+        affectedPaths: input.affectedPaths,
+        classification: "USER_CONFIRMED_AGENT_ACTIVITY",
+        completedAt: input.completedAt ?? new Date().toISOString(),
+        modelId: input.modelId,
+      },
+      session,
+      { branch, headSha },
+    );
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    const workingSession = { ...session, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(workingSession);
+    this.state = { ...this.state, session: workingSession };
+    this.refreshEvidenceState();
+    void vscode.window.showInformationMessage(
+      `Code Passport: Agent activity recorded for ${
+        input.confirmationLabel ?? input.agentName
+      } as user-confirmed evidence.`,
+    );
+    if (this.state.connection.status === "connected") {
+      void this.attemptSync(false, false);
+    }
+    return event;
+  }
+
+  /**
+   * Test-only seam (mirrors connectWithTestCredentials): injects controlled
+   * inputs into the real recording path so the Extension Host E2E can verify
+   * deterministic event ids and backend persistence. Refuses to run unless
+   * the explicit test flag is enabled; production behavior is unchanged.
+   */
+  async recordAgentActivityWithTestInput(
+    payload: unknown,
+  ): Promise<EvidenceEventPayload | undefined> {
+    if (!readConfig().e2eTestMode) {
+      throw new Error("Test-only command; enable codePassport.e2eTestMode");
+    }
+    const input = (payload ?? {}) as {
+      agentName?: unknown;
+      affectedPaths?: unknown;
+      modelId?: unknown;
+      completedAt?: unknown;
+    };
+    if (
+      typeof input.agentName !== "string" ||
+      !Array.isArray(input.affectedPaths)
+    ) {
+      throw new Error(
+        "Controlled test input requires agentName and affectedPaths",
+      );
+    }
+    return this.recordAgentActivityFromInput({
+      agentName: input.agentName,
+      affectedPaths: input.affectedPaths.map(String),
+      modelId: typeof input.modelId === "string" ? input.modelId : undefined,
+      confirmationLabel: "e2e-test-adapter",
+      completedAt:
+        typeof input.completedAt === "string" ? input.completedAt : undefined,
+    });
+  }
+
+  async createDevelopmentPassport(): Promise<void> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to your account to create a development passport.",
+      );
+      return;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const sessions = await api.listSessions(token, { limit: 50 });
+      const eligible = sessions.items.filter((item) => item.status !== "active");
+      if (eligible.length === 0) {
+        void vscode.window.showInformationMessage(
+          "Code Passport: Complete or pause a development session first — active sessions cannot be included.",
+        );
+        return;
+      }
+      const picks = await vscode.window.showQuickPick(
+        eligible.map((item) => ({
+          label: `${item.repository_identifier} · ${item.git_branch ?? "?"}`,
+          detail: `${item.status} · started ${item.started_at} · ${item.event_count} event(s)`,
+          id: item.id,
+        })),
+        {
+          canPickMany: true,
+          placeHolder:
+            "Select the development sessions to include in the passport",
+          ignoreFocusOut: true,
+        },
+      );
+      if (!picks || picks.length === 0) {
+        return;
+      }
+      const title = await vscode.window.showInputBox({
+        title: "Code Passport: Development passport title",
+        prompt: "A short, non-sensitive title for this unit of development work.",
+        value: `Development work · ${new Date().toISOString().slice(0, 10)}`,
+        ignoreFocusOut: true,
+      });
+      if (!title?.trim()) {
+        return;
+      }
+      const submit = await vscode.window.showInformationMessage(
+        "Submit the development passport for independent review immediately after creating it?",
+        { modal: true },
+        "Submit for review",
+      );
+      await this.createDevelopmentPassportFromInput({
+        sessionIds: picks.map((pick) => pick.id),
+        title: title.trim(),
+        submit: submit === "Submit for review",
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not create development passport", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not create the development passport — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  /**
+   * Core creation/submission path shared by the UI command and the test
+   * seam. Submission goes through the same API client and confirmation flag
+   * the production flow uses; the backend owns all validation.
+   */
+  async createDevelopmentPassportFromInput(input: {
+    sessionIds: string[];
+    title: string;
+    submit?: boolean;
+  }): Promise<DevelopmentPassportRecord> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      throw new Error(
+        "Connect to Code Passport to create a development passport.",
+      );
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const created = await api.createDevelopmentPassport(token, {
+        title: input.title,
+        session_ids: input.sessionIds,
+      });
+      if (input.submit) {
+        await api.submitDevelopmentPassport(token, created.id);
+        void vscode.window.showInformationMessage(
+          "Code Passport: Development passport submitted. Track its review in the Code Passport web application.",
+        );
+      }
+      await this.refresh();
+      return created;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Test-only seam (mirrors connectWithTestCredentials): creates a
+   * development passport from controlled inputs, or submits an existing one
+   * with ``passportId`` + ``submit: true``. Refuses without the explicit
+   * test flag; production behavior is unchanged.
+   */
+  async createDevelopmentPassportWithTestInput(
+    payload: unknown,
+  ): Promise<DevelopmentPassportRecord> {
+    if (!readConfig().e2eTestMode) {
+      throw new Error("Test-only command; enable codePassport.e2eTestMode");
+    }
+    const input = (payload ?? {}) as {
+      passportId?: unknown;
+      sessionIds?: unknown;
+      title?: unknown;
+      submit?: unknown;
+    };
+    if (typeof input.passportId === "string") {
+      if (input.submit !== true) {
+        throw new Error("Submit-only test input requires submit: true");
+      }
+      const token = await this.auth.getValidToken();
+      if (!token) {
+        throw new Error("Connect to Code Passport first.");
+      }
+      const api = this.auth.createApiClient();
+      const submitted = await api.submitDevelopmentPassport(
+        token,
+        input.passportId,
+      );
+      await this.refresh();
+      return submitted;
+    }
+    if (!Array.isArray(input.sessionIds) || typeof input.title !== "string") {
+      throw new Error("Controlled test input requires sessionIds and title");
+    }
+    return this.createDevelopmentPassportFromInput({
+      sessionIds: input.sessionIds.map(String),
+      title: input.title,
+      submit: input.submit === true,
+    });
   }
 
   async refresh(): Promise<void> {

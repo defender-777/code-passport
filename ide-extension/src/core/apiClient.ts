@@ -1,4 +1,5 @@
 import {
+  DevelopmentPassportRecord,
   DevelopmentSessionRecord,
   EvidenceEventList,
   EvidenceEventPayload,
@@ -154,7 +155,11 @@ export class CodePassportApiClient {
 
   async listSessions(
     token: string,
-    params: { status?: "active" | "completed"; limit?: number; offset?: number } = {},
+    params: {
+      status?: "active" | "paused" | "completed";
+      limit?: number;
+      offset?: number;
+    } = {},
   ): Promise<SessionList> {
     return this.request<SessionList>("/api/development-sessions", {
       token,
@@ -239,6 +244,57 @@ export class CodePassportApiClient {
     return this.request<IntegritySummary>(
       `/api/development-sessions/${encodeURIComponent(sessionId)}/integrity`,
       { token },
+    );
+  }
+
+  async pauseSession(
+    token: string,
+    sessionId: string,
+  ): Promise<DevelopmentSessionRecord> {
+    return this.request<DevelopmentSessionRecord>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/pause`,
+      { method: "POST", token },
+    );
+  }
+
+  async resumeSession(
+    token: string,
+    sessionId: string,
+  ): Promise<DevelopmentSessionRecord> {
+    return this.request<DevelopmentSessionRecord>(
+      `/api/development-sessions/${encodeURIComponent(sessionId)}/resume`,
+      { method: "POST", token },
+    );
+  }
+
+  async createDevelopmentPassport(
+    token: string,
+    payload: { title: string; session_ids: string[] },
+  ): Promise<DevelopmentPassportRecord> {
+    return this.request<DevelopmentPassportRecord>("/api/development-passports", {
+      method: "POST",
+      token,
+      body: payload,
+    });
+  }
+
+  async listDevelopmentPassports(
+    token: string,
+    params: { limit?: number; offset?: number } = {},
+  ): Promise<{ items: DevelopmentPassportRecord[]; total: number }> {
+    return this.request<{ items: DevelopmentPassportRecord[]; total: number }>(
+      "/api/development-passports",
+      { token, query: params },
+    );
+  }
+
+  async submitDevelopmentPassport(
+    token: string,
+    passportId: string,
+  ): Promise<DevelopmentPassportRecord> {
+    return this.request<DevelopmentPassportRecord>(
+      `/api/development-passports/${encodeURIComponent(passportId)}/submit`,
+      { method: "POST", token },
     );
   }
 }

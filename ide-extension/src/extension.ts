@@ -81,6 +81,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   registerCommand(context, logger, "codePassport.recordBuildRun", () =>
     controller.recordBuildRun(),
   );
+  registerCommand(context, logger, "codePassport.pauseSession", () =>
+    controller.pauseSession(),
+  );
+  registerCommand(context, logger, "codePassport.resumeSession", () =>
+    controller.resumeSession(),
+  );
+  registerCommand(context, logger, "codePassport.recordAgentActivity", () =>
+    controller.recordAgentActivity(),
+  );
+  registerCommand(context, logger, "codePassport.createDevelopmentPassport", () =>
+    controller.createDevelopmentPassport(),
+  );
+  registerCommand(context, logger, "codePassport.recordAgentActivityWithTestInput", (...args: unknown[]) =>
+    controller.recordAgentActivityWithTestInput(args[0]),
+  );
+  registerCommand(context, logger, "codePassport.createDevelopmentPassportWithTestInput", (...args: unknown[]) =>
+    controller.createDevelopmentPassportWithTestInput(args[0]),
+  );
   registerCommand(context, logger, "codePassport.refreshTimeline", () =>
     controller.refreshTimeline(),
   );

@@ -393,3 +393,37 @@ export async function changeUserRole(userId: string, role: "user" | "reviewer", 
 export async function listRoleAudit(limit = 100, offset = 0): Promise<RoleAuditEntry[]> {
   return request(`/api/admin/role-audit?limit=${limit}&offset=${offset}`);
 }
+
+export interface DevelopmentPassport {
+  id: string;
+  passport_id: string;
+  title: string;
+  repository_identifier: string;
+  git_branch: string | null;
+  session_ids: string[];
+  evidence_digest: string;
+  event_count: number;
+  commit_count: number;
+  agent_event_count: number;
+  attribution_classification: string;
+  artifact_id: string | null;
+  submitted_at: string | null;
+  created_at: string;
+}
+
+export interface DevelopmentPassportPage {
+  items: DevelopmentPassport[];
+  total: number;
+}
+
+export async function listDevelopmentPassports(limit = 20, offset = 0): Promise<DevelopmentPassportPage> {
+  return request(`/api/development-passports?limit=${limit}&offset=${offset}`);
+}
+
+export async function createDevelopmentPassport(input: { title: string; session_ids: string[] }): Promise<DevelopmentPassport> {
+  return request("/api/development-passports", { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function submitDevelopmentPassport(passportId: string): Promise<DevelopmentPassport> {
+  return request(`/api/development-passports/${encodeURIComponent(passportId)}/submit`, { method: "POST" });
+}

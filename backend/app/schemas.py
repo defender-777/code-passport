@@ -447,6 +447,107 @@ class RepositoryChangeDetails(BaseModel):
         return _reject_blank_text(value, "repository_identifier")
 
 
+class AgentActivityDetails(BaseModel):
+    """Metadata-only coding-agent activity observation.
+
+    Carries agent identity, classification, and optional hashes only. Prompt
+    text, model output, and source content are rejected by the extra="forbid"
+    contract; classification must reflect how the evidence was obtained.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_name: str = Field(min_length=1, max_length=120)
+    agent_version: str | None = Field(default=None, max_length=64)
+    agent_session_id: str | None = Field(default=None, max_length=120)
+    conversation_id: str | None = Field(default=None, max_length=120)
+    event_kind: str = Field(min_length=1, max_length=80)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    affected_paths: list[str] = Field(default_factory=list, max_length=50)
+    prompt_hash: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    response_hash: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    model_id: str | None = Field(default=None, max_length=255)
+    classification: Literal[
+        "DIRECT_AGENT_EVENT",
+        "USER_CONFIRMED_AGENT_ACTIVITY",
+        "EDITOR_FILE_ACTIVITY",
+        "GIT_EVIDENCE",
+        "UNOBSERVED_AGENT_ACTIVITY",
+    ]
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def validate_activity_times(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _require_utc_datetime(value)
+
+    @field_validator("agent_name", "agent_version", "agent_session_id")
+    @classmethod
+    def validate_agent_labels(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_blank_text(value, "agent label")
+
+    @field_validator("affected_paths")
+    @classmethod
+    def validate_affected_paths(cls, value: list[str]) -> list[str]:
+        normalized = [_validate_relative_path(path, allow_root=False) for path in value]
+        return sorted(set(normalized))
+
+    @model_validator(mode="after")
+    def validate_activity_shape(self) -> AgentActivityDetails:
+        if (
+            self.started_at is not None
+            and self.completed_at is not None
+            and self.completed_at < self.started_at
+        ):
+            raise ValueError("completed_at must not be earlier than started_at")
+        return self
+
+
+class DevelopmentPassportCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=255)
+    session_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
+class DevelopmentPassportRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    passport_id: str
+    title: str
+    repository_identifier: str
+    git_branch: str | None
+    session_ids: list[str]
+    evidence_digest: str
+    event_count: int
+    commit_count: int
+    agent_event_count: int
+    attribution_classification: str
+    artifact_id: UUID | None
+    submitted_at: datetime | None
+    created_at: datetime
+
+    @field_validator("submitted_at", "created_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _ensure_utc_datetime(value)
+
+
+class DevelopmentPassportList(BaseModel):
+    items: list[DevelopmentPassportRead]
+    total: int
+    limit: int
+    offset: int
+
+
 class DevelopmentSessionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -593,6 +694,10 @@ class EvidenceEventCreate(BaseModel):
             if self.details is None:
                 raise ValueError("details are required for repository_changed events")
             validated = RepositoryChangeDetails.model_validate(self.details)
+        elif self.event_type == EvidenceEventType.AGENT_ACTIVITY:
+            if self.details is None:
+                raise ValueError("details are required for agent_activity events")
+            validated = AgentActivityDetails.model_validate(self.details)
         elif self.details is not None:
             raise ValueError(
                 "details are only valid for commit/test/build/repository events"

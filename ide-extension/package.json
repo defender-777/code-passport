@@ -24,7 +24,13 @@
     "onCommand:codePassport.viewActivity",
     "onCommand:codePassport.recordTestRun",
     "onCommand:codePassport.recordBuildRun",
-    "onCommand:codePassport.refreshTimeline"
+    "onCommand:codePassport.refreshTimeline",
+    "onCommand:codePassport.pauseSession",
+    "onCommand:codePassport.resumeSession",
+    "onCommand:codePassport.recordAgentActivity",
+    "onCommand:codePassport.createDevelopmentPassport",
+    "onCommand:codePassport.recordAgentActivityWithTestInput",
+    "onCommand:codePassport.createDevelopmentPassportWithTestInput"
   ],
   "contributes": {
     "commands": [
@@ -67,6 +73,30 @@
       {
         "command": "codePassport.refreshTimeline",
         "title": "Code Passport: Refresh Evidence Timeline"
+      },
+      {
+        "command": "codePassport.pauseSession",
+        "title": "Code Passport: Pause Development Session"
+      },
+      {
+        "command": "codePassport.resumeSession",
+        "title": "Code Passport: Resume Development Session"
+      },
+      {
+        "command": "codePassport.recordAgentActivity",
+        "title": "Code Passport: Confirm Coding-Agent Activity"
+      },
+      {
+        "command": "codePassport.createDevelopmentPassport",
+        "title": "Code Passport: Create Development Passport"
+      },
+      {
+        "command": "codePassport.recordAgentActivityWithTestInput",
+        "title": "Code Passport: Record Agent Activity (Test Input)"
+      },
+      {
+        "command": "codePassport.createDevelopmentPassportWithTestInput",
+        "title": "Code Passport: Create Development Passport (Test Input)"
       }
     ],
     "viewsContainers": {

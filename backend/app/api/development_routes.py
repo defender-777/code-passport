@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import (
     CodeArtifact,
+    DevelopmentPassport,
     DevelopmentSession,
     DevelopmentSessionStatus,
     EvidenceEvent,
@@ -33,6 +34,7 @@ from app.schemas import (
     IntegritySummary,
     SessionTimeline,
 )
+
 from app.security import get_current_user
 from app.services.evidence_chain import compute_event_hash
 from app.services.evidence_correlation import (
@@ -50,6 +52,36 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _ensure_not_passport_bound(
+    db: Session, development_session: DevelopmentSession, user: User
+) -> None:
+    """Block lifecycle transitions that would invalidate a passport snapshot.
+
+    A development passport stores a snapshot of its bound sessions' evidence,
+    including their status. Resuming or reopening a bound session would change
+    that snapshot and silently invalidate the passport's evidence digest, so
+    such transitions are rejected (HTTP 409) until the passport is abandoned
+    by its owner. Evidence synchronization to a paused session stays allowed:
+    the existing submission-time drift detection handles that case honestly.
+    """
+
+    passports = db.scalars(
+        select(DevelopmentPassport).where(DevelopmentPassport.owner_id == user.id)
+    ).all()
+    if any(
+        str(development_session.id) in (passport.session_ids or [])
+        for passport in passports
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Development session is included in a development passport; "
+                "resuming or reopening it would invalidate the passport's "
+                "recorded evidence snapshot"
+            ),
+        )
 
 
 def _get_owned_session(db: Session, session_id: UUID, user: User) -> DevelopmentSession:
@@ -207,6 +239,95 @@ def complete_development_session(
     development_session.ended_at = ended_at
     if payload is not None and payload.end_commit_sha is not None:
         development_session.end_commit_sha = payload.end_commit_sha
+    db.add(development_session)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
+@router.post("/{session_id}/pause", response_model=ApiResponse[DevelopmentSessionRead])
+def pause_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only an active development session can be paused",
+        )
+    development_session.status = DevelopmentSessionStatus.PAUSED.value
+    db.add(development_session)
+    db.commit()
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
+def _resume_active_check(
+    db: Session, development_session: DevelopmentSession, user: User
+) -> None:
+    active = db.scalar(
+        select(DevelopmentSession.id).where(
+            DevelopmentSession.owner_id == user.id,
+            DevelopmentSession.repository_identifier
+            == development_session.repository_identifier,
+            DevelopmentSession.status == DevelopmentSessionStatus.ACTIVE.value,
+            DevelopmentSession.id != development_session.id,
+        )
+    )
+    if active is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        )
+
+
+@router.post("/{session_id}/resume", response_model=ApiResponse[DevelopmentSessionRead])
+def resume_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.PAUSED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a paused development session can be resumed",
+        )
+    _ensure_not_passport_bound(db, development_session, user)
+    _resume_active_check(db, development_session, user)
+    development_session.status = DevelopmentSessionStatus.ACTIVE.value
+    db.add(development_session)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
+@router.post("/{session_id}/reopen", response_model=ApiResponse[DevelopmentSessionRead])
+def reopen_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a completed development session can be reopened",
+        )
+    _ensure_not_passport_bound(db, development_session, user)
+    _resume_active_check(db, development_session, user)
+    development_session.status = DevelopmentSessionStatus.ACTIVE.value
+    development_session.ended_at = None
     db.add(development_session)
     try:
         db.commit()

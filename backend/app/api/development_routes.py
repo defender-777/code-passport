@@ -220,6 +220,93 @@ def complete_development_session(
     return ApiResponse(data=_session_read(db, development_session))
 
 
+@router.post("/{session_id}/pause", response_model=ApiResponse[DevelopmentSessionRead])
+def pause_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only an active development session can be paused",
+        )
+    development_session.status = DevelopmentSessionStatus.PAUSED.value
+    db.add(development_session)
+    db.commit()
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
+def _resume_active_check(
+    db: Session, development_session: DevelopmentSession, user: User
+) -> None:
+    active = db.scalar(
+        select(DevelopmentSession.id).where(
+            DevelopmentSession.owner_id == user.id,
+            DevelopmentSession.repository_identifier
+            == development_session.repository_identifier,
+            DevelopmentSession.status == DevelopmentSessionStatus.ACTIVE.value,
+            DevelopmentSession.id != development_session.id,
+        )
+    )
+    if active is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        )
+
+
+@router.post("/{session_id}/resume", response_model=ApiResponse[DevelopmentSessionRead])
+def resume_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.PAUSED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a paused development session can be resumed",
+        )
+    _resume_active_check(db, development_session, user)
+    development_session.status = DevelopmentSessionStatus.ACTIVE.value
+    db.add(development_session)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
+@router.post("/{session_id}/reopen", response_model=ApiResponse[DevelopmentSessionRead])
+def reopen_development_session(
+    session_id: UUID, db: DbSession, user: CurrentUser
+) -> ApiResponse[DevelopmentSessionRead]:
+    development_session = _get_owned_session(db, session_id, user)
+    if development_session.status != DevelopmentSessionStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a completed development session can be reopened",
+        )
+    _resume_active_check(db, development_session, user)
+    development_session.status = DevelopmentSessionStatus.ACTIVE.value
+    development_session.ended_at = None
+    db.add(development_session)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active development session already exists for this repository",
+        ) from None
+    db.refresh(development_session)
+    return ApiResponse(data=_session_read(db, development_session))
+
+
 @router.post(
     "/{session_id}/evidence",
     response_model=ApiResponse[EvidenceSubmitResult],

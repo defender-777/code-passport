@@ -40,6 +40,7 @@ class RiskClass(str, enum.Enum):
 
 class DevelopmentSessionStatus(str, enum.Enum):
     ACTIVE = "active"
+    PAUSED = "paused"
     COMPLETED = "completed"
 
 
@@ -55,6 +56,9 @@ class EvidenceEventType(str, enum.Enum):
     REPOSITORY_CHANGED = "repository_changed"
     TEST_RUN = "test_run"
     BUILD_RUN = "build_run"
+    AGENT_ACTIVITY = "agent_activity"
+    SESSION_PAUSED = "session_paused"
+    SESSION_RESUMED = "session_resumed"
 
 
 class ArtifactApprovalStatus(str, enum.Enum):
@@ -233,7 +237,7 @@ class DevelopmentSession(Base):
     __tablename__ = "development_sessions"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('active', 'completed')",
+            "status IN ('active', 'paused', 'completed')",
             name="ck_development_sessions_status_valid",
         ),
         Index(
@@ -363,6 +367,49 @@ class RoleAuditLog(Base):
     previous_role: Mapped[str] = mapped_column(String(20))
     new_role: Mapped[str] = mapped_column(String(20))
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class DevelopmentPassport(Base):
+    """Consolidated development-session evidence bound to one review artifact.
+
+    ``evidence_summary`` is the canonical, server-built snapshot of the linked
+    sessions; ``evidence_digest`` is its SHA-256. Submission creates the
+    standard review artifact whose content hash equals the digest, so the
+    existing reviewer-approval, owner-attestation and DSSE/Rekor flow signs
+    exactly this evidence. No authorship claim is stored: attribution remains
+    inconclusive, and observed agent events keep their own classification.
+    """
+
+    __tablename__ = "development_passports"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    passport_id: Mapped[str] = mapped_column(
+        String(48), unique=True, index=True, default=lambda: f"CP-{uuid.uuid4()}"
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255))
+    repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    session_ids: Mapped[list] = mapped_column(JSON, default=list)
+    evidence_summary: Mapped[dict] = mapped_column(JSON)
+    evidence_digest: Mapped[str] = mapped_column(String(64), index=True)
+    event_count: Mapped[int] = mapped_column(Integer, default=0)
+    commit_count: Mapped[int] = mapped_column(Integer, default=0)
+    agent_event_count: Mapped[int] = mapped_column(Integer, default=0)
+    attribution_classification: Mapped[str] = mapped_column(
+        String(32), default="inconclusive", server_default="inconclusive"
+    )
+    artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("code_artifacts.id"), nullable=True, unique=True
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

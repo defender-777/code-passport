@@ -24,6 +24,10 @@ const EXPECTED_COMMANDS = [
   "codePassport.recordTestRun",
   "codePassport.recordBuildRun",
   "codePassport.refreshTimeline",
+  "codePassport.pauseSession",
+  "codePassport.resumeSession",
+  "codePassport.recordAgentActivity",
+  "codePassport.createDevelopmentPassport",
 ];
 
 function git(cwd, ...args) {

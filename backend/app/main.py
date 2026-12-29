@@ -12,6 +12,7 @@ from starlette.middleware.cors import CORSMiddleware
 from app.api.admin_routes import router as admin_router
 from app.api.auth_routes import router as auth_router
 from app.api.development_routes import router as development_router
+from app.api.passport_routes import router as passport_router
 from app.api.routes import router
 from app.api.verification_routes import router as verification_router
 from app.config import get_settings
@@ -82,6 +83,7 @@ def create_app(
     application.include_router(admin_router)
     application.include_router(auth_router)
     application.include_router(development_router)
+    application.include_router(passport_router)
     application.include_router(verification_router)
     application.include_router(router)
 

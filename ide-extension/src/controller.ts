@@ -39,6 +39,11 @@ import {
   TimelineUiState,
 } from "./core/types";
 import { Logger } from "./logging/output";
+import { AgentCapabilityRegistry } from "./agents/registry";
+import { CopilotAdapter } from "./agents/adapters/copilot";
+import { ContinueAdapter } from "./agents/adapters/continue";
+import { CursorAdapter } from "./agents/adapters/cursor";
+import type { AgentActivityInput } from "./agents/types";
 import { FileActivityTracker, RepoService } from "./repo/repoService";
 
 const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
@@ -47,6 +52,7 @@ const PENDING_COMPLETION_KEY = "codePassport.pendingCompletion.v1";
 const SESSION_COMMITS_KEY = "codePassport.sessionCommits.v1";
 const OPERATION_STATUS_KEY = "codePassport.operationStatus.v1";
 const REPOSITORY_CHANGE_KEY = "codePassport.repositoryChangeRecorded.v1";
+const PAUSED_SESSION_KEY = "codePassport.pausedSession.v1";
 const MAX_RECENT_ITEMS = 50;
 const MAX_SESSION_COMMITS = 50;
 
@@ -103,6 +109,7 @@ export class PassportController implements vscode.Disposable {
   private readonly tracker: FileActivityTracker;
   private readonly queue: EvidenceQueue;
   private readonly gitCollector: GitEvidenceCollector;
+  private readonly agentRegistry = new AgentCapabilityRegistry();
   private readonly commandRunner: CommandRunner;
   private readonly pendingTaskStarts = new Map<object, PendingTaskStart>();
   private readonly disposables: vscode.Disposable[] = [];
@@ -124,6 +131,9 @@ export class PassportController implements vscode.Disposable {
       void this.handleAuthChange();
     });
     this.repoService = new RepoService(logger);
+    this.agentRegistry.register(new CopilotAdapter());
+    this.agentRegistry.register(new ContinueAdapter());
+    this.agentRegistry.register(new CursorAdapter());
     this.tracker = new FileActivityTracker(this.repoService, {
       getHashFileContents: () => readConfig().hashFileContents,
       getExcludedPatterns: () => readConfig().excludedPaths,
@@ -1664,6 +1674,268 @@ export class PassportController implements vscode.Disposable {
         await this.auth.handleUnauthorized();
       }
       throw error;
+    }
+  }
+
+  async pauseSession(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showInformationMessage(
+        "Code Passport: No active development session to pause.",
+      );
+      return;
+    }
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to your account before pausing the session.",
+      );
+      return;
+    }
+    const repo = this.state.repo;
+    const repoRef: RepoRef = repo
+      ? {
+          identifier: repo.identifier,
+          branch: repo.branch,
+          headSha: repo.headSha ?? null,
+        }
+      : {
+          identifier: session.repositoryIdentifier,
+          branch: session.branch,
+          headSha: null,
+        };
+    try {
+      await this.attemptSync(false, false, true);
+      const pauseEvent = this.buildEvent(
+        "session_paused",
+        "session",
+        session,
+        repoRef,
+      );
+      await this.queue.enqueue([pauseEvent]);
+      await this.recordLocalActivity([pauseEvent]);
+      await this.auth.createApiClient().pauseSession(token, session.id);
+      await this.context.workspaceState.update(PAUSED_SESSION_KEY, session);
+      await this.saveActiveSession(null);
+      this.tracker.reset();
+      this.state = { ...this.state, session: null };
+      this.refreshEvidenceState();
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session paused for ${session.repositoryIdentifier}. Use "Code Passport: Resume Development Session" to continue.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not pause development session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not pause the session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  async resumeSession(): Promise<void> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to resume a paused session.",
+      );
+      return;
+    }
+    const repo = await this.refreshRepository();
+    if (!repo) {
+      void vscode.window.showErrorMessage(
+        "Code Passport: Open a folder inside a Git repository to resume a session.",
+      );
+      return;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const sessions = await api.listSessions(token, { limit: 50 });
+      const paused =
+        sessions.items.find(
+          (item) =>
+            item.status === "paused" &&
+            item.repository_identifier === repo.identifier,
+        ) ?? sessions.items.find((item) => item.status === "paused");
+      if (!paused) {
+        void vscode.window.showInformationMessage(
+          "Code Passport: No paused development session is available to resume.",
+        );
+        return;
+      }
+      await api.resumeSession(token, paused.id);
+      const session: ActiveSession = {
+        id: paused.id,
+        repositoryIdentifier: paused.repository_identifier,
+        repositoryName: paused.repository_name ?? repo.name,
+        branch: paused.git_branch ?? repo.branch,
+        startCommitSha: paused.start_commit_sha,
+        startedAt: paused.started_at,
+        eventCount: paused.event_count,
+        status: "active",
+      };
+      await this.activateSession(session, repo, false);
+      await this.context.workspaceState.update(PAUSED_SESSION_KEY, undefined);
+      void vscode.window.showInformationMessage(
+        `Code Passport: Development session resumed for ${session.repositoryIdentifier}.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not resume development session", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not resume the session — ${errorMessage(error)}.`,
+      );
+    }
+  }
+
+  async recordAgentActivity(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Start a development session before recording agent activity.",
+      );
+      return;
+    }
+    const pathPick = await vscode.window.showInputBox({
+      title: "Code Passport: Confirm coding-agent activity",
+      prompt:
+        "Repository-relative file path(s) the agent modified (comma-separated). Never paste prompts, responses, or source content.",
+      ignoreFocusOut: true,
+    });
+    if (!pathPick?.trim()) {
+      return;
+    }
+    const agentPick = await vscode.window.showQuickPick(
+      this.agentRegistry.list().map((adapter) => ({
+        label: adapter.declaration.agentName,
+        detail:
+          adapter.declaration.integrationLimitations[0] ??
+          "user-confirmed evidence only",
+        adapter,
+      })),
+      {
+        placeHolder: "Which coding agent performed this activity?",
+        ignoreFocusOut: true,
+      },
+    );
+    if (!agentPick) {
+      return;
+    }
+    const modelPick = await vscode.window.showInputBox({
+      title: "Model identifier (optional)",
+      prompt:
+        "Provider-reported model id, or leave empty. Only supply what the agent actually reported.",
+      ignoreFocusOut: true,
+    });
+    const repo =
+      this.state.repo ??
+      (await this.repoService.detectRepository(readConfig().excludedPaths));
+    let branch = session.branch;
+    let headSha: string | null = session.startCommitSha ?? null;
+    if (repo) {
+      const fresh = await this.repoService.getBranchAndHead(repo.root);
+      branch = fresh.branch;
+      headSha = fresh.headSha ?? headSha;
+    }
+    const input: AgentActivityInput = {
+      agentName: agentPick.adapter.declaration.agentName,
+      eventKind: "file-edit-confirmed",
+      affectedPaths: pathPick
+        .split(",")
+        .map((path) => path.trim())
+        .filter(Boolean),
+      classification: "USER_CONFIRMED_AGENT_ACTIVITY",
+      completedAt: new Date().toISOString(),
+      modelId: modelPick?.trim() || undefined,
+    };
+    const event = this.agentRegistry.normalizer.normalize(input, session, {
+      branch,
+      headSha,
+    });
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    const workingSession = { ...session, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(workingSession);
+    this.state = { ...this.state, session: workingSession };
+    this.refreshEvidenceState();
+    void vscode.window.showInformationMessage(
+      `Code Passport: Agent activity recorded for ${agentPick.label} as user-confirmed evidence.`,
+    );
+    if (this.state.connection.status === "connected") {
+      void this.attemptSync(false, false);
+    }
+  }
+
+  async createDevelopmentPassport(): Promise<void> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Connect to your account to create a development passport.",
+      );
+      return;
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const sessions = await api.listSessions(token, { limit: 50 });
+      const eligible = sessions.items.filter((item) => item.status !== "active");
+      if (eligible.length === 0) {
+        void vscode.window.showInformationMessage(
+          "Code Passport: Complete or pause a development session first — active sessions cannot be included.",
+        );
+        return;
+      }
+      const picks = await vscode.window.showQuickPick(
+        eligible.map((item) => ({
+          label: `${item.repository_identifier} · ${item.git_branch ?? "?"}`,
+          detail: `${item.status} · started ${item.started_at} · ${item.event_count} event(s)`,
+          id: item.id,
+        })),
+        {
+          canPickMany: true,
+          placeHolder:
+            "Select the development sessions to include in the passport",
+          ignoreFocusOut: true,
+        },
+      );
+      if (!picks || picks.length === 0) {
+        return;
+      }
+      const title = await vscode.window.showInputBox({
+        title: "Code Passport: Development passport title",
+        prompt: "A short, non-sensitive title for this unit of development work.",
+        value: `Development work · ${new Date().toISOString().slice(0, 10)}`,
+        ignoreFocusOut: true,
+      });
+      if (!title?.trim()) {
+        return;
+      }
+      const created = await api.createDevelopmentPassport(token, {
+        title: title.trim(),
+        session_ids: picks.map((pick) => pick.id),
+      });
+      const submit = await vscode.window.showInformationMessage(
+        `Development passport ${created.passport_id} created from ${picks.length} session(s). Submit it for independent review now?`,
+        { modal: true },
+        "Submit for review",
+      );
+      if (submit === "Submit for review") {
+        await api.submitDevelopmentPassport(token, created.id);
+        void vscode.window.showInformationMessage(
+          "Code Passport: Development passport submitted. Track its review in the Code Passport web application.",
+        );
+      }
+      await this.refresh();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await this.auth.handleUnauthorized();
+      }
+      this.logger.error("Could not create development passport", error);
+      void vscode.window.showErrorMessage(
+        `Code Passport: Could not create the development passport — ${errorMessage(error)}.`,
+      );
     }
   }
 

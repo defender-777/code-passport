@@ -15,7 +15,13 @@ from sqlalchemy.orm import Session
 
 from app.models import ApprovalAuditLog, ArtifactApprovalStatus, CodeArtifact, User
 
+# Read access to artifacts (reviewer queue inspection, admin oversight).
 _REVIEWER_ROLES = {"reviewer", "admin"}
+# Approval/rejection decisions are reviewer-only: admins manage accounts and
+# must never decide artifact outcomes (separation of duties).
+_DECISION_ROLES = {"reviewer"}
+# Owner attestation is performed by the artifact owner's account only.
+_OWNER_ROLES = {"user"}
 
 
 class ReviewAuthorizationError(Exception):
@@ -50,6 +56,12 @@ def load_artifact_for_review(db: Session, artifact_id: UUID) -> CodeArtifact:
 def authorize_review_decision(artifact: CodeArtifact, reviewer: User) -> None:
     """Reviewer identity is the authenticated principal; independence is enforced."""
 
+    if reviewer.role not in _DECISION_ROLES:
+        raise ReviewAuthorizationError(
+            403,
+            "Artifact approval and rejection require the reviewer role; "
+            "administrators cannot decide artifact outcomes",
+        )
     if artifact.owner_id is None:
         raise ReviewAuthorizationError(
             409,
@@ -94,6 +106,11 @@ def authorize_attestation(db: Session, artifact: CodeArtifact, requester: User) 
             409,
             "Artifact must be approved before it can be attested",
         )
+    if requester.role not in _OWNER_ROLES or artifact.owner_id != requester.id:
+        raise ReviewAuthorizationError(
+            403,
+            "Only the artifact owner can perform owner attestation",
+        )
     approval = db.scalar(
         select(ApprovalAuditLog)
         .where(
@@ -120,7 +137,7 @@ def authorize_attestation(db: Session, artifact: CodeArtifact, requester: User) 
         or approval.reviewer_id == artifact.owner_id
         or approver is None
         or not approver.is_active
-        or approver.role not in _REVIEWER_ROLES
+        or approver.role not in _DECISION_ROLES
     ):
         raise ReviewAuthorizationError(
             409,

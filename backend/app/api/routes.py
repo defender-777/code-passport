@@ -63,7 +63,7 @@ from app.services.risk import RiskAssessmentService
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
-Reviewer = Annotated[User, Depends(require_roles("reviewer", "admin"))]
+Reviewer = Annotated[User, Depends(require_roles("reviewer"))]
 
 
 @router.post(

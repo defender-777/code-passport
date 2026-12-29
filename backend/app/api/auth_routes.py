@@ -22,6 +22,14 @@ router = APIRouter(prefix="/api/auth", tags=["authentication"])
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
+# Database roles accepted for each login section of the unified portal. The
+# section itself grants nothing: the stored account role is authoritative.
+LOGIN_SECTION_ROLES = {
+    "owner": {"user"},
+    "reviewer": {"reviewer"},
+    "admin": {"admin"},
+}
+
 
 @router.get("/me", response_model=ApiResponse[UserRead])
 def current_user(user: CurrentUser) -> ApiResponse[UserRead]:
@@ -80,6 +88,20 @@ def login(payload: LoginRequest, db: DbSession) -> ApiResponse[AuthToken]:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    allowed_roles = (
+        LOGIN_SECTION_ROLES[payload.expected_role]
+        if payload.expected_role is not None
+        else None
+    )
+    if allowed_roles is not None and user.role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This account's role does not match the selected login section. "
+                "Choose the section for your actual role."
+            ),
         )
 
     token = create_access_token(user)

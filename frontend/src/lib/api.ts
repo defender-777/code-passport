@@ -160,7 +160,7 @@ export async function registerAccount(input: { email: string; username: string; 
   return request("/api/auth/register", { method: "POST", body: JSON.stringify(input) }, false);
 }
 
-export async function loginAccount(input: { email: string; password: string }): Promise<ApiSession> {
+export async function loginAccount(input: { email: string; password: string; expected_role?: LoginSection }): Promise<ApiSession> {
   return request("/api/auth/login", { method: "POST", body: JSON.stringify(input) }, false);
 }
 
@@ -344,4 +344,52 @@ export async function listDevelopmentSessions(limit = 50, offset = 0): Promise<D
 
 export async function getSessionVerification(sessionId: string): Promise<SessionVerificationReport> {
   return request(`/api/development-sessions/${encodeURIComponent(sessionId)}/verification`);
+}
+
+export type LoginSection = "owner" | "reviewer" | "admin";
+
+export function roleLabel(role: UserRole | null | undefined): string {
+  if (role === "user") return "owner";
+  return role ?? "";
+}
+
+export interface ApiAdminUser {
+  id: string;
+  email: string;
+  username: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface AdminUserPage {
+  items: ApiAdminUser[];
+  total: number;
+}
+
+export interface RoleAuditEntry {
+  id: string;
+  admin_id: string | null;
+  target_user_id: string;
+  previous_role: string;
+  new_role: string;
+  reason: string | null;
+  created_at: string;
+}
+
+export async function listAdminUsers(query = "", limit = 100, offset = 0): Promise<AdminUserPage> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (query.trim()) params.set("query", query.trim());
+  return request(`/api/admin/users?${params.toString()}`);
+}
+
+export async function changeUserRole(userId: string, role: "user" | "reviewer", reason?: string): Promise<ApiAdminUser> {
+  return request(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+    method: "POST",
+    body: JSON.stringify({ role, reason: reason?.trim() ? reason.trim() : null }),
+  });
+}
+
+export async function listRoleAudit(limit = 100, offset = 0): Promise<RoleAuditEntry[]> {
+  return request(`/api/admin/role-audit?limit=${limit}&offset=${offset}`);
 }

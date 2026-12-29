@@ -4,12 +4,14 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowUpRight, Fingerprint, LogOut } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { roleLabel } from "@/lib/api";
 
 export default function Navigation() {
   const { session, signOut } = useAuth();
   const router = useRouter();
   const role = session?.role;
-  const canReview = role === "reviewer" || role === "admin";
+  const dashboardHref = role === "admin" ? "/admin/dashboard" : role === "reviewer" ? "/reviewer/dashboard" : "/owner/dashboard";
+  const canReview = role === "reviewer";
 
   const logout = (): void => {
     signOut();
@@ -28,12 +30,13 @@ export default function Navigation() {
         <div className="flex flex-wrap items-center gap-2 sm:gap-6">
           <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/">Overview</Link>
           {session && <>
-            <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/dashboard">Dashboard</Link>
+            <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href={dashboardHref}>Dashboard</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/workspace">Workspace</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/verification">Verification</Link>
             {canReview && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/review">Review queue</Link>}
+            {role === "admin" && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/admin/dashboard">Admin</Link>}
             <span className="hidden rounded-full border border-white/10 bg-white/[.04] px-3 py-1.5 text-xs text-slate-300 md:inline-flex" title={role ? `Server profile role: ${role}` : "Role profile is not available"}>
-              {session.user?.username ?? "Signed in"}{role ? ` · ${role}` : ""}
+              {session.user?.username ?? "Signed in"}{role ? ` · ${roleLabel(role)}` : ""}
             </span>
             <button aria-label="Log out" className="btn btn-secondary !rounded-full !px-4 !py-2.5 text-sm" onClick={logout} type="button"><LogOut aria-hidden="true" className="h-4 w-4" /><span className="sr-only sm:not-sr-only">Log out</span></button>
           </>}

@@ -341,3 +341,28 @@ class EvidenceEvent(Base):
     )
 
     session: Mapped[DevelopmentSession] = relationship(back_populates="events")
+
+
+class RoleAuditLog(Base):
+    """Append-only administrative role-change record.
+
+    Written by the admin user-management API and the provisioning CLI. No API
+    exposes update or delete operations. ``admin_id`` is NULL only for
+    trusted local CLI bootstrap runs that happen outside any session.
+    """
+
+    __tablename__ = "role_audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True, index=True
+    )
+    target_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    previous_role: Mapped[str] = mapped_column(String(20))
+    new_role: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

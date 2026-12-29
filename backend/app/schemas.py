@@ -202,6 +202,10 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+    # Optional login-section selector from the unified portal. The server
+    # compares the stored database role against the requested section;
+    # selecting a section can never grant a role.
+    expected_role: Literal["owner", "reviewer", "admin"] | None = None
 
 
 class AuthToken(BaseModel):
@@ -217,6 +221,42 @@ class UserRead(BaseModel):
     email: EmailStr
     username: str
     role: str
+    created_at: datetime
+
+
+class UserAdminRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    email: EmailStr
+    username: str
+    role: str
+    is_active: bool
+    created_at: datetime
+
+
+class AdminUserList(BaseModel):
+    items: list[UserAdminRead]
+    total: int
+
+
+class RoleChangeRequest(BaseModel):
+    # Administrator actions can promote to reviewer or revoke to the standard
+    # owner role. Admin accounts are provisioned only through the protected
+    # local CLI; no API creates or grants the admin role.
+    role: Literal["user", "reviewer"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RoleAuditRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    admin_id: UUID | None
+    target_user_id: UUID
+    previous_role: str
+    new_role: str
+    reason: str | None
     created_at: datetime
 
 

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 
+from app.api.admin_routes import router as admin_router
 from app.api.auth_routes import router as auth_router
 from app.api.development_routes import router as development_router
 from app.api.routes import router
@@ -78,6 +79,7 @@ def create_app(
         allow_headers=["*"],
     )
     install_error_handlers(application)
+    application.include_router(admin_router)
     application.include_router(auth_router)
     application.include_router(development_router)
     application.include_router(verification_router)

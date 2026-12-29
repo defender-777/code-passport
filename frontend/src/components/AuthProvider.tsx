@@ -21,6 +21,7 @@ import {
   setAccessToken,
   subscribeToSessionExpiry,
   type ApiUser,
+  type LoginSection,
   type UserRole,
 } from "@/lib/api";
 
@@ -34,7 +35,7 @@ interface AuthSession {
 interface AuthContextValue {
   readonly session: AuthSession | null;
   readonly isAuthenticated: boolean;
-  authenticate(email: string, password: string, knownUser?: ApiUser): Promise<void>;
+  authenticate(email: string, password: string, expectedRole?: LoginSection): Promise<void>;
   register(email: string, username: string, password: string): Promise<void>;
   signOut(): void;
 }
@@ -52,7 +53,6 @@ function createSessionId(): string {
 
 async function enrichSession(
   sessionId: string,
-  knownUser: ApiUser | undefined,
   setSession: Dispatch<SetStateAction<AuthSession | null>>,
 ): Promise<void> {
   try {
@@ -67,7 +67,6 @@ async function enrichSession(
     if (cause instanceof ApiError && cause.status === 401) throw cause;
   }
 
-  if (knownUser) return;
   try {
     const hasReviewerAccess = await probeReviewerAccess();
     if (hasReviewerAccess) {
@@ -89,26 +88,26 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   }, []);
 
   const authenticate = useCallback(
-    async (email: string, password: string, knownUser?: ApiUser) => {
-      const tokenResponse = await loginAccount({ email, password });
+    async (email: string, password: string, expectedRole?: LoginSection) => {
+      const tokenResponse = await loginAccount({ email, password, expected_role: expectedRole });
       setAccessToken(tokenResponse.access_token, tokenResponse.expires_in);
       const sessionId = createSessionId();
       const expiresAt = Date.now() + tokenResponse.expires_in * 1000;
       setSession({
         id: sessionId,
-        user: knownUser ?? null,
-        role: knownUser?.role ?? null,
+        user: null,
+        role: null,
         expiresAt,
       });
-      await enrichSession(sessionId, knownUser, setSession);
+      await enrichSession(sessionId, setSession);
     },
     [],
   );
 
   const register = useCallback(
     async (email: string, username: string, password: string) => {
-      const user = await registerAccount({ email, username, password });
-      await authenticate(email, password, user);
+      await registerAccount({ email, username, password });
+      await authenticate(email, password);
     },
     [authenticate],
   );

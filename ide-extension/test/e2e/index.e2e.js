@@ -28,6 +28,8 @@ const EXPECTED_COMMANDS = [
   "codePassport.resumeSession",
   "codePassport.recordAgentActivity",
   "codePassport.createDevelopmentPassport",
+  "codePassport.recordAgentActivityWithTestInput",
+  "codePassport.createDevelopmentPassportWithTestInput",
 ];
 
 function git(cwd, ...args) {
@@ -293,6 +295,261 @@ async function run() {
     body: JSON.stringify({ events: [event] }),
   });
   assert.equal(badUpload.status, 401, "unauthenticated retry must be rejected, not lost");
+
+  // Polling helper that awaits async predicates (the shared waitFor treats a
+  // pending Promise as truthy, which would return immediately).
+  const waitForAsync = async (predicate, timeoutMs = 20000, step = 500) => {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      const result = await predicate();
+      if (result) return result;
+      await new Promise((resolve) => setTimeout(resolve, step));
+    }
+    throw new Error("Timed out waiting for condition");
+  };
+
+  // The remaining workflows run through the real extension commands, with
+  // controlled inputs injected via the guarded test-only seams (the same
+  // pattern as connectWithTestCredentials). No real Copilot/Cursor accounts
+  // or private agent interfaces are involved: the adapter under test is the
+  // clearly-labelled user-confirmation path.
+  await config.update("e2eTestMode", true, vscode.ConfigurationTarget.Global);
+  try {
+    // ------------------------------------------------------------ Test A: session lifecycle via real commands
+    await vscode.commands.executeCommand("codePassport.startSession");
+    const lifecycleSession = await waitForAsync(async () => {
+      const sessions = await request(apiBaseUrl, "/api/development-sessions?limit=50", { token });
+      return sessions.data.items.find(
+        (s) => s.status === "active" && s.repository_identifier !== repositoryIdentifier,
+      );
+    });
+    assert.ok(lifecycleSession, "startSession command must create a backend session");
+
+    await vscode.commands.executeCommand("codePassport.pauseSession");
+    await waitForAsync(async () => {
+      const s = await request(apiBaseUrl, `/api/development-sessions/${lifecycleSession.id}`, { token });
+      return s.data.status === "paused";
+    });
+    await vscode.commands.executeCommand("codePassport.resumeSession");
+    await waitForAsync(async () => {
+      const s = await request(apiBaseUrl, `/api/development-sessions/${lifecycleSession.id}`, { token });
+      return s.data.status === "active";
+    });
+    await vscode.commands.executeCommand("codePassport.pauseSession");
+    await waitForAsync(async () => {
+      const s = await request(apiBaseUrl, `/api/development-sessions/${lifecycleSession.id}`, { token });
+      return s.data.status === "paused";
+    });
+    await vscode.commands.executeCommand("codePassport.syncEvidence");
+    const lifecycleEvidence = await request(
+      apiBaseUrl,
+      `/api/development-sessions/${lifecycleSession.id}/evidence`,
+      { token },
+    );
+    assert.ok(lifecycleEvidence.data.total >= 3, "lifecycle events must be persisted");
+
+    // ------------------------------------------------------------ Test B: agent activity recording
+    await vscode.commands.executeCommand("codePassport.startSession");
+    const agentSession = await waitForAsync(async () => {
+      const sessions = await request(apiBaseUrl, "/api/development-sessions?limit=50", { token });
+      return sessions.data.items.find(
+        (s) => s.status === "active" && s.repository_identifier !== repositoryIdentifier,
+      );
+    });
+    const frozenTime = "2026-12-29T12:00:00.000Z";
+    const agentInput = {
+      agentName: "github-copilot",
+      affectedPaths: ["src/e2e-agent.ts", "src/other.ts"],
+      modelId: "e2e-model-only",
+      completedAt: frozenTime,
+    };
+    await vscode.commands.executeCommand("codePassport.recordAgentActivityWithTestInput", agentInput);
+    await vscode.commands.executeCommand("codePassport.syncEvidence");
+    await waitForAsync(async () => {
+      const evidence = await request(
+        apiBaseUrl,
+        `/api/development-sessions/${agentSession.id}/evidence?event_type=agent_activity`,
+        { token },
+      );
+      return evidence.data.total >= 1;
+    });
+    const agentEvidence = await request(
+      apiBaseUrl,
+      `/api/development-sessions/${agentSession.id}/evidence?event_type=agent_activity`,
+      { token },
+    );
+    const stored = agentEvidence.data.items[0];
+    assert.equal(stored.event_type, "agent_activity");
+    assert.equal(stored.session_id, agentSession.id);
+    assert.equal(stored.evidence_source, "agent-adapter.github-copilot");
+    assert.equal(stored.details.classification, "USER_CONFIRMED_AGENT_ACTIVITY");
+    assert.equal(stored.details.agent_name, "github-copilot");
+    assert.deepEqual(stored.details.affected_paths, ["src/e2e-agent.ts", "src/other.ts"]);
+    // Deterministic event id, recomputed from the same controlled inputs.
+    const expectedEventId =
+      "agent-" +
+      createHash("sha256")
+        .update(
+          [
+            agentSession.id,
+            "github-copilot",
+            "file-edit-confirmed",
+            "src/e2e-agent.ts|src/other.ts",
+            "",
+            frozenTime,
+            "",
+            "",
+          ].join("\u0000"),
+        )
+        .digest("hex")
+        .slice(0, 32);
+    assert.equal(stored.event_id, expectedEventId);
+    // Duplicate replay must not create duplicate evidence.
+    await vscode.commands.executeCommand("codePassport.recordAgentActivityWithTestInput", agentInput);
+    await vscode.commands.executeCommand("codePassport.syncEvidence");
+    const afterReplay = await request(
+      apiBaseUrl,
+      `/api/development-sessions/${agentSession.id}/evidence?event_type=agent_activity`,
+      { token },
+    );
+    assert.equal(afterReplay.data.total, 1, "replay must be deduplicated by event id");
+    await vscode.commands.executeCommand("codePassport.pauseSession");
+    await waitForAsync(async () => {
+      const s = await request(apiBaseUrl, `/api/development-sessions/${agentSession.id}`, { token });
+      return s.data.status === "paused";
+    });
+
+    // ------------------------------------------------------------ Test C: development passport creation
+    const passportTitle = `E2E Dev Passport ${suffix}`;
+    await vscode.commands.executeCommand("codePassport.createDevelopmentPassportWithTestInput", {
+      sessionIds: [lifecycleSession.id, agentSession.id],
+      title: passportTitle,
+      submit: false,
+    });
+    const passportRecord = await waitForAsync(async () => {
+      const list = await request(apiBaseUrl, "/api/development-passports?limit=50", { token });
+      return list.data.items.find((p) => p.title === passportTitle);
+    });
+    assert.ok(passportRecord, "passport must be persisted on the backend");
+    assert.equal(passportRecord.session_ids.length, 2);
+    assert.ok(passportRecord.session_ids.includes(lifecycleSession.id));
+    assert.ok(passportRecord.session_ids.includes(agentSession.id));
+    assert.equal(passportRecord.repository_identifier, agentSession.repository_identifier);
+    assert.ok(passportRecord.agent_event_count >= 1);
+    assert.ok(passportRecord.event_count >= 3);
+    assert.match(passportRecord.evidence_digest, /^[a-f0-9]{64}$/);
+    assert.equal(passportRecord.artifact_id, null);
+
+    // ------------------------------------------------------------ Test D: submission through the extension flow
+    await vscode.commands.executeCommand("codePassport.createDevelopmentPassportWithTestInput", {
+      passportId: passportRecord.id,
+      submit: true,
+    });
+    const submitted = await waitForAsync(async () => {
+      const p = await request(apiBaseUrl, `/api/development-passports/${passportRecord.id}`, { token });
+      return p.data.artifact_id ? p.data : null;
+    });
+    assert.ok(submitted.submitted_at);
+    const artifactView = await request(apiBaseUrl, `/api/artifacts/${submitted.artifact_id}`, { token });
+    assert.equal(artifactView.response.status, 200);
+    assert.equal(artifactView.data.approval_status, "pending");
+    const artifactDigest = createHash("sha256")
+      .update(artifactView.data.source_code, "utf8")
+      .digest("hex");
+    assert.equal(artifactDigest, submitted.evidence_digest);
+    const summary = JSON.parse(artifactView.data.source_code);
+    assert.equal(summary.attribution_classification, "inconclusive");
+    assert.equal(summary.sessions.length, 2);
+
+    // Owner-facing visibility and cross-user denial.
+    const ownerView = await request(apiBaseUrl, `/api/development-passports/${passportRecord.id}`, { token });
+    assert.equal(ownerView.response.status, 200);
+    const outsiderSuffix = `o-${suffix}`;
+    await request(apiBaseUrl, "/api/auth/register", {
+      method: "POST",
+      body: {
+        email: `cp-e2e-${outsiderSuffix}@example.com`,
+        username: `cp-e2e-${outsiderSuffix}`,
+        password: "E2e-only-Outsider-Password",
+      },
+    });
+    const outsiderLogin = await request(apiBaseUrl, "/api/auth/login", {
+      method: "POST",
+      body: {
+        email: `cp-e2e-${outsiderSuffix}@example.com`,
+        password: "E2e-only-Outsider-Password",
+      },
+    });
+    const outsiderView = await request(
+      apiBaseUrl,
+      `/api/development-passports/${passportRecord.id}`,
+      { token: outsiderLogin.data.access_token },
+    );
+    assert.equal(outsiderView.response.status, 404, "cross-user passport access must be denied");
+
+    // ------------------------------------------------------------ Test E: negative integration coverage
+    // (server-side enforcement; the extension relies on these guarantees)
+    await request(apiBaseUrl, `/api/development-sessions/${sessionId}/pause`, { method: "POST", token });
+    const mixedRepos = await request(apiBaseUrl, "/api/development-passports", {
+      method: "POST",
+      token,
+      body: { title: "Mixed", session_ids: [sessionId, agentSession.id] },
+    });
+    assert.equal(mixedRepos.response.status, 422, "mixed-repository passports must be rejected");
+    const freshActive = await request(apiBaseUrl, "/api/development-sessions", {
+      method: "POST",
+      token,
+      body: { repository_identifier: `e2e://active/${suffix}`, git_branch: "main" },
+    });
+    const activeReject = await request(apiBaseUrl, "/api/development-passports", {
+      method: "POST",
+      token,
+      body: { title: "Active", session_ids: [freshActive.data.id] },
+    });
+    assert.equal(activeReject.response.status, 409, "active sessions must be rejected");
+    const duplicateSubmit = await request(
+      apiBaseUrl,
+      `/api/development-passports/${passportRecord.id}/submit`,
+      { method: "POST", token },
+    );
+    assert.equal(duplicateSubmit.response.status, 409, "duplicate submission must be rejected");
+    const driftSession = await request(apiBaseUrl, "/api/development-sessions", {
+      method: "POST",
+      token,
+      body: { repository_identifier: `e2e://drift/${suffix}`, git_branch: "main" },
+    });
+    await request(apiBaseUrl, `/api/development-sessions/${driftSession.data.id}/pause`, { method: "POST", token });
+    const driftPassport = await request(apiBaseUrl, "/api/development-passports", {
+      method: "POST",
+      token,
+      body: { title: "Drift", session_ids: [driftSession.data.id] },
+    });
+    assert.equal(driftPassport.response.status, 201);
+    await request(apiBaseUrl, `/api/development-sessions/${driftSession.data.id}/evidence`, {
+      method: "POST",
+      token,
+      body: {
+        events: [
+          {
+            event_id: randomUUID(),
+            session_id: driftSession.data.id,
+            event_type: "file_modified",
+            relative_path: "drift.txt",
+            content_sha256: "b".repeat(64),
+            occurred_at: "2026-12-29T13:00:00Z",
+          },
+        ],
+      },
+    });
+    const driftSubmit = await request(
+      apiBaseUrl,
+      `/api/development-passports/${driftPassport.data.id}/submit`,
+      { method: "POST", token },
+    );
+    assert.equal(driftSubmit.response.status, 409, "evidence drift must block submission");
+  } finally {
+    await config.update("e2eTestMode", false, vscode.ConfigurationTarget.Global);
+  }
 }
 
 module.exports = { run };

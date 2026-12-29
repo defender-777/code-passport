@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import (
     CodeArtifact,
+    DevelopmentPassport,
     DevelopmentSession,
     DevelopmentSessionStatus,
     EvidenceEvent,
@@ -33,6 +34,7 @@ from app.schemas import (
     IntegritySummary,
     SessionTimeline,
 )
+
 from app.security import get_current_user
 from app.services.evidence_chain import compute_event_hash
 from app.services.evidence_correlation import (
@@ -50,6 +52,36 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _ensure_not_passport_bound(
+    db: Session, development_session: DevelopmentSession, user: User
+) -> None:
+    """Block lifecycle transitions that would invalidate a passport snapshot.
+
+    A development passport stores a snapshot of its bound sessions' evidence,
+    including their status. Resuming or reopening a bound session would change
+    that snapshot and silently invalidate the passport's evidence digest, so
+    such transitions are rejected (HTTP 409) until the passport is abandoned
+    by its owner. Evidence synchronization to a paused session stays allowed:
+    the existing submission-time drift detection handles that case honestly.
+    """
+
+    passports = db.scalars(
+        select(DevelopmentPassport).where(DevelopmentPassport.owner_id == user.id)
+    ).all()
+    if any(
+        str(development_session.id) in (passport.session_ids or [])
+        for passport in passports
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Development session is included in a development passport; "
+                "resuming or reopening it would invalidate the passport's "
+                "recorded evidence snapshot"
+            ),
+        )
 
 
 def _get_owned_session(db: Session, session_id: UUID, user: User) -> DevelopmentSession:
@@ -266,6 +298,7 @@ def resume_development_session(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a paused development session can be resumed",
         )
+    _ensure_not_passport_bound(db, development_session, user)
     _resume_active_check(db, development_session, user)
     development_session.status = DevelopmentSessionStatus.ACTIVE.value
     db.add(development_session)
@@ -291,6 +324,7 @@ def reopen_development_session(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a completed development session can be reopened",
         )
+    _ensure_not_passport_bound(db, development_session, user)
     _resume_active_check(db, development_session, user)
     development_session.status = DevelopmentSessionStatus.ACTIVE.value
     development_session.ended_at = None

@@ -28,7 +28,9 @@
     "onCommand:codePassport.pauseSession",
     "onCommand:codePassport.resumeSession",
     "onCommand:codePassport.recordAgentActivity",
-    "onCommand:codePassport.createDevelopmentPassport"
+    "onCommand:codePassport.createDevelopmentPassport",
+    "onCommand:codePassport.recordAgentActivityWithTestInput",
+    "onCommand:codePassport.createDevelopmentPassportWithTestInput"
   ],
   "contributes": {
     "commands": [
@@ -87,6 +89,14 @@
       {
         "command": "codePassport.createDevelopmentPassport",
         "title": "Code Passport: Create Development Passport"
+      },
+      {
+        "command": "codePassport.recordAgentActivityWithTestInput",
+        "title": "Code Passport: Record Agent Activity (Test Input)"
+      },
+      {
+        "command": "codePassport.createDevelopmentPassportWithTestInput",
+        "title": "Code Passport: Create Development Passport (Test Input)"
       }
     ],
     "viewsContainers": {

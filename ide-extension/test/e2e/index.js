@@ -16,6 +16,8 @@ const EXPECTED_COMMANDS = [
   "codePassport.resumeSession",
   "codePassport.recordAgentActivity",
   "codePassport.createDevelopmentPassport",
+  "codePassport.recordAgentActivityWithTestInput",
+  "codePassport.createDevelopmentPassportWithTestInput",
 ];
 
 async function waitFor(predicate, timeoutMs = 15000) {

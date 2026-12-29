@@ -195,7 +195,29 @@ def create_development_passport(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Development session {session_id} not found",
             )
+        if session.status == DevelopmentSessionStatus.ACTIVE.value:
+            # Active sessions keep producing evidence; a passport snapshot of
+            # one would be stale before it is signed. Paused and completed
+            # sessions hold stable evidence and are accepted.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Development session is still active; pause or complete it "
+                    "before creating a development passport"
+                ),
+            )
         sessions.append(session)
+    repositories = {session.repository_identifier for session in sessions}
+    if len(repositories) > 1:
+        # One repository per passport: the record stores a single repository
+        # identity, so mixed-repository requests would misrepresent the work.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "All development sessions must belong to the same repository; "
+                "a development passport cannot combine unrelated repositories"
+            ),
+        )
     summary = _build_summary(db, sessions, payload.title)
     digest = hashlib.sha256(_canonical(summary).encode("utf-8")).hexdigest()
     session_key = {str(session.id) for session in sessions}

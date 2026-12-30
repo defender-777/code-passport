@@ -2272,3 +2272,19 @@ def test_keyword_only_bug_description_remains_probable(client):
     )
     affirmative = _finding_statements(result["conclusion"]["confirmed_findings"])
     assert "changed:" not in affirmative
+
+
+def test_long_punctuation_input_does_not_break_path_extraction(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _bug_session(client, headers)
+    description = ("-" * 3000) + " crash in src/app.py while parsing"
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "bug_description", "bug_description": description},
+    )
+    assert "src/app.py" in result["input"]["extracted_path_hints"]
+    assert "src/app.py" in {
+        item["path"] for item in result["overview"]["affected_files"]
+    }

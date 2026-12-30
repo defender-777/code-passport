@@ -83,10 +83,38 @@ from app.schemas import (
 from app.services.evidence_chain import ensure_utc
 from app.services.evidence_correlation import analyze_session
 
-_PATH_TOKEN_RE = re.compile(
-    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|java|kt|"
-    r"go|rs|c|h|cc|cpp|hpp|cs|rb|php|swift|scala|sql|sh|yml|yaml|json|toml|md))"
-)
+_PATH_EXTENSIONS = {
+    "py",
+    "pyi",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "java",
+    "kt",
+    "go",
+    "rs",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "hpp",
+    "cs",
+    "rb",
+    "php",
+    "swift",
+    "scala",
+    "sql",
+    "sh",
+    "yml",
+    "yaml",
+    "json",
+    "toml",
+    "md",
+}
+_PATH_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
 _WORD_RE = re.compile(r"\w+")
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _STOPWORDS = {
@@ -573,10 +601,35 @@ def _path_aliases(universe: _Universe, path: str) -> set[str]:
     return aliases
 
 
+def _split_path_tokens(text: str) -> list[tuple[str, bool]]:
+    """Split text into path-character runs and everything else in one pass."""
+    segments: list[tuple[str, bool]] = []
+    buffer: list[str] = []
+    for char in text:
+        if char in _PATH_CHARS:
+            buffer.append(char)
+            continue
+        if buffer:
+            segments.append(("".join(buffer), True))
+            buffer.clear()
+        segments.append((char, False))
+    if buffer:
+        segments.append(("".join(buffer), True))
+    return segments
+
+
+def _is_path_token(token: str) -> bool:
+    candidate = token.rstrip(".")
+    name, dot, extension = candidate.rpartition(".")
+    return bool(dot and name and extension.lower() in _PATH_EXTENSIONS)
+
+
 def _extract_path_hints(text: str) -> list[str]:
     hints: list[str] = []
-    for match in _PATH_TOKEN_RE.finditer(text or ""):
-        candidate = match.group(1)
+    for token, is_path_run in _split_path_tokens(text or ""):
+        if not is_path_run or not _is_path_token(token):
+            continue
+        candidate = token.rstrip(".")
         while candidate.startswith("/"):
             candidate = candidate[1:]
         if candidate.startswith("./"):
@@ -586,12 +639,20 @@ def _extract_path_hints(text: str) -> list[str]:
     return hints
 
 
+def _strip_path_tokens(text: str) -> str:
+    return "".join(
+        token
+        for token, is_path_run in _split_path_tokens(text)
+        if not (is_path_run and _is_path_token(token))
+    )
+
+
 def _extract_keywords(texts: list[str], exclude: set[str]) -> list[str]:
     keywords: list[str] = []
     for text in texts:
         if not text:
             continue
-        cleaned = _PATH_TOKEN_RE.sub(" ", text)
+        cleaned = _strip_path_tokens(text)
         for raw in _WORD_RE.findall(cleaned):
             for token in _CAMEL_RE.sub(" ", raw).split():
                 lowered = token.lower()

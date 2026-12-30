@@ -476,6 +476,32 @@ class AgentActivityDetails(BaseModel):
         "UNOBSERVED_AGENT_ACTIVITY",
     ]
     notes: str | None = Field(default=None, max_length=1000)
+    # Optional line-level attribution scope: SHA-256 of each normalized line the
+    # confirmed agent activity produced, keyed by repository-relative path.
+    # Hashes only — never source content.
+    line_hashes_by_path: dict[str, list[str]] | None = Field(default=None)
+    # Optional content digest the activity applies to, for whole-file scope.
+    affected_content_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+
+    @field_validator("line_hashes_by_path")
+    @classmethod
+    def validate_line_hashes_by_path(
+        cls, value: dict[str, list[str]] | None
+    ) -> dict[str, list[str]] | None:
+        if value is None:
+            return None
+        if len(value) > 50:
+            raise ValueError("line_hashes_by_path accepts at most 50 paths")
+        normalized: dict[str, list[str]] = {}
+        for path, hashes in value.items():
+            key = _validate_relative_path(path, allow_root=False)
+            if len(hashes) > 50000:
+                raise ValueError("too many line hashes for one path")
+            for item in hashes:
+                if len(item) != 64 or any(c not in "0123456789abcdef" for c in item):
+                    raise ValueError("line hashes must be sha-256 hex digests")
+            normalized[key] = list(hashes)
+        return normalized
 
     @field_validator("started_at", "completed_at")
     @classmethod
@@ -914,3 +940,173 @@ class SessionTimeline(BaseModel):
     total_entries: int
     limit: int
     offset: int
+
+
+# --- Human-AI code attribution -------------------------------------------
+
+
+class AttributionRevisionCreate(BaseModel):
+    """Hash-only snapshot of one file at one revision.
+
+    Source content is never submitted: the client sends the file digest and
+    one SHA-256 digest per normalized line. Provenance is never accepted from
+    the client; it is derived server-side from recorded evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository_identifier: str = Field(min_length=1, max_length=255)
+    relative_path: str = Field(min_length=1, max_length=1024)
+    revision_label: str | None = Field(default=None, max_length=100)
+    commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    parent_commit_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
+    parent_commit_shas: list[str] = Field(default_factory=list, max_length=4)
+    git_branch: str | None = Field(default=None, max_length=255)
+    session_id: UUID | None = None
+    file_digest: str = Field(pattern=_SHA256_PATTERN)
+    line_hashes: list[str] = Field(min_length=0, max_length=50000)
+    previous_relative_path: str | None = Field(default=None, max_length=1024)
+    previous_revision_label: str | None = Field(default=None, max_length=100)
+    change_kind: Literal["created", "modified", "renamed", "deleted"] | None = None
+    generation_record_id: UUID | None = None
+
+    @field_validator("line_hashes")
+    @classmethod
+    def validate_line_hashes(cls, value: list[str]) -> list[str]:
+        for item in value:
+            if len(item) != 64 or any(c not in "0123456789abcdef" for c in item):
+                raise ValueError("line_hashes must contain sha-256 hex digests")
+        return value
+
+    @field_validator("relative_path", "previous_relative_path")
+    @classmethod
+    def validate_relative_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.replace("\\", "/").strip()
+        if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+            raise ValueError("path must be repository-relative")
+        return normalized
+
+
+class AttributionRegionRead(BaseModel):
+    id: UUID
+    start_line: int
+    end_line: int
+    contribution_type: str
+    contributor_type: str
+    provenance: str
+    confidence: float
+    basis: str
+    agent_identity: str | None
+    model_identifier: str | None
+    session_id: UUID | None
+    evidence_event_ids: list[str]
+    source_attribution_id: UUID | None
+    commit_sha: str | None
+    parent_commit_sha: str | None
+
+
+class AttributionHistoryEventRead(BaseModel):
+    id: UUID
+    event_type: str
+    relative_path: str
+    attribution_id: UUID | None
+    from_commit_sha: str | None
+    to_commit_sha: str | None
+    detail: dict | None
+    occurred_at: datetime
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value)
+
+
+class AttributionSummary(BaseModel):
+    classification: str
+    provenance: str
+    coverage: dict[str, int]
+    contribution_lines: dict[str, int]
+    noted_limitations: list[str] = Field(default_factory=list)
+
+
+class AttributionRevisionRead(BaseModel):
+    revision_id: UUID
+    repository_identifier: str
+    relative_path: str
+    revision_label: str
+    commit_sha: str | None
+    parent_commit_sha: str | None
+    file_digest: str
+    line_count: int
+    summary: AttributionSummary
+    regions: list[AttributionRegionRead]
+    history_events: list[AttributionHistoryEventRead]
+    uncertain_regions: int
+    evidence_event_ids_used: list[str]
+
+
+class AttributionFileSummary(BaseModel):
+    repository_identifier: str
+    relative_path: str
+    revision_label: str
+    commit_sha: str | None
+    parent_commit_sha: str | None
+    file_digest: str
+    line_count: int
+    summary: AttributionSummary
+    updated_at: datetime
+
+    @field_validator("updated_at")
+    @classmethod
+    def normalize_updated_at(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value)
+
+
+class AttributionFileList(BaseModel):
+    items: list[AttributionFileSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class AttributionFileDetail(BaseModel):
+    file: AttributionFileSummary
+    regions: list[AttributionRegionRead]
+    history: list[AttributionHistoryEventRead]
+    revisions: list[dict]
+
+
+class AttributionGraphBucket(BaseModel):
+    contribution_type: str
+    lines: int
+    regions: int
+
+
+class AttributionCommitChange(BaseModel):
+    commit_sha: str | None
+    relative_path: str
+    event_type: str
+    detail: dict | None
+    occurred_at: datetime
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_commit_change_time(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value)
+
+
+class AttributionGraph(BaseModel):
+    repository_identifier: str | None
+    session_id: UUID | None
+    total_files: int
+    total_lines: int
+    attributed_lines: int
+    unknown_lines: int
+    buckets: list[AttributionGraphBucket]
+    file_classifications: dict[str, int]
+    files: list[AttributionFileSummary]
+    commit_changes: list[AttributionCommitChange]
+    provenance_counts: dict[str, int]
+    noted_limitations: list[str] = Field(default_factory=list)

@@ -413,3 +413,180 @@ class DevelopmentPassport(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class AttributionProvenance(str, enum.Enum):
+    VERIFIED = "verified"
+    USER_CONFIRMED = "user_confirmed"
+    OBSERVED = "observed"
+    INFERRED = "inferred"
+    UNKNOWN = "unknown"
+
+
+class ContributionType(str, enum.Enum):
+    AI_GENERATED = "ai_generated"
+    HUMAN_WRITTEN = "human_written"
+    HUMAN_MODIFIED = "human_modified"
+    COLLABORATIVE = "collaborative"
+    UNKNOWN = "unknown"
+
+
+class ContributorType(str, enum.Enum):
+    HUMAN = "human"
+    AI_AGENT = "ai_agent"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
+
+
+def _enum_values(enum_type: type[enum.Enum]) -> str:
+    return ", ".join(f"'{member.value}'" for member in enum_type)
+
+
+class CodeFileRevision(Base):
+    """One hashed snapshot of one file at one revision.
+
+    Only per-line SHA-256 digests and a file digest are stored: source content
+    never leaves the developer machine. Revisions form the deterministic anchor
+    used to map attribution from an earlier snapshot to the next one.
+    """
+
+    __tablename__ = "code_file_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_id",
+            "repository_identifier",
+            "relative_path",
+            "revision_label",
+            name="uq_code_file_revisions_owner_file_revision",
+        ),
+        Index(
+            "ix_code_file_revisions_owner_repository_path",
+            "owner_id",
+            "repository_identifier",
+            "relative_path",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("development_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
+    relative_path: Mapped[str] = mapped_column(String(1024), index=True)
+    previous_relative_path: Mapped[str | None] = mapped_column(
+        String(1024), nullable=True
+    )
+    revision_label: Mapped[str] = mapped_column(String(100), index=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    change_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    file_digest: Mapped[str] = mapped_column(String(64))
+    line_hashes: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CodeAttribution(Base):
+    """An evidence-backed attribution for one contiguous line region.
+
+    Rows are append-only history: a later revision creates new rows that point
+    at the row they were derived from (``source_attribution_id``), so earlier
+    contribution history is preserved rather than overwritten.
+    """
+
+    __tablename__ = "code_attributions"
+    __table_args__ = (
+        CheckConstraint(
+            f"provenance IN ({_enum_values(AttributionProvenance)})",
+            name="ck_code_attributions_provenance_valid",
+        ),
+        CheckConstraint(
+            f"contribution_type IN ({_enum_values(ContributionType)})",
+            name="ck_code_attributions_contribution_valid",
+        ),
+        CheckConstraint(
+            f"contributor_type IN ({_enum_values(ContributorType)})",
+            name="ck_code_attributions_contributor_valid",
+        ),
+        CheckConstraint(
+            "start_line >= 1 AND end_line >= start_line",
+            name="ck_code_attributions_line_range_valid",
+        ),
+        Index(
+            "ix_code_attributions_owner_repository_path",
+            "owner_id",
+            "repository_identifier",
+            "relative_path",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("code_file_revisions.id", ondelete="CASCADE"), index=True
+    )
+    repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
+    relative_path: Mapped[str] = mapped_column(String(1024), index=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    start_line: Mapped[int] = mapped_column(Integer)
+    end_line: Mapped[int] = mapped_column(Integer)
+    line_hashes: Mapped[list] = mapped_column(JSON, default=list)
+    region_hash: Mapped[str] = mapped_column(String(64))
+    contribution_type: Mapped[str] = mapped_column(String(32), index=True)
+    contributor_type: Mapped[str] = mapped_column(String(16))
+    provenance: Mapped[str] = mapped_column(String(16), index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    basis: Mapped[str] = mapped_column(String(120))
+    agent_identity: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    model_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("development_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    evidence_event_ids: Mapped[list] = mapped_column(JSON, default=list)
+    source_attribution_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("code_attributions.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CodeAttributionEvent(Base):
+    """History of how an attribution changed between revisions."""
+
+    __tablename__ = "code_attribution_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('created', 'preserved', 'modified', 'renamed', "
+            "'deleted', 'uncertain', 'conflict', 'inserted')",
+            name="ck_code_attribution_events_type_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    attribution_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("code_attributions.id", ondelete="CASCADE"), nullable=True
+    )
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("code_file_revisions.id", ondelete="CASCADE"), index=True
+    )
+    repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
+    relative_path: Mapped[str] = mapped_column(String(1024))
+    event_type: Mapped[str] = mapped_column(String(16), index=True)
+    from_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

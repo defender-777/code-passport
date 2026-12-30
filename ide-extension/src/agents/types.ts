@@ -61,12 +61,15 @@ export interface AgentActivityInput {
   /** Provider-reported model identifier, only when the developer supplies it. */
   readonly modelId?: string;
   /**
-   * Optional line-level attribution scope: SHA-256 of each normalized line the
-   * confirmed activity produced, keyed by repository-relative path. Hashes
-   * only — never source content. Omit when the developer confirmed only the
-   * file, in which case `affectedContentSha256` scopes the claim.
+   * Optional occurrence-aware attribution scope: validated line ranges (one
+   * SHA-256 digest per line) the confirmed activity produced, keyed by
+   * repository-relative path. Hashes only — never source content. Omit when
+   * the developer confirmed only the file, in which case
+   * `affectedContentSha256` scopes the claim.
    */
-  readonly lineHashesByPath?: Readonly<Record<string, readonly string[]>>;
+  readonly lineScopesByPath?: Readonly<
+    Record<string, readonly { start_line: number; end_line: number; line_hashes: readonly string[] }[]>
+  >;
   /** Digest of the file content the confirmed activity produced. */
   readonly affectedContentSha256?: string;
   readonly classification: EvidenceClassification;

@@ -1,0 +1,274 @@
+import type { AttributionRevisionPayload } from "./attribution";
+
+/**
+ * Durable queue for attribution revision submissions.
+ *
+ * The queue is processed only after the evidence it depends on has been
+ * confirmed persisted (the controller flushes it after a successful evidence
+ * sync), so a revision is never finalized against missing evidence. Entries
+ * are scoped to the account that produced them and are never submitted under
+ * another account. Retries are bounded with exponential backoff and jitter;
+ * permanent validation/authorization failures are dropped, not retried.
+ *
+ * Only hashes are stored: no source content and never an authentication
+ * secret.
+ */
+
+export interface AttributionQueueStorage {
+  get<T>(key: string, defaultValue: T): T;
+  set(key: string, value: unknown): Promise<void>;
+}
+
+export interface QueuedAttributionRevision {
+  payload: AttributionRevisionPayload;
+  accountKey: string;
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt?: string;
+  createdAt: string;
+}
+
+interface AttributionQueueState {
+  items: QueuedAttributionRevision[];
+}
+
+export interface AttributionSubmitOutcome {
+  ok: boolean;
+  retryable: boolean;
+  status?: number;
+  revisionId?: string;
+  error?: string;
+}
+
+export type AttributionSubmitter = (
+  payload: AttributionRevisionPayload,
+) => Promise<AttributionSubmitOutcome>;
+
+export interface AttributionFlushResult {
+  submitted: number;
+  remaining: number;
+  skippedOtherAccount: number;
+  dropped: number;
+}
+
+export const MAX_ATTRIBUTION_ATTEMPTS = 5;
+export const BASE_RETRY_DELAY_MS = 2000;
+export const MAX_RETRY_DELAY_MS = 60_000;
+const MAX_QUEUE_ITEMS = 200;
+
+/** Bounded exponential backoff with jitter (50%–100% of the capped delay). */
+export function attributionBackoffMs(
+  attempts: number,
+  jitter: number = Math.random(),
+): number {
+  const exponent = Math.max(0, attempts - 1);
+  const capped = Math.min(BASE_RETRY_DELAY_MS * 2 ** exponent, MAX_RETRY_DELAY_MS);
+  const boundedJitter = Math.min(1, Math.max(0, jitter));
+  return Math.round(capped * (0.5 + 0.5 * boundedJitter));
+}
+
+/** HTTP statuses worth retrying: network, timeout, throttling, server errors. */
+export function isRetryableAttributionStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+/** Stable identity of one snapshot submission, used to deduplicate work. */
+export function attributionIdentity(payload: AttributionRevisionPayload): string {
+  return [
+    payload.repository_identifier,
+    payload.relative_path,
+    payload.revision_label ?? payload.commit_sha ?? "worktree",
+    payload.file_digest,
+  ].join("|");
+}
+
+function isRevisionPayload(value: unknown): value is AttributionRevisionPayload {
+  if (!value || typeof value !== "object") return false;
+  const payload = value as Partial<AttributionRevisionPayload>;
+  return (
+    typeof payload.repository_identifier === "string" &&
+    typeof payload.relative_path === "string" &&
+    typeof payload.file_digest === "string" &&
+    Array.isArray(payload.line_hashes)
+  );
+}
+
+function normalizeState(value: unknown): AttributionQueueState {
+  if (!value || typeof value !== "object") {
+    return { items: [] };
+  }
+  const stored = value as Partial<AttributionQueueState>;
+  const items = Array.isArray(stored.items)
+    ? stored.items.filter(
+        (item): item is QueuedAttributionRevision =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          isRevisionPayload(item.payload) &&
+          typeof item.accountKey === "string" &&
+          Number.isInteger(item.attempts) &&
+          item.attempts >= 0,
+      )
+    : [];
+  return { items };
+}
+
+export class AttributionQueue {
+  private state: AttributionQueueState;
+  private accountKey: string | null = null;
+  private processing = false;
+
+  constructor(
+    private readonly storage: AttributionQueueStorage,
+    private readonly submitter: AttributionSubmitter,
+    private readonly options: {
+      storageKey?: string;
+      now?: () => number;
+      jitter?: () => number;
+    } = {},
+  ) {
+    this.storageKey =
+      options.storageKey ?? "codePassport.attributionQueue.v1";
+    this.state = this.readState();
+  }
+
+  private readonly storageKey: string;
+
+  private readState(): AttributionQueueState {
+    try {
+      return normalizeState(this.storage.get<AttributionQueueState | undefined>(
+        this.storageKey,
+        undefined,
+      ));
+    } catch {
+      // Corrupted workspace storage must not prevent extension activation.
+      return { items: [] };
+    }
+  }
+
+  private async persist(): Promise<void> {
+    await this.storage.set(this.storageKey, {
+      items: this.state.items,
+    });
+  }
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  private jitter(): number {
+    return (this.options.jitter ?? Math.random)();
+  }
+
+  /** Sets the account whose queued work may be submitted right now. */
+  setAccount(accountKey: string | null): void {
+    this.accountKey = accountKey;
+  }
+
+  getAccount(): string | null {
+    return this.accountKey;
+  }
+
+  pendingCount(accountKey?: string): number {
+    return this.state.items.filter(
+      (item) => accountKey === undefined || item.accountKey === accountKey,
+    ).length;
+  }
+
+  /**
+   * Queues a revision snapshot. A pending entry for the same snapshot is
+   * replaced (latest content wins) so repeated saves do not pile up.
+   */
+  async enqueue(
+    payload: AttributionRevisionPayload,
+    accountKey: string,
+  ): Promise<void> {
+    if (!accountKey) {
+      throw new Error("Attribution work must be scoped to an account");
+    }
+    const identity = attributionIdentity(payload);
+    const existing = this.state.items.find(
+      (item) => attributionIdentity(item.payload) === identity,
+    );
+    if (existing) {
+      existing.payload = payload;
+      existing.attempts = 0;
+      existing.nextAttemptAt = undefined;
+      existing.lastError = undefined;
+      existing.accountKey = accountKey;
+    } else {
+      this.state.items.push({
+        payload,
+        accountKey,
+        attempts: 0,
+        createdAt: new Date(this.now()).toISOString(),
+      });
+      while (this.state.items.length > MAX_QUEUE_ITEMS) {
+        this.state.items.shift();
+      }
+    }
+    await this.persist();
+  }
+
+  /**
+   * Submits due entries for the active account in order. Entries belonging to
+   * another account are left untouched — never submitted under this account.
+   */
+  async flush(): Promise<AttributionFlushResult> {
+    const result: AttributionFlushResult = {
+      submitted: 0,
+      remaining: this.state.items.length,
+      skippedOtherAccount: 0,
+      dropped: 0,
+    };
+    if (this.processing) {
+      return result;
+    }
+    this.processing = true;
+    try {
+      const now = this.now();
+      const remaining: QueuedAttributionRevision[] = [];
+      for (const item of this.state.items) {
+        if (!this.accountKey || item.accountKey !== this.accountKey) {
+          result.skippedOtherAccount += 1;
+          remaining.push(item);
+          continue;
+        }
+        if (item.attempts >= MAX_ATTRIBUTION_ATTEMPTS) {
+          result.dropped += 1;
+          continue;
+        }
+        if (item.nextAttemptAt && Date.parse(item.nextAttemptAt) > now) {
+          remaining.push(item);
+          continue;
+        }
+        const outcome = await this.submitter(item.payload);
+        if (outcome.ok) {
+          result.submitted += 1;
+          continue;
+        }
+        if (!outcome.retryable) {
+          // Validation or authorization failures are permanent: drop the
+          // entry instead of retrying it indefinitely.
+          result.dropped += 1;
+          continue;
+        }
+        item.attempts += 1;
+        item.lastError = outcome.error;
+        if (item.attempts >= MAX_ATTRIBUTION_ATTEMPTS) {
+          result.dropped += 1;
+          continue;
+        }
+        item.nextAttemptAt = new Date(
+          now + attributionBackoffMs(item.attempts, this.jitter()),
+        ).toISOString();
+        remaining.push(item);
+      }
+      this.state.items = remaining;
+      await this.persist();
+      result.remaining = remaining.length;
+      return result;
+    } finally {
+      this.processing = false;
+    }
+  }
+}

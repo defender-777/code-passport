@@ -7,6 +7,7 @@ import {
   attributionLineHashes,
   buildAttributionRevision,
   buildConfirmedLineScope,
+  buildLineScopes,
   lineHashesForRange,
   normalizeAttributionLine,
   parseLineRanges,
@@ -129,16 +130,44 @@ describe("attribution revision payload", () => {
 });
 
 describe("confirmed agent line scope", () => {
-  it("collects line hashes for developer-confirmed ranges only", () => {
+  it("collects occurrence-aware scopes for developer-confirmed ranges only", () => {
     const scope = buildConfirmedLineScope(
       [{ path: "src/app.ts", content: "a\nb\nc\nd" }],
       { "src/app.ts": [{ startLine: 2, endLine: 3 }] },
     );
-    expect(scope?.lineHashesByPath["src/app.ts"]).toEqual([
-      sha256("b"),
-      sha256("c"),
+    expect(scope?.lineScopesByPath["src/app.ts"]).toEqual([
+      {
+        start_line: 2,
+        end_line: 3,
+        line_hashes: [sha256("b"), sha256("c")],
+      },
     ]);
     expect(scope?.contentDigest).toBe(sha256("a\nb\nc\nd"));
+  });
+
+  it("keeps identical lines in different positions as separate occurrences", () => {
+    const content = "const value = 10;\nconst result = calculate();\nconst value = 10;";
+    const scopes = buildLineScopes(content, [{ startLine: 1, endLine: 1 }]);
+    expect(scopes).toEqual([
+      {
+        start_line: 1,
+        end_line: 1,
+        line_hashes: [sha256("const value = 10;")],
+      },
+    ]);
+    const secondScopes = buildLineScopes(content, [{ startLine: 3, endLine: 3 }]);
+    expect(secondScopes[0].start_line).toBe(3);
+    expect(secondScopes[0].line_hashes).toEqual([sha256("const value = 10;")]);
+  });
+
+  it("clips ranges to the file and drops ranges beyond it", () => {
+    const scopes = buildLineScopes("a\nb", [
+      { startLine: 2, endLine: 9 },
+      { startLine: 5, endLine: 8 },
+    ]);
+    expect(scopes).toEqual([
+      { start_line: 2, end_line: 2, line_hashes: [sha256("b")] },
+    ]);
   });
 
   it("falls back to the whole confirmed file when no ranges were given", () => {
@@ -146,9 +175,12 @@ describe("confirmed agent line scope", () => {
       [{ path: "src/app.ts", content: "a\nb" }],
       { "src/app.ts": null },
     );
-    expect(scope?.lineHashesByPath["src/app.ts"]).toEqual([
-      sha256("a"),
-      sha256("b"),
+    expect(scope?.lineScopesByPath["src/app.ts"]).toEqual([
+      {
+        start_line: 1,
+        end_line: 2,
+        line_hashes: [sha256("a"), sha256("b")],
+      },
     ]);
   });
 
@@ -167,13 +199,19 @@ describe("agent event normalizer attribution scope", () => {
       startedAt: "2026-12-29T10:00:00.000Z",
       completedAt: "2026-12-29T10:01:00.000Z",
       classification: "USER_CONFIRMED_AGENT_ACTIVITY",
-      lineHashesByPath: { "src/app.ts": [sha256("a"), sha256("b")] },
+      lineScopesByPath: {
+        "src/app.ts": [
+          { start_line: 1, end_line: 2, line_hashes: [sha256("a"), sha256("b")] },
+        ],
+      },
       affectedContentSha256: sha256("a\nb"),
     };
     const event = registry.normalizer.normalize(input, SESSION, REPO);
     const details = event.details as Record<string, unknown>;
-    expect(details.line_hashes_by_path).toEqual({
-      "src/app.ts": [sha256("a"), sha256("b")],
+    expect(details.line_scopes_by_path).toEqual({
+      "src/app.ts": [
+        { start_line: 1, end_line: 2, line_hashes: [sha256("a"), sha256("b")] },
+      ],
     });
     expect(details.affected_content_sha256).toBe(sha256("a\nb"));
   });
@@ -188,17 +226,43 @@ describe("agent event normalizer attribution scope", () => {
     };
     expect(() =>
       registry.normalizer.normalize(
-        { ...base, lineHashesByPath: { "src/app.ts": ["not-a-hash"] } },
+        {
+          ...base,
+          lineScopesByPath: {
+            "src/app.ts": [{ start_line: 1, end_line: 1, line_hashes: ["bad"] }],
+          },
+        },
         SESSION,
         REPO,
       ),
     ).toThrow(/sha-256/);
     expect(() =>
       registry.normalizer.normalize(
-        { ...base, lineHashesByPath: { "src/other.ts": [sha256("a")] } },
+        {
+          ...base,
+          lineScopesByPath: {
+            "src/other.ts": [
+              { start_line: 1, end_line: 1, line_hashes: [sha256("a")] },
+            ],
+          },
+        },
         SESSION,
         REPO,
       ),
     ).toThrow(/affected paths/);
+    expect(() =>
+      registry.normalizer.normalize(
+        {
+          ...base,
+          lineScopesByPath: {
+            "src/app.ts": [
+              { start_line: 1, end_line: 3, line_hashes: [sha256("a")] },
+            ],
+          },
+        },
+        SESSION,
+        REPO,
+      ),
+    ).toThrow(/range/);
   });
 });

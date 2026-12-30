@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { relative } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, relative, resolve as resolvePath } from "node:path";
 import * as vscode from "vscode";
 
 import { AuthService } from "./auth/authService";
@@ -46,13 +46,19 @@ import { ContinueAdapter } from "./agents/adapters/continue";
 import { CursorAdapter } from "./agents/adapters/cursor";
 import { FileActivityTracker, RepoService } from "./repo/repoService";
 import {
+  attributionFileDigest,
   buildAttributionRevision,
   buildConfirmedLineScope,
+  buildLineScopes,
   parseLineRanges,
 } from "./core/attribution";
-import { MAX_HASH_BYTES } from "./core/hash";
+import {
+  AttributionQueue,
+  isRetryableAttributionStatus,
+  type AttributionSubmitOutcome,
+} from "./core/attributionQueue";
 import { open } from "node:fs/promises";
-import { resolve as resolvePath, isAbsolute } from "node:path";
+import { MAX_HASH_BYTES } from "./core/hash";
 
 const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
 const RECENT_ACTIVITY_KEY = "codePassport.recentActivity.v1";
@@ -108,6 +114,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function attributionChangeKind(
+  eventType: string,
+): "created" | "modified" | "renamed" | "deleted" {
+  if (eventType === "file_created") return "created";
+  if (eventType === "file_renamed") return "renamed";
+  if (eventType === "file_deleted") return "deleted";
+  return "modified";
+}
+
 export class PassportController implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<PassportState>();
   readonly onDidChange = this.emitter.event;
@@ -118,6 +133,7 @@ export class PassportController implements vscode.Disposable {
   private readonly queue: EvidenceQueue;
   private readonly gitCollector: GitEvidenceCollector;
   private readonly agentRegistry = new AgentCapabilityRegistry();
+  private readonly attributionQueue: AttributionQueue;
   private readonly commandRunner: CommandRunner;
   private readonly pendingTaskStarts = new Map<object, PendingTaskStart>();
   private readonly disposables: vscode.Disposable[] = [];
@@ -157,6 +173,16 @@ export class PassportController implements vscode.Disposable {
     this.queue.onChange(() => {
       this.refreshEvidenceState();
     });
+    this.attributionQueue = new AttributionQueue(
+      {
+        get: (key, defaultValue) =>
+          this.context.workspaceState.get(key, defaultValue),
+        set: async (key, value) => {
+          await this.context.workspaceState.update(key, value);
+        },
+      },
+      (payload) => this.submitAttributionPayload(payload),
+    );
     const storage = {
       get: <T>(
         key: string,
@@ -921,14 +947,14 @@ export class PassportController implements vscode.Disposable {
       this.logger.info(
         `Recorded ${accepted} evidence event(s) for session ${workingSession.id.slice(0, 8)}`,
       );
+      await this.enqueueAttributionRevisions(
+        repo.root,
+        changes,
+        workingSession,
+        repoRef,
+      );
       if (this.state.connection.status === "connected") {
         await this.attemptSync(false, false);
-        await this.submitAttributionRevisions(
-          repo.root,
-          changes,
-          workingSession,
-          repoRef,
-        );
       }
     } catch (error) {
       this.logger.warn("Could not capture file activity", error);
@@ -1236,6 +1262,11 @@ export class PassportController implements vscode.Disposable {
           },
         };
         this.emit();
+        if (result.pending === 0) {
+          // Evidence is confirmed persisted: attribution revisions that
+          // depend on it may now be submitted.
+          await this.flushAttributionQueue();
+        }
         if (manual) {
           void vscode.window.showInformationMessage(
             result.syncedEvents > 0
@@ -1810,7 +1841,49 @@ export class PassportController implements vscode.Disposable {
    * evidence-backed: the backend maps it from recorded session evidence, so
    * this runs after evidence sync. Failures are logged, never guessed around.
    */
-  private async submitAttributionRevisions(
+  /** Account whose attribution work may be submitted right now. */
+  private attributionAccountKey(): string | null {
+    const connection = this.auth.getConnectionState();
+    if (connection.status !== "connected") {
+      return null;
+    }
+    return connection.email ?? connection.username ?? null;
+  }
+
+  /** Submits one queued attribution revision and classifies the outcome. */
+  private async submitAttributionPayload(
+    payload: Parameters<AttributionQueue["enqueue"]>[0],
+  ): Promise<AttributionSubmitOutcome> {
+    const token = await this.auth.getValidToken();
+    if (!token) {
+      return { ok: false, retryable: true, status: 0, error: "Not connected" };
+    }
+    const api = this.auth.createApiClient();
+    try {
+      const result = await api.submitAttributionRevision(token, payload);
+      return { ok: true, retryable: false, revisionId: result.revision_id };
+    } catch (error) {
+      if (error instanceof ApiError) {
+        if (error.status === 401) {
+          await this.auth.handleUnauthorized();
+        }
+        return {
+          ok: false,
+          retryable: isRetryableAttributionStatus(error.status),
+          status: error.status,
+          error: error.message,
+        };
+      }
+      return { ok: false, retryable: true, status: 0, error: errorMessage(error) };
+    }
+  }
+
+  /**
+   * Queues hash-only attribution revisions for file changes. They are
+   * submitted only after the evidence they depend on has synced (see
+   * attemptSync), scoped to the account that recorded them.
+   */
+  private async enqueueAttributionRevisions(
     root: string,
     changes: ReadonlyArray<{
       eventType: string;
@@ -1821,20 +1894,12 @@ export class PassportController implements vscode.Disposable {
     session: ActiveSession,
     repoRef: RepoRef,
   ): Promise<void> {
-    const token = await this.auth.getValidToken();
-    if (!token) {
+    const account = this.attributionAccountKey();
+    if (!account) {
       return;
     }
-    const api = this.auth.createApiClient();
     for (const change of changes) {
-      const changeKind =
-        change.eventType === "file_created"
-          ? ("created" as const)
-          : change.eventType === "file_renamed"
-            ? ("renamed" as const)
-            : change.eventType === "file_deleted"
-              ? ("deleted" as const)
-              : ("modified" as const);
+      const changeKind = attributionChangeKind(change.eventType);
       let content: string | null = null;
       if (changeKind !== "deleted") {
         const candidate = resolvePath(root, change.relativePath);
@@ -1868,17 +1933,26 @@ export class PassportController implements vscode.Disposable {
         previousRelativePath: change.previousRelativePath,
         changeKind,
       });
-      try {
-        await api.submitAttributionRevision(token, payload);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) {
-          await this.auth.handleUnauthorized();
-        }
-        this.logger.warn(
-          `Attribution revision was not recorded for ${change.relativePath}`,
-          error,
-        );
-      }
+      await this.attributionQueue.enqueue(payload, account);
+    }
+  }
+
+  /**
+   * Flushes queued attribution revisions for the active account. Called after
+   * evidence sync succeeds so no revision is finalized against missing
+   * evidence; other accounts' entries are never submitted here.
+   */
+  private async flushAttributionQueue(): Promise<void> {
+    const account = this.attributionAccountKey();
+    if (!account) {
+      return;
+    }
+    this.attributionQueue.setAccount(account);
+    const result = await this.attributionQueue.flush();
+    if (result.submitted > 0 || result.dropped > 0) {
+      this.logger.info(
+        `Attribution queue: ${result.submitted} submitted, ${result.remaining} pending, ${result.dropped} dropped`,
+      );
     }
   }
 
@@ -1922,6 +1996,160 @@ export class PassportController implements vscode.Disposable {
       }
     }
     return files;
+  }
+
+  /**
+   * Developer-confirmed authorship for specific lines (human or AI agent).
+   * Records an authorship_confirmed evidence event; only the confirmed lines
+   * receive attribution, never the rest of the file.
+   */
+  async confirmAuthorship(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Start a development session before confirming authorship.",
+      );
+      return;
+    }
+    const pathPick = await vscode.window.showInputBox({
+      title: "Code Passport: Confirm code authorship",
+      prompt:
+        "Repository-relative path of the file. Never paste source content.",
+      ignoreFocusOut: true,
+    });
+    if (!pathPick?.trim()) {
+      return;
+    }
+    const path = pathPick.trim().replaceAll("\\", "/");
+    const attributionPick = await vscode.window.showQuickPick(
+      [
+        { label: "human", detail: "A developer wrote these lines" },
+        { label: "ai_agent", detail: "An AI coding agent produced these lines" },
+      ],
+      {
+        placeHolder: "Whose authorship are you confirming for these lines?",
+        ignoreFocusOut: true,
+      },
+    );
+    if (!attributionPick) {
+      return;
+    }
+    let agentName: string | undefined;
+    let modelId: string | undefined;
+    if (attributionPick.label === "ai_agent") {
+      const agentPick = await vscode.window.showQuickPick(
+        this.agentRegistry.list().map((adapter) => ({
+          label: adapter.declaration.agentName,
+        })),
+        { placeHolder: "Which coding agent produced these lines?", ignoreFocusOut: true },
+      );
+      if (!agentPick) {
+        return;
+      }
+      agentName = agentPick.label;
+      const modelPick = await vscode.window.showInputBox({
+        title: "Model identifier (optional)",
+        prompt:
+          "Provider-reported model id, or leave empty. Only supply what the agent actually reported.",
+        ignoreFocusOut: true,
+      });
+      modelId = modelPick?.trim() || undefined;
+    }
+    const rangePick = await vscode.window.showInputBox({
+      title: "Code Passport: Confirmed line range(s)",
+      prompt:
+        "Line range(s) such as 12-40, 55-60. Only these lines are confirmed; the rest of the file is not assumed.",
+      ignoreFocusOut: true,
+    });
+    const ranges = rangePick ? parseLineRanges(rangePick) : null;
+    if (!ranges) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Line ranges must look like 12-40 or 55.",
+      );
+      return;
+    }
+    const repo =
+      this.state.repo ??
+      (await this.repoService.detectRepository(readConfig().excludedPaths));
+    if (!repo) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: A Git repository is required to confirm authorship.",
+      );
+      return;
+    }
+    const files = await this.readConfirmedFiles(repo.root, [path]);
+    if (files.length === 0) {
+      void vscode.window.showWarningMessage(
+        `Code Passport: Could not read ${path} (missing or too large).`,
+      );
+      return;
+    }
+    const content = files[0].content;
+    const scopes = buildLineScopes(content, ranges);
+    if (scopes.length === 0) {
+      void vscode.window.showWarningMessage(
+        `Code Passport: The confirmed range is outside ${path}.`,
+      );
+      return;
+    }
+    const digest = attributionFileDigest(content);
+    const { branch, headSha } = await this.repoService.getBranchAndHead(repo.root);
+    const scopeKey = scopes
+      .map((scope) => `${scope.start_line}-${scope.end_line}:${scope.line_hashes.join(",")}`)
+      .join(";");
+    const event: EvidenceEventPayload = {
+      event_id: `confirm-${createHash("sha256")
+        .update(
+          [session.id, path, attributionPick.label, scopeKey, digest].join("\u0000"),
+          "utf8",
+        )
+        .digest("hex")
+        .slice(0, 32)}`,
+      session_id: session.id,
+      repository_identifier: session.repositoryIdentifier,
+      event_type: "authorship_confirmed",
+      relative_path: path,
+      occurred_at: new Date().toISOString(),
+      evidence_source: "vscode-extension",
+      details: {
+        attribution: attributionPick.label,
+        line_scopes: scopes,
+        content_sha256: digest,
+        ...(agentName ? { agent_name: agentName } : {}),
+        ...(modelId ? { model_id: modelId } : {}),
+      },
+    };
+    if (branch) {
+      event.git_branch = branch;
+    }
+    const commitSha = headSha ?? session.startCommitSha;
+    if (commitSha) {
+      event.commit_sha = commitSha;
+    }
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    const workingSession = { ...session, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(workingSession);
+    this.state = { ...this.state, session: workingSession };
+    this.refreshEvidenceState();
+    await this.enqueueAttributionRevisions(
+      repo.root,
+      [{ eventType: "file_modified", relativePath: path }],
+      workingSession,
+      {
+        identifier: repo.identifier,
+        branch: branch ?? session.branch,
+        headSha: commitSha ?? null,
+      },
+    );
+    void vscode.window.showInformationMessage(
+      `Code Passport: Authorship confirmed for ${path} (${scopes.length} line range(s)) as ${
+        attributionPick.label === "human" ? "human" : agentName
+      }.`,
+    );
+    if (this.state.connection.status === "connected") {
+      void this.attemptSync(false, false);
+    }
   }
 
   async recordAgentActivity(): Promise<void> {
@@ -2038,12 +2266,17 @@ export class PassportController implements vscode.Disposable {
       branch = fresh.branch;
       headSha = fresh.headSha ?? headSha;
     }
-    let lineHashesByPath: Record<string, string[]> | undefined;
+    let lineScopesByPath:
+      | Record<
+          string,
+          Array<{ start_line: number; end_line: number; line_hashes: string[] }>
+        >
+      | undefined;
     let affectedContentSha256: string | undefined;
     if (repo && input.lineRangesByPath) {
       const files = await this.readConfirmedFiles(repo.root, input.affectedPaths);
       const scope = buildConfirmedLineScope(files, input.lineRangesByPath);
-      lineHashesByPath = scope?.lineHashesByPath;
+      lineScopesByPath = scope?.lineScopesByPath;
       affectedContentSha256 = scope?.contentDigest;
     }
     const event = this.agentRegistry.normalizer.normalize(
@@ -2054,7 +2287,7 @@ export class PassportController implements vscode.Disposable {
         classification: "USER_CONFIRMED_AGENT_ACTIVITY",
         completedAt: input.completedAt ?? new Date().toISOString(),
         modelId: input.modelId,
-        lineHashesByPath,
+        lineScopesByPath,
         affectedContentSha256,
       },
       session,
@@ -2066,6 +2299,19 @@ export class PassportController implements vscode.Disposable {
     await this.saveActiveSession(workingSession);
     this.state = { ...this.state, session: workingSession };
     this.refreshEvidenceState();
+    if (repo) {
+      // Queue attribution snapshots for the confirmed paths; they flush only
+      // after the confirming evidence above has been persisted.
+      await this.enqueueAttributionRevisions(
+        repo.root,
+        input.affectedPaths.map((path) => ({
+          eventType: "file_modified",
+          relativePath: path,
+        })),
+        workingSession,
+        { identifier: session.repositoryIdentifier, branch: branch ?? session.branch, headSha },
+      );
+    }
     void vscode.window.showInformationMessage(
       `Code Passport: Agent activity recorded for ${
         input.confirmationLabel ?? input.agentName

@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { AlertCircle, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import Navigation from "@/components/Navigation";
 import AuthGuard from "@/components/AuthGuard";
 import { ApiError, getSessionVerification, listDevelopmentSessions, type DevelopmentSessionRead, type SessionVerificationReport } from "@/lib/api";
 
 function VerificationContent() {
+  const searchParams = useSearchParams();
+  const requestedSession = searchParams.get("session");
   const [sessions, setSessions] = useState<DevelopmentSessionRead[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [report, setReport] = useState<SessionVerificationReport | null>(null);
@@ -20,13 +23,16 @@ function VerificationContent() {
     try {
       const result = await listDevelopmentSessions(100, 0);
       setSessions(result.items);
-      setSelectedId((current) => current && result.items.some((item) => item.id === current) ? current : result.items[0]?.id ?? "");
+      setSelectedId((current) => {
+        const preferred = requestedSession ?? current;
+        return preferred && result.items.some((item) => item.id === preferred) ? preferred : result.items[0]?.id ?? "";
+      });
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "Unable to load development sessions.");
     } finally {
       setLoadingSessions(false);
     }
-  }, []);
+  }, [requestedSession]);
 
   useEffect(() => { void loadSessions(); }, [loadSessions]);
 
@@ -97,5 +103,5 @@ function VerificationContent() {
 }
 
 export default function VerificationPage() {
-  return <AuthGuard><div className="min-h-screen"><VerificationContent /></div></AuthGuard>;
+  return <AuthGuard><div className="min-h-screen"><Suspense fallback={null}><VerificationContent /></Suspense></div></AuthGuard>;
 }

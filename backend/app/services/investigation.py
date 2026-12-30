@@ -1384,9 +1384,11 @@ def _code_changes(
 ) -> tuple[list[CodeChangeRegion], list[str]]:
     regions: list[CodeChangeRegion] = []
     limitations = [
-        "Recorded commit evidence stores changed file paths, change types and "
-        "diff statistics only; source diffs and line-level code regions are not "
-        "stored, so code changes are reported at file granularity.",
+        "Code-region investigation is incomplete: recorded commit evidence stores "
+        "changed file paths, change types and diff statistics only, and the "
+        "backend has no repository checkout, so source diffs and line-level code "
+        "regions cannot be derived. Reported code changes are a path-only "
+        "fallback at file granularity.",
         "A changed file is attributed to the commit that recorded the change; "
         "earlier commits touching the same files are potentially related "
         "changes, not an established origin.",
@@ -2848,8 +2850,10 @@ def run_investigation(
         EvidenceGap(
             code="diff_content_unavailable",
             message=(
-                "Source diffs are not stored in the evidence architecture; changed "
-                "files and change types are reported without line-level code regions"
+                "Code-region investigation is incomplete: source diffs are not "
+                "stored in the evidence architecture and there is no repository "
+                "checkout, so changed files and change types are reported as a "
+                "path-only fallback without line-level code regions"
             ),
             severity="info",
         )

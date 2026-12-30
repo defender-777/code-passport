@@ -72,9 +72,18 @@ export function isRetryableAttributionStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
-/** Stable identity of one snapshot submission, used to deduplicate work. */
-export function attributionIdentity(payload: AttributionRevisionPayload): string {
+/**
+ * Stable identity of one snapshot submission, used to deduplicate work.
+ * The account identity is part of the key: two accounts submitting an
+ * identical snapshot are two separate pieces of evidence and must never share
+ * or overwrite a queued entry.
+ */
+export function attributionIdentity(
+  payload: AttributionRevisionPayload,
+  accountKey: string,
+): string {
   return [
+    accountKey,
     payload.repository_identifier,
     payload.relative_path,
     payload.revision_label ?? payload.commit_sha ?? "worktree",
@@ -175,8 +184,11 @@ export class AttributionQueue {
   }
 
   /**
-   * Queues a revision snapshot. A pending entry for the same snapshot is
-   * replaced (latest content wins) so repeated saves do not pile up.
+   * Queues a revision snapshot for one account. A pending entry for the same
+   * snapshot *of the same account* is replaced (latest content wins) so
+   * repeated saves do not pile up. An entry that belongs to another account is
+   * never located, modified or reassigned: the new work gets its own entry so
+   * one account's queued evidence cannot be transferred to another.
    */
   async enqueue(
     payload: AttributionRevisionPayload,
@@ -185,16 +197,17 @@ export class AttributionQueue {
     if (!accountKey) {
       throw new Error("Attribution work must be scoped to an account");
     }
-    const identity = attributionIdentity(payload);
+    const identity = attributionIdentity(payload, accountKey);
     const existing = this.state.items.find(
-      (item) => attributionIdentity(item.payload) === identity,
+      (item) =>
+        item.accountKey === accountKey &&
+        attributionIdentity(item.payload, item.accountKey) === identity,
     );
     if (existing) {
       existing.payload = payload;
       existing.attempts = 0;
       existing.nextAttemptAt = undefined;
       existing.lastError = undefined;
-      existing.accountKey = accountKey;
     } else {
       this.state.items.push({
         payload,

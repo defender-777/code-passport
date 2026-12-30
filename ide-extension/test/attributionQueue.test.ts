@@ -163,7 +163,12 @@ describe("AttributionQueue", () => {
     queue.setAccount(ACCOUNT_A);
     await queue.flush();
     expect(submitter).toHaveBeenCalledTimes(1);
-    expect(attributionIdentity(payload())).toBe(attributionIdentity(payload()));
+    expect(attributionIdentity(payload(), ACCOUNT_A)).toBe(
+      attributionIdentity(payload(), ACCOUNT_A),
+    );
+    expect(attributionIdentity(payload(), ACCOUNT_A)).not.toBe(
+      attributionIdentity(payload(), ACCOUNT_B),
+    );
   });
 
   it("persists pending work across a restart", async () => {
@@ -233,5 +238,145 @@ describe("AttributionQueue", () => {
     const second = await queue.flush();
     expect(second.submitted).toBe(1);
     expect(submitter).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("AttributionQueue account-safe deduplication", () => {
+  it("deduplicates identical revisions within the same account", async () => {
+    const queue = new AttributionQueue(new MemoryStorage(), vi.fn());
+    await queue.enqueue(payload(), ACCOUNT_A);
+    await queue.enqueue(payload(), ACCOUNT_A);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(1);
+    expect(queue.pendingCount()).toBe(1);
+  });
+
+  it("keeps identical revisions of different accounts as separate entries", async () => {
+    const storage = new MemoryStorage();
+    const queue = new AttributionQueue(storage, vi.fn());
+    const alice = payload({ session_id: "session-alice" });
+    const bob = payload({ session_id: "session-bob" });
+    await queue.enqueue(alice, ACCOUNT_A);
+    await queue.enqueue(bob, ACCOUNT_B);
+    expect(queue.pendingCount()).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(1);
+    expect(queue.pendingCount(ACCOUNT_B)).toBe(1);
+    const stored = storage.get<{ items: Array<{ accountKey: string; payload: AttributionRevisionPayload }> }>(
+      "codePassport.attributionQueue.v1",
+      { items: [] },
+    );
+    const owners = stored.items.map((item) => `${item.accountKey}:${item.payload.session_id}`);
+    expect(owners.sort()).toEqual([
+      `${ACCOUNT_A}:session-alice`,
+      `${ACCOUNT_B}:session-bob`,
+    ]);
+  });
+
+  it("never reassigns an existing entry when another account queues the same snapshot", async () => {
+    const storage = new MemoryStorage();
+    const queue = new AttributionQueue(storage, vi.fn());
+    await queue.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    await queue.enqueue(payload({ session_id: "session-bob" }), ACCOUNT_B);
+    await queue.enqueue(payload({ session_id: "session-bob-2" }), ACCOUNT_B);
+    const stored = storage.get<{ items: Array<{ accountKey: string; payload: AttributionRevisionPayload }> }>(
+      "codePassport.attributionQueue.v1",
+      { items: [] },
+    );
+    // Account A's entry is untouched, with its original payload and account.
+    const aliceEntry = stored.items.find((item) => item.accountKey === ACCOUNT_A);
+    expect(aliceEntry?.payload.session_id).toBe("session-alice");
+    // Account B's re-queue replaced only its own entry.
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(1);
+    expect(queue.pendingCount(ACCOUNT_B)).toBe(1);
+  });
+
+  it("flushes only the active account's entries", async () => {
+    const submitted: Array<{ account: string; session: string | undefined }> = [];
+    const submitter: AttributionSubmitter = async (item) => {
+      submitted.push({ account: String(item.repository_identifier), session: item.session_id });
+      return okOutcome();
+    };
+    const queue = new AttributionQueue(new MemoryStorage(), submitter);
+    await queue.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    await queue.enqueue(payload({ session_id: "session-bob" }), ACCOUNT_B);
+
+    queue.setAccount(ACCOUNT_A);
+    const first = await queue.flush();
+    expect(first.submitted).toBe(1);
+    expect(submitted.map((item) => item.session)).toEqual(["session-alice"]);
+
+    queue.setAccount(ACCOUNT_B);
+    const second = await queue.flush();
+    expect(second.submitted).toBe(1);
+    expect(submitted.map((item) => item.session)).toEqual([
+      "session-alice",
+      "session-bob",
+    ]);
+    expect(queue.pendingCount()).toBe(0);
+  });
+
+  it("restores both accounts' identical revisions from storage after restart", async () => {
+    const storage = new MemoryStorage();
+    const first = new AttributionQueue(storage, vi.fn());
+    await first.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    await first.enqueue(payload({ session_id: "session-bob" }), ACCOUNT_B);
+
+    const submitter = vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome());
+    const restarted = new AttributionQueue(storage, submitter);
+    expect(restarted.pendingCount(ACCOUNT_A)).toBe(1);
+    expect(restarted.pendingCount(ACCOUNT_B)).toBe(1);
+    restarted.setAccount(ACCOUNT_A);
+    const result = await restarted.flush();
+    expect(result.submitted).toBe(1);
+    expect(restarted.pendingCount(ACCOUNT_B)).toBe(1);
+  });
+
+  it("a permanent failure for one account does not discard another account's entry", async () => {
+    const submitted: string[] = [];
+    const submitter: AttributionSubmitter = async (item) => {
+      submitted.push(String(item.session_id));
+      if (item.session_id === "session-alice") {
+        return { ok: false, retryable: false, status: 403, error: "forbidden" };
+      }
+      return okOutcome();
+    };
+    const queue = new AttributionQueue(new MemoryStorage(), submitter);
+    await queue.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    await queue.enqueue(payload({ session_id: "session-bob" }), ACCOUNT_B);
+
+    queue.setAccount(ACCOUNT_A);
+    const alice = await queue.flush();
+    expect(alice.dropped).toBe(1);
+    // Account B's identical revision is still queued and can be submitted.
+    expect(queue.pendingCount(ACCOUNT_B)).toBe(1);
+    queue.setAccount(ACCOUNT_B);
+    const bob = await queue.flush();
+    expect(bob.submitted).toBe(1);
+    expect(submitted).toEqual(["session-alice", "session-bob"]);
+    expect(queue.pendingCount()).toBe(0);
+  });
+
+  it("keeps same-account superseding-revision semantics", async () => {
+    const submitter = vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(new MemoryStorage(), submitter);
+    queue.setAccount(ACCOUNT_A);
+    await queue.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    await queue.flush();
+    // Same snapshot queued again after its supporting evidence arrived: it is
+    // submitted again so the server can reconcile a superseding revision.
+    await queue.enqueue(payload({ session_id: "session-alice" }), ACCOUNT_A);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(1);
+    // A materially different snapshot is a separate entry for the same account.
+    await queue.enqueue(
+      payload({
+        session_id: "session-alice",
+        file_digest: "c".repeat(64),
+        revision_label: "wt:bbbbbbbbbbbb",
+      }),
+      ACCOUNT_A,
+    );
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+    const result = await queue.flush();
+    expect(result.submitted).toBe(2);
+    expect(submitter).toHaveBeenCalledTimes(3);
   });
 });

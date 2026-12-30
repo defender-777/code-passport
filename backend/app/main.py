@@ -13,6 +13,7 @@ from app.api.admin_routes import router as admin_router
 from app.api.attribution_routes import router as attribution_router
 from app.api.auth_routes import router as auth_router
 from app.api.development_routes import router as development_router
+from app.api.investigation_routes import router as investigation_router
 from app.api.passport_routes import router as passport_router
 from app.api.routes import router
 from app.api.verification_routes import router as verification_router
@@ -85,6 +86,8 @@ def create_app(
     application.include_router(auth_router)
     application.include_router(development_router)
     application.include_router(attribution_router)
+
+    application.include_router(investigation_router)
     application.include_router(passport_router)
     application.include_router(verification_router)
     application.include_router(router)

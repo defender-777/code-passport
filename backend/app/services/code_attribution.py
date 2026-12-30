@@ -2,10 +2,8 @@
 
 The service never stores or inspects source content: callers supply a file
 digest and one SHA-256 digest per normalized line. Attribution is built from
-recorded evidence (session file events, developer-confirmed agent activity,
-server-verified generation records) and is then mapped from one revision to
-the next with a deterministic line-level diff (``difflib.SequenceMatcher`` over
-line digests).
+recorded evidence and is then mapped from one revision to the next with a
+deterministic line-level diff (``difflib.SequenceMatcher`` over line digests).
 
 Rules enforced here:
 
@@ -13,11 +11,16 @@ Rules enforced here:
   a client-supplied provenance is never trusted, so ``user_confirmed`` or
   ``inferred`` evidence can never become ``verified``;
 * combining evidence takes the *weakest* provenance (never promotes);
-* lines that no recorded edit event accounts for stay ``unknown`` — a commit
+* a file save event proves activity only — it never establishes authorship of
+  a whole file or of untouched lines; it attributes only the lines a mapped
+  diff shows were added or replaced by that edit;
+* line-scoped claims carry validated 1-based positions, so two identical lines
+  are never conflated: a claim for one occurrence never covers another;
+* lines that no recorded evidence accounts for stay ``unknown`` — a commit
   shows who committed code, not who or what wrote it;
-* when a deterministic mapping is no longer reliable (major rewrite, conflicting
-  parents, ambiguous duplicates) the affected attribution becomes ``uncertain``
-  (unknown) instead of being guessed.
+* when a deterministic mapping is no longer reliable (major rewrite,
+  conflicting parents, ambiguous duplicates) the affected attribution becomes
+  ``uncertain`` (unknown) instead of being guessed.
 """
 
 from __future__ import annotations
@@ -65,7 +68,11 @@ AGENT_CLAIM_CLASSIFICATIONS = frozenset(
     {"DIRECT_AGENT_EVENT", "USER_CONFIRMED_AGENT_ACTIVITY"}
 )
 
-_HUMAN_EDIT_EVENT_TYPES = frozenset({"file_created", "file_modified"})
+# A save/modify event proves an edit happened. It attributes only the lines the
+# mapped diff shows the edit introduced — never untouched lines and never a
+# newly created file.
+HUMAN_EDIT_EVENT_TYPES = frozenset({"file_modified"})
+CONFIRMED_AUTHORSHIP_EVENT = "authorship_confirmed"
 
 
 class AttributionError(ValueError):
@@ -74,7 +81,11 @@ class AttributionError(ValueError):
 
 @dataclass(frozen=True)
 class EvidenceClaim:
-    """A single piece of evidence that supports attributing certain lines."""
+    """A single piece of evidence that supports attributing certain lines.
+
+    ``scope`` is ``"positions"`` (validated 0-based line indices) or ``"file"``
+    (an explicit confirmation bound to the file's exact content digest).
+    """
 
     kind: str  # "agent" | "human"
     contribution_type: str
@@ -82,13 +93,12 @@ class EvidenceClaim:
     provenance: str
     basis: str
     confidence: float
+    scope: str = "positions"
+    line_positions: frozenset[int] | None = None
     agent_identity: str | None = None
     model_identifier: str | None = None
     session_id: str | None = None
     evidence_event_id: str | None = None
-    # None means the claim is scoped to the whole file revision; a set of line
-    # digests means the claim is exact for those lines.
-    line_hashes: frozenset[str] | None = None
 
 
 @dataclass
@@ -142,6 +152,16 @@ class AttributionResult:
     uncertain_regions: int = 0
 
 
+@dataclass
+class ClaimSet:
+    """Claims derived from recorded evidence for one revision."""
+
+    claims: list[EvidenceClaim] = field(default_factory=list)
+    rejected: list[dict[str, Any]] = field(default_factory=list)
+    unscoped_events: list[str] = field(default_factory=list)
+    human_edit_observed: bool = False
+
+
 def region_hash(line_hashes: Sequence[str]) -> str:
     return hashlib.sha256("\n".join(line_hashes).encode("utf-8")).hexdigest()
 
@@ -179,122 +199,254 @@ def normalize_line_hashes(
     return [normalize_line_hash(value) for value in values]
 
 
+# --- Evidence claims -------------------------------------------------------
+
+
+def _event_paths(event: dict[str, Any]) -> set[str]:
+    details = event.get("details") or {}
+    paths = {
+        str(path).replace("\\", "/")
+        for path in (details.get("affected_paths") or [])
+        if isinstance(path, str)
+    }
+    if event.get("relative_path"):
+        paths.add(str(event["relative_path"]).replace("\\", "/"))
+    return paths
+
+
+def _validate_line_scopes(
+    scopes: Sequence[Any], line_hashes: Sequence[str]
+) -> tuple[frozenset[int], list[dict[str, Any]]]:
+    """Validate client-supplied positions against the recorded line digests."""
+    positions: set[int] = set()
+    rejected: list[dict[str, Any]] = []
+    for scope in scopes:
+        if not isinstance(scope, dict):
+            rejected.append({"reason": "malformed_scope"})
+            continue
+        try:
+            start = int(scope.get("start_line"))
+            end = int(scope.get("end_line"))
+            hashes = [str(h).lower() for h in (scope.get("line_hashes") or [])]
+        except (TypeError, ValueError):
+            rejected.append({"reason": "malformed_scope"})
+            continue
+        if start < 1 or end < start:
+            rejected.append(
+                {"reason": "invalid_range", "start_line": start, "end_line": end}
+            )
+            continue
+        if end > len(line_hashes):
+            rejected.append(
+                {"reason": "out_of_range", "start_line": start, "end_line": end}
+            )
+            continue
+        if len(hashes) != end - start + 1:
+            rejected.append(
+                {"reason": "range_hash_count_mismatch", "start_line": start}
+            )
+            continue
+        expected = [str(h).lower() for h in line_hashes[start - 1 : end]]
+        if hashes != expected:
+            rejected.append(
+                {"reason": "line_hash_mismatch", "start_line": start, "end_line": end}
+            )
+            continue
+        positions.update(range(start - 1, end))
+    return frozenset(positions), rejected
+
+
+def _agent_claim_from_event(
+    event: dict[str, Any],
+    details: dict[str, Any],
+    *,
+    paths: set[str],
+    line_hashes: Sequence[str],
+    file_digest: str,
+    claim_set: ClaimSet,
+) -> None:
+    classification = details.get("classification")
+    if classification not in AGENT_CLAIM_CLASSIFICATIONS:
+        return
+    provenance = (
+        "user_confirmed"
+        if classification == "USER_CONFIRMED_AGENT_ACTIVITY"
+        else "observed"
+    )
+    scopes_by_path = details.get("line_scopes_by_path") or {}
+    scopes: Sequence[Any] | None = None
+    if isinstance(scopes_by_path, dict):
+        for key in paths:
+            if isinstance(scopes_by_path.get(key), list):
+                scopes = scopes_by_path[key]
+                break
+    if scopes is not None:
+        positions, rejected = _validate_line_scopes(scopes, line_hashes)
+        for item in rejected:
+            claim_set.rejected.append(
+                {
+                    "event_id": event.get("event_id"),
+                    "path": event.get("relative_path"),
+                    **item,
+                }
+            )
+        if not positions:
+            return
+        claim_set.claims.append(
+            EvidenceClaim(
+                kind="agent",
+                contribution_type="ai_generated",
+                contributor_type="ai_agent",
+                provenance=provenance,
+                basis=f"{provenance}_agent_activity",
+                confidence=CONFIDENCE_BY_PROVENANCE[provenance],
+                scope="positions",
+                line_positions=positions,
+                agent_identity=details.get("agent_name"),
+                model_identifier=details.get("model_id") or None,
+                session_id=event.get("session_id"),
+                evidence_event_id=event.get("event_id"),
+            )
+        )
+        return
+    # Without line detail the claim applies only when the evidence names the
+    # exact content it applies to — never merely because a session was active.
+    if details.get("affected_content_sha256") == file_digest:
+        claim_set.claims.append(
+            EvidenceClaim(
+                kind="agent",
+                contribution_type="ai_generated",
+                contributor_type="ai_agent",
+                provenance=provenance,
+                basis=f"{provenance}_agent_file_scope",
+                confidence=CONFIDENCE_BY_PROVENANCE[provenance],
+                scope="file",
+                line_positions=None,
+                agent_identity=details.get("agent_name"),
+                model_identifier=details.get("model_id") or None,
+                session_id=event.get("session_id"),
+                evidence_event_id=event.get("event_id"),
+            )
+        )
+    elif event.get("event_id"):
+        claim_set.unscoped_events.append(str(event["event_id"]))
+
+
+def _confirmed_claim_from_event(
+    event: dict[str, Any],
+    details: dict[str, Any],
+    *,
+    line_hashes: Sequence[str],
+    file_digest: str,
+    claim_set: ClaimSet,
+) -> None:
+    if details.get("content_sha256") != file_digest:
+        claim_set.rejected.append(
+            {
+                "event_id": event.get("event_id"),
+                "path": event.get("relative_path"),
+                "reason": "content_digest_mismatch",
+            }
+        )
+        return
+    positions, rejected = _validate_line_scopes(
+        details.get("line_scopes") or [], line_hashes
+    )
+    for item in rejected:
+        claim_set.rejected.append(
+            {
+                "event_id": event.get("event_id"),
+                "path": event.get("relative_path"),
+                **item,
+            }
+        )
+    if not positions:
+        return
+    is_human = details.get("attribution") == "human"
+    claim_set.claims.append(
+        EvidenceClaim(
+            kind="human" if is_human else "agent",
+            contribution_type="human_written" if is_human else "ai_generated",
+            contributor_type="human" if is_human else "ai_agent",
+            provenance="user_confirmed",
+            basis=(
+                "user_confirmed_human_authorship"
+                if is_human
+                else "user_confirmed_agent_authorship"
+            ),
+            confidence=CONFIDENCE_BY_PROVENANCE["user_confirmed"],
+            scope="positions",
+            line_positions=positions,
+            agent_identity=None if is_human else details.get("agent_name"),
+            model_identifier=None if is_human else (details.get("model_id") or None),
+            session_id=event.get("session_id"),
+            evidence_event_id=event.get("event_id"),
+        )
+    )
+
+
 def claims_from_evidence(
     events: Iterable[dict[str, Any]],
     *,
     relative_path: str,
     previous_relative_path: str | None,
     file_digest: str,
-) -> list[EvidenceClaim]:
+    line_hashes: Sequence[str],
+) -> ClaimSet:
     """Derive attribution claims from stored session evidence events.
 
     ``events`` are plain dicts with the fields of an ``EvidenceEvent`` row.
     Only evidence that can actually name what was written produces a claim:
 
     * ``agent_activity`` events with a user-confirmed or direct classification
-      produce an agent claim — exact when the event carries line hashes,
-      otherwise whole-file scoped;
-    * ``file_created`` / ``file_modified`` editor events whose content digest
-      equals this revision's digest produce an observed human claim for the
-      lines introduced by this revision;
-    * ``commit_created`` events never produce a claim: a commit records who
-      committed code, not who or what wrote it.
+      produce an agent claim — exact (validated) line positions when the event
+      carries line scopes, or file-scoped only when it names this exact content;
+    * ``authorship_confirmed`` events produce a developer-confirmed claim for
+      the validated line positions they name;
+    * ``file_modified`` events do not produce authorship claims at all; a
+      matching event only marks that an observed human edit happened, which the
+      mapper applies to lines the diff shows the edit introduced;
+    * ``file_created`` and ``commit_created`` events establish no authorship.
     """
     paths = {relative_path}
     if previous_relative_path:
         paths.add(previous_relative_path)
-    claims: list[EvidenceClaim] = []
+    claim_set = ClaimSet()
     for event in events:
+        if not (_event_paths(event) & paths):
+            continue
         event_type = event.get("event_type")
         details = event.get("details") or {}
-        event_paths = {
-            str(p).replace("\\", "/")
-            for p in (details.get("affected_paths") or [])
-            if isinstance(p, str)
-        }
-        if event.get("relative_path"):
-            event_paths.add(str(event["relative_path"]).replace("\\", "/"))
-        if not (event_paths & paths):
-            continue
         if event_type == "agent_activity":
-            classification = details.get("classification")
-            if classification not in AGENT_CLAIM_CLASSIFICATIONS:
-                continue
-            provenance = (
-                "observed"
-                if classification == "DIRECT_AGENT_EVENT"
-                else "user_confirmed"
+            _agent_claim_from_event(
+                event,
+                details,
+                paths=paths,
+                line_hashes=line_hashes,
+                file_digest=file_digest,
+                claim_set=claim_set,
             )
-            line_hashes: frozenset[str] | None = None
-            per_path = details.get("line_hashes_by_path") or {}
-            raw_hashes: Sequence[str] | None = None
-            if isinstance(per_path, dict):
-                for key in paths:
-                    if isinstance(per_path.get(key), list):
-                        raw_hashes = per_path[key]
-                        break
-            if raw_hashes is None and isinstance(details.get("line_hashes"), list):
-                raw_hashes = details["line_hashes"]
-            if raw_hashes is not None:
-                line_hashes = frozenset(
-                    normalize_line_hash(value)
-                    for value in raw_hashes
-                    if isinstance(value, str)
-                )
-            else:
-                # No line detail: the claim covers the file only when the
-                # evidence proves it refers to this exact content.
-                content_hash = event.get("content_sha256") or details.get(
-                    "affected_content_sha256"
-                )
-                if content_hash != file_digest:
-                    continue
-            claims.append(
-                EvidenceClaim(
-                    kind="agent",
-                    contribution_type="ai_generated",
-                    contributor_type="ai_agent",
-                    provenance=provenance,
-                    basis=(
-                        "user_confirmed_agent_activity"
-                        if provenance == "user_confirmed"
-                        else "direct_agent_event"
-                    ),
-                    confidence=CONFIDENCE_BY_PROVENANCE[provenance],
-                    agent_identity=details.get("agent_name"),
-                    model_identifier=details.get("model_id") or None,
-                    session_id=event.get("session_id"),
-                    evidence_event_id=event.get("event_id"),
-                    line_hashes=line_hashes,
-                )
+        elif event_type == CONFIRMED_AUTHORSHIP_EVENT:
+            _confirmed_claim_from_event(
+                event,
+                details,
+                line_hashes=line_hashes,
+                file_digest=file_digest,
+                claim_set=claim_set,
             )
-        elif event_type in _HUMAN_EDIT_EVENT_TYPES:
-            content_hash = event.get("content_sha256")
-            if not content_hash or content_hash != file_digest:
-                continue
-            claims.append(
-                EvidenceClaim(
-                    kind="human",
-                    contribution_type="human_written",
-                    contributor_type="human",
-                    provenance="observed",
-                    basis="observed_editor_file_activity",
-                    confidence=CONFIDENCE_BY_PROVENANCE["observed"],
-                    session_id=event.get("session_id"),
-                    evidence_event_id=event.get("event_id"),
-                    line_hashes=None,
-                )
-            )
-    return claims
+        elif (
+            event_type in HUMAN_EDIT_EVENT_TYPES
+            and event.get("content_sha256") == file_digest
+        ):
+            claim_set.human_edit_observed = True
+    return claim_set
 
 
 def claims_from_generation_record(
     record: dict[str, Any] | None, *, file_digest: str
 ) -> list[EvidenceClaim]:
     """A server-recorded generation whose content hash equals this file."""
-    if not record:
-        return []
-    if record.get("content_hash") != file_digest:
+    if not record or record.get("content_hash") != file_digest:
         return []
     model = record.get("requested_model") or record.get("ai_model")
     return [
@@ -305,55 +457,39 @@ def claims_from_generation_record(
             provenance="verified",
             basis="verified_server_generation_record",
             confidence=CONFIDENCE_BY_PROVENANCE["verified"],
+            scope="file",
+            line_positions=None,
             agent_identity="openrouter",
             model_identifier=model,
-            session_id=None,
-            evidence_event_id=None,
-            line_hashes=None,
         )
     ]
 
 
-def _merge_claims(
-    claims: Sequence[EvidenceClaim],
-) -> tuple[str, str, str, str, float, str | None, str | None, list[str]]:
-    """Combine claims that cover the same line.
-
-    Returns ``(contribution_type, contributor_type, provenance, basis,
-    confidence, agent_identity, model_identifier, evidence_event_ids)``.
-    Disagreeing claims resolve to ``unknown`` with basis ``conflicting_evidence``.
-    """
-    identities = {c.agent_identity for c in claims if c.kind == "agent"}
-    contribution = {c.contribution_type for c in claims}
-    contributor = {c.contributor_type for c in claims}
-    if len(contribution) > 1 or len(contributor) > 1 or len(identities) > 1:
-        return (
-            "unknown",
-            "unknown",
-            "unknown",
-            "conflicting_evidence",
-            0.0,
-            None,
-            None,
-            sorted({c.evidence_event_id for c in claims if c.evidence_event_id}),
+def evidence_signature(
+    claims: Iterable[EvidenceClaim], *, human_edit_observed: bool
+) -> str:
+    """Deterministic digest of the evidence snapshot behind a revision."""
+    parts = [
+        "|".join(
+            [
+                claim.kind,
+                claim.scope,
+                ",".join(str(i) for i in sorted(claim.line_positions or ())),
+                claim.provenance,
+                claim.basis,
+                claim.agent_identity or "",
+                claim.model_identifier or "",
+                claim.evidence_event_id or "",
+            ]
         )
-    provenance = weakest_provenance(*(c.provenance for c in claims))
-    # Keep only fields the evidence actually establishes.
-    chosen = min(claims, key=lambda c: PROVENANCE_RANK.get(c.provenance, 0))
-    identity = chosen.agent_identity if chosen.kind == "agent" else None
-    model = chosen.model_identifier if chosen.kind == "agent" else None
-    if identity is None:
-        model = None
-    return (
-        chosen.contribution_type,
-        chosen.contributor_type,
-        provenance,
-        chosen.basis,
-        CONFIDENCE_BY_PROVENANCE[provenance],
-        identity,
-        model,
-        sorted({c.evidence_event_id for c in claims if c.evidence_event_id}),
-    )
+        for claim in claims
+    ]
+    parts.sort()
+    parts.append(f"human_edit_observed={human_edit_observed}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+# --- Per-line dispositions -------------------------------------------------
 
 
 @dataclass
@@ -372,7 +508,7 @@ class _LineDisposition:
 
 
 def _unknown_disposition(
-    basis: str, *, source: str | None = None, lineage: str = "new"
+    basis: str, *, source: str | None = None, lineage: str = "modified"
 ) -> _LineDisposition:
     return _LineDisposition(
         contribution_type="unknown",
@@ -385,134 +521,186 @@ def _unknown_disposition(
     )
 
 
+def _merge_claims(claims: Sequence[EvidenceClaim]) -> _LineDisposition:
+    """Combine claims that cover the same line.
+
+    Disagreeing claims resolve to ``unknown`` with basis ``conflicting_evidence``;
+    agreeing claims keep the weakest provenance and only evidence-backed fields.
+    """
+    contributions = {claim.contribution_type for claim in claims}
+    contributors = {claim.contributor_type for claim in claims}
+    identities = {claim.agent_identity for claim in claims if claim.kind == "agent"}
+    evidence_ids = sorted(
+        {claim.evidence_event_id for claim in claims if claim.evidence_event_id}
+    )
+    if len(contributions) > 1 or len(contributors) > 1 or len(identities) > 1:
+        return _LineDisposition(
+            contribution_type="unknown",
+            contributor_type="unknown",
+            provenance="unknown",
+            basis="conflicting_evidence",
+            confidence=0.0,
+            evidence_event_ids=evidence_ids,
+        )
+    provenance = weakest_provenance(*(claim.provenance for claim in claims))
+    chosen = min(claims, key=lambda c: PROVENANCE_RANK.get(c.provenance, 0))
+    identity = chosen.agent_identity if chosen.kind == "agent" else None
+    return _LineDisposition(
+        contribution_type=chosen.contribution_type,
+        contributor_type=chosen.contributor_type,
+        provenance=provenance,
+        basis=chosen.basis,
+        confidence=CONFIDENCE_BY_PROVENANCE[provenance],
+        agent_identity=identity,
+        model_identifier=chosen.model_identifier if identity else None,
+        session_id=next(
+            (claim.session_id for claim in claims if claim.session_id), None
+        ),
+        evidence_event_ids=evidence_ids,
+    )
+
+
+def _claims_at(
+    claims: Sequence[EvidenceClaim], index: int
+) -> tuple[list[EvidenceClaim], list[EvidenceClaim]]:
+    """Position-scoped claims that cover line ``index`` plus file-scoped ones."""
+    agent_claims: list[EvidenceClaim] = []
+    human_claims: list[EvidenceClaim] = []
+    for claim in claims:
+        if claim.scope == "file":
+            if claim.kind == "agent":
+                agent_claims.append(claim)
+            continue
+        positions = claim.line_positions or frozenset()
+        if index not in positions:
+            continue
+        if claim.kind == "agent":
+            agent_claims.append(claim)
+        else:
+            human_claims.append(claim)
+    return agent_claims, human_claims
+
+
 def _classify_new_line(
-    line_hash: str, claims: Sequence[EvidenceClaim]
+    index: int,
+    claims: Sequence[EvidenceClaim],
+    *,
+    human_edit_observed: bool,
 ) -> _LineDisposition:
-    exact_agent = [
-        c
-        for c in claims
-        if c.kind == "agent"
-        and c.line_hashes is not None
-        and line_hash in c.line_hashes
-    ]
-    if exact_agent:
-        return _disposition_from_claims(exact_agent)
-    whole_agent = [c for c in claims if c.kind == "agent" and c.line_hashes is None]
-    whole_human = [c for c in claims if c.kind == "human"]
-    if whole_agent and whole_human:
-        # The developer explicitly confirmed the agent wrote these lines; a
-        # generic editor save event only says the developer touched the file.
-        return _disposition_from_claims(whole_agent)
-    if whole_agent:
-        return _disposition_from_claims(whole_agent)
-    if whole_human:
-        return _disposition_from_claims(whole_human)
-    return _unknown_disposition("no_recorded_evidence_for_lines")
+    agent_claims, human_claims = _claims_at(claims, index)
+    if agent_claims and human_claims:
+        return _unknown_disposition("conflicting_evidence", lineage="new")
+    if agent_claims:
+        disposition = _merge_claims(agent_claims)
+        disposition.lineage = "new"
+        return disposition
+    if human_claims:
+        disposition = _merge_claims(human_claims)
+        disposition.lineage = "new"
+        return disposition
+    if human_edit_observed:
+        return _LineDisposition(
+            contribution_type="human_written",
+            contributor_type="human",
+            provenance="observed",
+            basis="observed_human_edit_inserted_lines",
+            confidence=CONFIDENCE_BY_PROVENANCE["observed"],
+            lineage="new",
+        )
+    return _unknown_disposition("no_recorded_evidence_for_lines", lineage="new")
 
 
-def _disposition_from_claims(claims: Sequence[EvidenceClaim]) -> _LineDisposition:
-    (
-        contribution,
-        contributor,
-        provenance,
-        basis,
-        confidence,
-        identity,
-        model,
-        evidence_ids,
-    ) = _merge_claims(claims)
+def _agent_with_lineage(
+    region: AttributionRegion, claims: Sequence[EvidenceClaim]
+) -> _LineDisposition:
+    disposition = _merge_claims(claims)
+    if region.contribution_type in {"human_written", "human_modified", "collaborative"}:
+        disposition.contribution_type = "collaborative"
+        disposition.contributor_type = "mixed"
+        disposition.basis = "agent_edit_of_human_authored_region"
+    else:
+        disposition.contribution_type = "ai_generated"
+    disposition.provenance = weakest_provenance(
+        disposition.provenance, region.provenance
+    )
+    disposition.confidence = CONFIDENCE_BY_PROVENANCE[disposition.provenance]
+    disposition.source_attribution_id = _previous_region_id(region)
+    disposition.lineage = "modified"
+    return disposition
+
+
+def _human_with_lineage(
+    region: AttributionRegion,
+    claims: Sequence[EvidenceClaim] | None,
+    *,
+    provenance: str,
+    basis: str,
+    evidence_event_ids: Sequence[str] = (),
+    session_id: str | None = None,
+) -> _LineDisposition:
+    combined = weakest_provenance(provenance, region.provenance)
+    if region.contribution_type == "unknown":
+        contribution, contributor = "human_written", "human"
+    else:
+        contribution, contributor = "human_modified", "human"
     return _LineDisposition(
         contribution_type=contribution,
         contributor_type=contributor,
-        provenance=provenance,
+        provenance=combined,
         basis=basis,
-        confidence=confidence,
-        agent_identity=identity,
-        model_identifier=model,
-        session_id=next((c.session_id for c in claims if c.session_id), None),
-        evidence_event_ids=evidence_ids,
+        confidence=CONFIDENCE_BY_PROVENANCE[combined],
+        session_id=session_id
+        or next((c.session_id for c in (claims or []) if c.session_id), None),
+        evidence_event_ids=list(evidence_event_ids),
+        source_attribution_id=_previous_region_id(region),
+        lineage="modified",
     )
 
 
 def _derived_from_region(
     region: AttributionRegion,
+    index: int,
     claims: Sequence[EvidenceClaim],
-    line_hash: str,
+    *,
+    human_edit_observed: bool,
 ) -> _LineDisposition:
     """Classify a line that replaces a previously attributed region."""
-    exact_agent = [
-        c
-        for c in claims
-        if c.kind == "agent"
-        and c.line_hashes is not None
-        and line_hash in c.line_hashes
-    ]
-    if exact_agent:
-        return _lineage_from_claims(region, exact_agent)
-    whole_agent = [c for c in claims if c.kind == "agent" and c.line_hashes is None]
-    whole_human = [c for c in claims if c.kind == "human"]
-    if whole_agent:
-        # A developer-confirmed agent claim covers these lines; a generic
-        # editor save event says only that the developer touched the file.
-        return _lineage_from_claims(region, whole_agent)
-    if whole_human:
-        if region.contribution_type == "unknown":
-            disp = _disposition_from_claims(whole_human)
-            disp.lineage = "modified"
-            return disp
-        return _human_modification(region, whole_human)
+    agent_claims, human_claims = _claims_at(claims, index)
+    if agent_claims and human_claims:
+        return _unknown_disposition(
+            "conflicting_evidence", source=_previous_region_id(region)
+        )
+    if agent_claims:
+        return _agent_with_lineage(region, agent_claims)
+    if human_claims:
+        merged = _merge_claims(human_claims)
+        return _human_with_lineage(
+            region,
+            human_claims,
+            provenance=merged.provenance,
+            basis=(
+                "user_confirmed_human_authorship"
+                if merged.provenance == "user_confirmed"
+                else merged.basis
+            ),
+            evidence_event_ids=merged.evidence_event_ids,
+            session_id=merged.session_id,
+        )
+    if human_edit_observed:
+        return _human_with_lineage(
+            region,
+            None,
+            provenance="observed",
+            basis="observed_human_modification_of_attributed_region",
+        )
     # No recorded edit event accounts for the change: never credit the commit
     # author. The lineage link is kept, the classification stays unknown.
     return _unknown_disposition(
-        "unaccounted_modification",
-        source=_previous_region_id(region),
-        lineage="modified",
+        "unaccounted_modification", source=_previous_region_id(region)
     )
 
 
-def _lineage_from_claims(
-    region: AttributionRegion, claims: Sequence[EvidenceClaim]
-) -> _LineDisposition:
-    disp = _disposition_from_claims(claims)
-    # Agent writing into human-authored/modified code is a collaborative result;
-    # agent rewriting its own code stays AI-generated.
-    if region.contribution_type in {"human_written", "human_modified", "collaborative"}:
-        disp.contribution_type = "collaborative"
-        disp.contributor_type = "mixed"
-        disp.basis = "agent_edit_of_human_authored_region"
-    else:
-        disp.contribution_type = "ai_generated"
-    disp.provenance = weakest_provenance(disp.provenance, region.provenance)
-    disp.confidence = CONFIDENCE_BY_PROVENANCE[disp.provenance]
-    disp.source_attribution_id = _previous_region_id(region)
-    disp.lineage = "modified"
-    return disp
-
-
-def _human_modification(
-    region: AttributionRegion, claims: Sequence[EvidenceClaim]
-) -> _LineDisposition:
-    human_claim = min(claims, key=lambda c: PROVENANCE_RANK.get(c.provenance, 0))
-    provenance = weakest_provenance(human_claim.provenance, region.provenance)
-    if region.contribution_type == "unknown":
-        contribution = "human_written"
-        contributor = "human"
-        basis = "human_edit_without_prior_attribution"
-    else:
-        contribution = "human_modified"
-        contributor = "human"
-        basis = "human_modification_of_attributed_region"
-    return _LineDisposition(
-        contribution_type=contribution,
-        contributor_type=contributor,
-        provenance=provenance,
-        basis=basis,
-        confidence=CONFIDENCE_BY_PROVENANCE[provenance],
-        session_id=human_claim.session_id,
-        evidence_event_ids=[e for e in [human_claim.evidence_event_id] if e],
-        source_attribution_id=_previous_region_id(region),
-        lineage="modified",
-    )
+# --- Mapping between revisions ---------------------------------------------
 
 
 def _find_contiguous(haystack: Sequence[str], needle: Sequence[str]) -> list[int]:
@@ -527,12 +715,18 @@ def _find_contiguous(haystack: Sequence[str], needle: Sequence[str]) -> list[int
     ]
 
 
-def _ambiguous_hashes(regions: Sequence[AttributionRegion]) -> set[str]:
-    """Line digests whose duplicate occurrences carry different attributions.
+def _ambiguous_hashes(
+    regions: Sequence[AttributionRegion],
+    previous_counts: dict[str, int],
+    mapped_counts: dict[str, int],
+) -> set[str]:
+    """Line digests whose surviving occurrences cannot be matched reliably.
 
-    When the same line content appears twice in a file but one copy is AI code
-    and the other is human code, a diff cannot tell which copy survived an edit.
-    Such lines are never mapped onto either history.
+    A digest is ambiguous when its duplicate occurrences carry different
+    attributions *and* the diff did not align every occurrence (a copy was
+    added, removed or replaced), so the surviving line could belong to either
+    history. When all occurrences align in order, the positional match is
+    reliable and the attribution is preserved.
     """
     seen: dict[str, set[tuple]] = {}
     for region in regions:
@@ -545,7 +739,11 @@ def _ambiguous_hashes(regions: Sequence[AttributionRegion]) -> set[str]:
         )
         for line in region.line_hashes:
             seen.setdefault(line, set()).add(key)
-    return {line for line, keys in seen.items() if len(keys) > 1}
+    return {
+        line
+        for line, keys in seen.items()
+        if len(keys) > 1 and previous_counts.get(line, 0) != mapped_counts.get(line, 0)
+    }
 
 
 def _region_index(regions: Sequence[AttributionRegion]) -> dict[int, AttributionRegion]:
@@ -558,254 +756,6 @@ def _region_index(regions: Sequence[AttributionRegion]) -> dict[int, Attribution
 
 def _previous_region_id(region: AttributionRegion) -> str | None:
     return getattr(region, "id", None) or region.source_attribution_id
-
-
-def compute_revision_attribution(
-    *,
-    new_line_hashes: Sequence[str],
-    claims: Sequence[EvidenceClaim],
-    previous: Sequence[PreviousRevision] = (),
-    renamed_from: str | None = None,
-) -> AttributionResult:
-    """Compute attribution for a revision from previous revisions and evidence."""
-    new_hashes = list(new_line_hashes)
-    count = len(new_hashes)
-    dispositions: list[_LineDisposition | None] = [None] * count
-    lineage: list[str] = ["new"] * count
-    replaced_from: list[AttributionRegion | None] = [None] * count
-    events: list[HistoryEvent] = []
-    uncertain_regions = 0
-
-    # 1. Map previous attribution onto the new line sequence.
-    previous_parents = [p for p in previous if p is not None]
-    conflicts: set[int] = set()
-    for parent in previous_parents:
-        prev_index = _region_index(parent.regions)
-        ambiguous = _ambiguous_hashes(parent.regions)
-        matcher = SequenceMatcher(None, parent.line_hashes, new_hashes, autojunk=False)
-        similarity = matcher.ratio()
-        if similarity < MAJOR_REWRITE_SIMILARITY:
-            # Major rewrite: trust only exact whole-region anchors.
-            for region in parent.regions:
-                positions = _find_contiguous(new_hashes, region.line_hashes)
-                if len(positions) == 1:
-                    start = positions[0]
-                    for offset in range(len(region.line_hashes)):
-                        target = start + offset
-                        disp = _preserved_disposition(region)
-                        existing = dispositions[target]
-                        if existing is not None:
-                            merged = _reconcile(existing, disp)
-                            if merged is None:
-                                conflicts.add(target)
-                                dispositions[target] = _unknown_disposition(
-                                    "conflicting_parent_attributions"
-                                )
-                                lineage[target] = "modified"
-                                continue
-                            dispositions[target] = merged
-                        else:
-                            dispositions[target] = disp
-                            lineage[target] = "preserved"
-                else:
-                    uncertain_regions += 1
-                    events.append(
-                        HistoryEvent(
-                            event_type="uncertain",
-                            detail={
-                                "reason": (
-                                    "ambiguous_duplicate_region"
-                                    if positions
-                                    else "major_rewrite_no_reliable_mapping"
-                                ),
-                                "previous_path": parent.relative_path,
-                                "start_line": region.start_line,
-                                "end_line": region.end_line,
-                                "contribution_type": region.contribution_type,
-                                "provenance": region.provenance,
-                            },
-                        )
-                    )
-            continue
-
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == "equal":
-                for offset in range(j2 - j1):
-                    prev_line = i1 + offset
-                    new_line = j1 + offset
-                    region = prev_index.get(prev_line)
-                    if region is None:
-                        continue
-                    if parent.line_hashes[prev_line] in ambiguous:
-                        # Duplicate content with conflicting history: keep the
-                        # line unknown instead of inheriting a guessed origin.
-                        dispositions[new_line] = _unknown_disposition(
-                            "ambiguous_duplicate_line",
-                            source=_previous_region_id(region),
-                            lineage="modified",
-                        )
-                        lineage[new_line] = "modified"
-                        conflicts.discard(new_line)
-                        continue
-                    disp = _preserved_disposition(region)
-                    existing = dispositions[new_line]
-                    if existing is not None:
-                        merged = _reconcile(existing, disp)
-                        if merged is None:
-                            conflicts.add(new_line)
-                            dispositions[new_line] = _unknown_disposition(
-                                "conflicting_parent_attributions"
-                            )
-                            lineage[new_line] = "modified"
-                            continue
-                        dispositions[new_line] = merged
-                    else:
-                        dispositions[new_line] = disp
-                        lineage[new_line] = "preserved"
-            elif tag == "replace":
-                covered = _covered_regions(parent, prev_index, i1, i2)
-                for new_line in range(j1, j2):
-                    replaced_from[new_line] = covered
-                for region in covered:
-                    events.append(
-                        HistoryEvent(
-                            event_type="modified",
-                            detail={
-                                "previous_path": parent.relative_path,
-                                "from_start_line": region.start_line,
-                                "from_end_line": region.end_line,
-                                "to_start_line": j1 + 1,
-                                "to_end_line": j2,
-                                "previous_contribution_type": region.contribution_type,
-                                "previous_provenance": region.provenance,
-                            },
-                        )
-                    )
-            elif tag == "insert":
-                for new_line in range(j1, j2):
-                    replaced_from[new_line] = None
-            elif tag == "delete":
-                covered = _covered_regions(parent, prev_index, i1, i2)
-                for region in covered:
-                    events.append(
-                        HistoryEvent(
-                            event_type="deleted",
-                            detail={
-                                "previous_path": parent.relative_path,
-                                "start_line": i1 + 1,
-                                "end_line": i2,
-                                "region_start_line": region.start_line,
-                                "region_end_line": region.end_line,
-                                "contribution_type": region.contribution_type,
-                                "provenance": region.provenance,
-                            },
-                        )
-                    )
-
-    # 2. Classify the lines that were not preserved from a previous revision.
-    for index in range(count):
-        if dispositions[index] is not None:
-            continue
-        if index in conflicts:
-            continue
-        line_hash = new_hashes[index]
-        origin = replaced_from[index]
-        if isinstance(origin, list):
-            origin_region = _dominant_region(origin)
-            if origin_region is not None:
-                disp = _derived_from_region(origin_region, claims, line_hash)
-                disp.source_attribution_id = _previous_region_id(origin_region)
-                dispositions[index] = disp
-                lineage[index] = disp.lineage
-                continue
-        disp = _classify_new_line(line_hash, claims)
-        dispositions[index] = disp
-        lineage[index] = "modified" if isinstance(origin, list) and origin else "new"
-
-    # 3. Group consecutive lines with the same attribution into regions.
-    regions: list[AttributionRegion] = []
-    current: AttributionRegion | None = None
-    current_key: tuple[Any, ...] | None = None
-    for index in range(count):
-        disp = dispositions[index] or _unknown_disposition(
-            "no_recorded_evidence_for_lines"
-        )
-        key = (
-            disp.contribution_type,
-            disp.contributor_type,
-            disp.provenance,
-            disp.basis,
-            disp.agent_identity,
-            disp.model_identifier,
-            disp.source_attribution_id,
-            disp.confidence,
-        )
-        if current is not None and key == current_key:
-            current.end_line = index + 1
-            current.line_hashes.append(new_hashes[index])
-            for event_id in disp.evidence_event_ids:
-                if event_id not in current.evidence_event_ids:
-                    current.evidence_event_ids.append(event_id)
-            continue
-        current = AttributionRegion(
-            start_line=index + 1,
-            end_line=index + 1,
-            line_hashes=[new_hashes[index]],
-            contribution_type=disp.contribution_type,
-            contributor_type=disp.contributor_type,
-            provenance=disp.provenance,
-            confidence=disp.confidence,
-            basis=disp.basis,
-            agent_identity=disp.agent_identity,
-            model_identifier=disp.model_identifier,
-            session_id=disp.session_id,
-            evidence_event_ids=list(disp.evidence_event_ids),
-            source_attribution_id=disp.source_attribution_id,
-        )
-        current_key = key
-        regions.append(current)
-
-    # 4. Region-level history for the new revision.
-    for index, region in enumerate(regions):
-        kind = lineage[region.start_line - 1]
-        detail: dict[str, Any] = {
-            "start_line": region.start_line,
-            "end_line": region.end_line,
-            "contribution_type": region.contribution_type,
-            "provenance": region.provenance,
-        }
-        if renamed_from:
-            detail["renamed_from"] = renamed_from
-        if kind == "preserved":
-            events.append(HistoryEvent("preserved", detail, region_index=index))
-        elif kind == "modified":
-            events.append(HistoryEvent("modified", detail, region_index=index))
-        elif renamed_from:
-            events.append(HistoryEvent("renamed", detail, region_index=index))
-        else:
-            events.append(HistoryEvent("created", detail, region_index=index))
-
-    for conflict_line in sorted(conflicts):
-        events.append(
-            HistoryEvent(
-                event_type="conflict",
-                detail={
-                    "line": conflict_line + 1,
-                    "reason": "parent_revisions_disagree",
-                },
-            )
-        )
-
-    classification, file_provenance, coverage = summarize_regions(regions)
-    return AttributionResult(
-        regions=regions,
-        events=events,
-        file_classification=classification,
-        file_provenance=file_provenance,
-        coverage=coverage,
-        renamed_from=renamed_from,
-        uncertain_regions=uncertain_regions,
-    )
 
 
 def _preserved_disposition(region: AttributionRegion) -> _LineDisposition:
@@ -853,15 +803,12 @@ def _reconcile(
 
 
 def _covered_regions(
-    parent: PreviousRevision,
-    prev_index: dict[int, AttributionRegion],
-    start: int,
-    end: int,
+    prev_index: dict[int, AttributionRegion], start: int, end: int
 ) -> list[AttributionRegion]:
     seen: list[AttributionRegion] = []
     for line in range(start, end):
         region = prev_index.get(line)
-        if region is not None and all(region is not r for r in seen):
+        if region is not None and all(region is not item for item in seen):
             seen.append(region)
     return seen
 
@@ -879,11 +826,316 @@ def _dominant_region(regions: Sequence[AttributionRegion]) -> AttributionRegion 
     )
 
 
+@dataclass
+class _MappingState:
+    count: int
+    dispositions: list[_LineDisposition | None]
+    lineage: list[str]
+    replaced_from: list[list[AttributionRegion] | None]
+    events: list[HistoryEvent]
+    conflicts: set[int]
+    uncertain_regions: int
+
+    @classmethod
+    def empty(cls, count: int) -> "_MappingState":
+        return cls(
+            count=count,
+            dispositions=[None] * count,
+            lineage=["new"] * count,
+            replaced_from=[None] * count,
+            events=[],
+            conflicts=set(),
+            uncertain_regions=0,
+        )
+
+    def assign(
+        self, index: int, disposition: _LineDisposition, *, lineage: str
+    ) -> None:
+        existing = self.dispositions[index]
+        if existing is None:
+            self.dispositions[index] = disposition
+            self.lineage[index] = lineage
+            return
+        merged = _reconcile(existing, disposition)
+        if merged is None:
+            self.conflicts.add(index)
+            self.dispositions[index] = _unknown_disposition(
+                "conflicting_parent_attributions"
+            )
+            self.lineage[index] = "modified"
+            return
+        self.dispositions[index] = merged
+        self.lineage[index] = "preserved"
+
+
+def _map_major_rewrite(
+    state: _MappingState,
+    parent: PreviousRevision,
+    new_hashes: Sequence[str],
+) -> None:
+    """Major rewrite: trust only exact whole-region anchors, else uncertain."""
+    for region in parent.regions:
+        positions = _find_contiguous(new_hashes, region.line_hashes)
+        if len(positions) == 1:
+            start = positions[0]
+            for offset in range(len(region.line_hashes)):
+                state.assign(
+                    start + offset, _preserved_disposition(region), lineage="preserved"
+                )
+            continue
+        state.uncertain_regions += 1
+        state.events.append(
+            HistoryEvent(
+                event_type="uncertain",
+                detail={
+                    "reason": (
+                        "ambiguous_duplicate_region"
+                        if positions
+                        else "major_rewrite_no_reliable_mapping"
+                    ),
+                    "previous_path": parent.relative_path,
+                    "start_line": region.start_line,
+                    "end_line": region.end_line,
+                    "contribution_type": region.contribution_type,
+                    "provenance": region.provenance,
+                },
+            )
+        )
+
+
+def _map_equal_block(
+    state: _MappingState,
+    parent: PreviousRevision,
+    prev_index: dict[int, AttributionRegion],
+    ambiguous: set[str],
+    i1: int,
+    j1: int,
+    length: int,
+) -> None:
+    for offset in range(length):
+        prev_line = i1 + offset
+        new_line = j1 + offset
+        region = prev_index.get(prev_line)
+        if region is None:
+            continue
+        if parent.line_hashes[prev_line] in ambiguous:
+            # Duplicate content with conflicting history: keep the line unknown
+            # instead of inheriting a guessed origin.
+            state.dispositions[new_line] = _unknown_disposition(
+                "ambiguous_duplicate_line",
+                source=_previous_region_id(region),
+                lineage="modified",
+            )
+            state.lineage[new_line] = "modified"
+            state.conflicts.discard(new_line)
+            continue
+        state.assign(new_line, _preserved_disposition(region), lineage="preserved")
+
+
+def _map_parent(
+    state: _MappingState, parent: PreviousRevision, new_hashes: Sequence[str]
+) -> None:
+    prev_index = _region_index(parent.regions)
+    matcher = SequenceMatcher(None, parent.line_hashes, new_hashes, autojunk=False)
+    if matcher.ratio() < MAJOR_REWRITE_SIMILARITY:
+        _map_major_rewrite(state, parent, new_hashes)
+        return
+    opcodes = matcher.get_opcodes()
+    previous_counts: dict[str, int] = {}
+    for line in parent.line_hashes:
+        previous_counts[line] = previous_counts.get(line, 0) + 1
+    mapped_counts: dict[str, int] = {}
+    for tag, i1, i2, _j1, _j2 in opcodes:
+        if tag != "equal":
+            continue
+        for index in range(i1, i2):
+            line = parent.line_hashes[index]
+            mapped_counts[line] = mapped_counts.get(line, 0) + 1
+    ambiguous = _ambiguous_hashes(parent.regions, previous_counts, mapped_counts)
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            _map_equal_block(state, parent, prev_index, ambiguous, i1, j1, j2 - j1)
+        elif tag == "replace":
+            covered = _covered_regions(prev_index, i1, i2)
+            for new_line in range(j1, j2):
+                state.replaced_from[new_line] = covered
+            for region in covered:
+                state.events.append(
+                    HistoryEvent(
+                        event_type="modified",
+                        detail={
+                            "previous_path": parent.relative_path,
+                            "from_start_line": region.start_line,
+                            "from_end_line": region.end_line,
+                            "to_start_line": j1 + 1,
+                            "to_end_line": j2,
+                            "previous_contribution_type": region.contribution_type,
+                            "previous_provenance": region.provenance,
+                        },
+                    )
+                )
+        elif tag == "delete":
+            for region in _covered_regions(prev_index, i1, i2):
+                state.events.append(
+                    HistoryEvent(
+                        event_type="deleted",
+                        detail={
+                            "previous_path": parent.relative_path,
+                            "start_line": i1 + 1,
+                            "end_line": i2,
+                            "region_start_line": region.start_line,
+                            "region_end_line": region.end_line,
+                            "contribution_type": region.contribution_type,
+                            "provenance": region.provenance,
+                        },
+                    )
+                )
+
+
+def _classify_unmapped(
+    state: _MappingState,
+    new_hashes: Sequence[str],
+    claims: Sequence[EvidenceClaim],
+    *,
+    human_edit_observed: bool,
+) -> None:
+    for index in range(state.count):
+        if state.dispositions[index] is not None or index in state.conflicts:
+            continue
+        origin = state.replaced_from[index]
+        region = _dominant_region(origin or [])
+        if region is not None:
+            disposition = _derived_from_region(
+                region, index, claims, human_edit_observed=human_edit_observed
+            )
+            disposition.source_attribution_id = _previous_region_id(region)
+            state.dispositions[index] = disposition
+            state.lineage[index] = disposition.lineage
+            continue
+        state.dispositions[index] = _classify_new_line(
+            index, claims, human_edit_observed=human_edit_observed
+        )
+        state.lineage[index] = "new"
+
+
+def _group_regions(
+    state: _MappingState, new_hashes: Sequence[str]
+) -> list[AttributionRegion]:
+    regions: list[AttributionRegion] = []
+    current: AttributionRegion | None = None
+    current_key: tuple[Any, ...] | None = None
+    for index in range(state.count):
+        disposition = state.dispositions[index] or _unknown_disposition(
+            "no_recorded_evidence_for_lines", lineage="new"
+        )
+        key = (
+            disposition.contribution_type,
+            disposition.contributor_type,
+            disposition.provenance,
+            disposition.basis,
+            disposition.agent_identity,
+            disposition.model_identifier,
+            disposition.source_attribution_id,
+            disposition.confidence,
+        )
+        if current is not None and key == current_key:
+            current.end_line = index + 1
+            current.line_hashes.append(new_hashes[index])
+            for event_id in disposition.evidence_event_ids:
+                if event_id not in current.evidence_event_ids:
+                    current.evidence_event_ids.append(event_id)
+            continue
+        current = AttributionRegion(
+            start_line=index + 1,
+            end_line=index + 1,
+            line_hashes=[new_hashes[index]],
+            contribution_type=disposition.contribution_type,
+            contributor_type=disposition.contributor_type,
+            provenance=disposition.provenance,
+            confidence=disposition.confidence,
+            basis=disposition.basis,
+            agent_identity=disposition.agent_identity,
+            model_identifier=disposition.model_identifier,
+            session_id=disposition.session_id,
+            evidence_event_ids=list(disposition.evidence_event_ids),
+            source_attribution_id=disposition.source_attribution_id,
+        )
+        current_key = key
+        regions.append(current)
+    return regions
+
+
+def _history_events(
+    state: _MappingState, regions: Sequence[AttributionRegion], renamed_from: str | None
+) -> list[HistoryEvent]:
+    events = list(state.events)
+    for index, region in enumerate(regions):
+        kind = state.lineage[region.start_line - 1]
+        detail: dict[str, Any] = {
+            "start_line": region.start_line,
+            "end_line": region.end_line,
+            "contribution_type": region.contribution_type,
+            "provenance": region.provenance,
+        }
+        if renamed_from:
+            detail["renamed_from"] = renamed_from
+        if kind == "preserved":
+            events.append(HistoryEvent("preserved", detail, region_index=index))
+        elif kind == "modified":
+            events.append(HistoryEvent("modified", detail, region_index=index))
+        elif renamed_from:
+            events.append(HistoryEvent("renamed", detail, region_index=index))
+        else:
+            events.append(HistoryEvent("created", detail, region_index=index))
+    for conflict_line in sorted(state.conflicts):
+        events.append(
+            HistoryEvent(
+                event_type="conflict",
+                detail={
+                    "line": conflict_line + 1,
+                    "reason": "parent_revisions_disagree",
+                },
+            )
+        )
+    return events
+
+
+def compute_revision_attribution(
+    *,
+    new_line_hashes: Sequence[str],
+    claims: Sequence[EvidenceClaim],
+    human_edit_observed: bool = False,
+    previous: Sequence[PreviousRevision] = (),
+    renamed_from: str | None = None,
+) -> AttributionResult:
+    """Compute attribution for a revision from previous revisions and evidence."""
+    new_hashes = list(new_line_hashes)
+    state = _MappingState.empty(len(new_hashes))
+    for parent in previous:
+        if parent is not None:
+            _map_parent(state, parent, new_hashes)
+    _classify_unmapped(
+        state, new_hashes, claims, human_edit_observed=human_edit_observed
+    )
+    regions = _group_regions(state, new_hashes)
+    events = _history_events(state, regions, renamed_from)
+    classification, file_provenance, coverage = summarize_regions(regions)
+    return AttributionResult(
+        regions=regions,
+        events=events,
+        file_classification=classification,
+        file_provenance=file_provenance,
+        coverage=coverage,
+        renamed_from=renamed_from,
+        uncertain_regions=state.uncertain_regions,
+    )
+
+
 def summarize_regions(
     regions: Sequence[AttributionRegion],
 ) -> tuple[str, str, dict[str, int]]:
     """File-level classification, evidence status and line coverage."""
-    counts = {
+    counts: dict[str, int] = {
         "ai_generated": 0,
         "human_written": 0,
         "human_modified": 0,

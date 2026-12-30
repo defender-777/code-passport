@@ -23,6 +23,11 @@ branch_labels = None
 depends_on = None
 
 
+_USERS_ID = "users.id"
+_SET_NULL = "SET NULL"
+_DEVELOPMENT_SESSIONS_ID = "development_sessions.id"
+
+
 def upgrade() -> None:
     op.create_table(
         "code_file_revisions",
@@ -30,14 +35,14 @@ def upgrade() -> None:
         sa.Column(
             "owner_id",
             sa.Uuid(),
-            sa.ForeignKey("users.id"),
+            sa.ForeignKey(_USERS_ID),
             nullable=False,
             index=True,
         ),
         sa.Column(
             "session_id",
             sa.Uuid(),
-            sa.ForeignKey("development_sessions.id", ondelete="SET NULL"),
+            sa.ForeignKey(_DEVELOPMENT_SESSIONS_ID, ondelete=_SET_NULL),
             nullable=True,
         ),
         sa.Column("repository_identifier", sa.String(255), nullable=False, index=True),
@@ -77,7 +82,7 @@ def upgrade() -> None:
         sa.Column(
             "owner_id",
             sa.Uuid(),
-            sa.ForeignKey("users.id"),
+            sa.ForeignKey(_USERS_ID),
             nullable=False,
             index=True,
         ),
@@ -106,14 +111,14 @@ def upgrade() -> None:
         sa.Column(
             "session_id",
             sa.Uuid(),
-            sa.ForeignKey("development_sessions.id", ondelete="SET NULL"),
+            sa.ForeignKey(_DEVELOPMENT_SESSIONS_ID, ondelete=_SET_NULL),
             nullable=True,
         ),
         sa.Column("evidence_event_ids", sa.JSON, nullable=False),
         sa.Column(
             "source_attribution_id",
             sa.Uuid(),
-            sa.ForeignKey("code_attributions.id", ondelete="SET NULL"),
+            sa.ForeignKey("code_attributions.id", ondelete=_SET_NULL),
             nullable=True,
         ),
         sa.Column(
@@ -154,7 +159,7 @@ def upgrade() -> None:
         sa.Column(
             "owner_id",
             sa.Uuid(),
-            sa.ForeignKey("users.id"),
+            sa.ForeignKey(_USERS_ID),
             nullable=False,
             index=True,
         ),

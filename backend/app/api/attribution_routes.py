@@ -5,6 +5,10 @@ and one SHA-256 digest per normalized line, never source content. Provenance
 is derived server-side — a client cannot submit ``verified``, and existing
 evidence can never be promoted beyond what supports it.
 
+Lineage is explicit: a revision derives only from declared parent commits, an
+explicit previous revision, verified rename evidence, or the latest revision
+on the same branch. It never falls back to a revision from another branch.
+
 Every endpoint is owner-scoped: a user only ever sees attribution for
 revisions they submitted.
 """
@@ -50,11 +54,12 @@ from app.services import code_attribution as attribution_service
 from app.services.code_attribution import (
     AttributionRegion,
     AttributionResult,
-    EvidenceClaim,
+    ClaimSet,
     PreviousRevision,
     claims_from_evidence,
     claims_from_generation_record,
     compute_revision_attribution,
+    evidence_signature,
     normalize_line_hashes,
     summarize_regions,
 )
@@ -67,6 +72,7 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 NOTED_LIMITATIONS = [
     "Attribution covers only code that recorded evidence accounts for; all other lines stay unknown.",
     "A Git commit records who committed code, not who or what wrote it; commits alone never establish authorship.",
+    "A file save proves an edit happened; it attributes only the lines that edit introduced, never the whole file.",
     "A model identifier is stored only when the supporting evidence carried one.",
     "Verified attribution requires a server-recorded generation whose content hash equals the file's digest.",
     "Line mapping uses a deterministic line-digest diff; after a major rewrite only exact preserved regions stay attributed.",
@@ -130,6 +136,28 @@ def _latest_revision(
     )
 
 
+def _latest_revision_on_branch(
+    db: Session,
+    owner_id: UUID,
+    repository_identifier: str,
+    relative_path: str,
+    git_branch: str | None,
+) -> CodeFileRevision | None:
+    if not git_branch:
+        return None
+    return db.scalar(
+        select(CodeFileRevision)
+        .where(
+            CodeFileRevision.owner_id == owner_id,
+            CodeFileRevision.repository_identifier == repository_identifier,
+            CodeFileRevision.relative_path == relative_path,
+            CodeFileRevision.git_branch == git_branch,
+        )
+        .order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+        .limit(1)
+    )
+
+
 def _find_revision_by_label(
     db: Session,
     owner_id: UUID,
@@ -147,64 +175,134 @@ def _find_revision_by_label(
     )
 
 
-def _resolve_previous_revisions(
-    db: Session, owner_id: UUID, payload: AttributionRevisionCreate
-) -> list[CodeFileRevision]:
-    """Find the revisions this one derives from.
+def _revision_for_commit(
+    db: Session,
+    owner_id: UUID,
+    repository_identifier: str,
+    relative_path: str,
+    commit_sha: str,
+) -> CodeFileRevision | None:
+    return db.scalar(
+        select(CodeFileRevision)
+        .where(
+            CodeFileRevision.owner_id == owner_id,
+            CodeFileRevision.repository_identifier == repository_identifier,
+            CodeFileRevision.relative_path == relative_path,
+            CodeFileRevision.commit_sha == commit_sha,
+        )
+        .order_by(CodeFileRevision.created_at.desc())
+        .limit(1)
+    )
 
-    * explicit ``previous_revision_label`` wins;
-    * otherwise each declared parent commit is looked up (merge commits have
-      two parents);
-    * otherwise a rename is followed to ``previous_relative_path``;
-    * otherwise the latest revision of the same file is used — except for a
-      newly created file, which starts a fresh history rather than inheriting
-      an earlier file that happened to have the same path.
-    """
+
+def _dedupe(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(values))
+
+
+def _parent_revisions(
+    db: Session, owner_id: UUID, payload: AttributionRevisionCreate, paths: list[str]
+) -> tuple[list[CodeFileRevision], list[str], list[str]]:
+    """Revisions matching declared parent commits, missing parents, notes."""
+    parents = _dedupe(
+        sha for sha in [payload.parent_commit_sha, *payload.parent_commit_shas] if sha
+    )
     found: list[CodeFileRevision] = []
+    missing: list[str] = []
+    notes: list[str] = []
+    for sha in parents:
+        match = None
+        for path in paths:
+            match = match or _revision_for_commit(
+                db, owner_id, payload.repository_identifier, path, sha
+            )
+        if match is None:
+            missing.append(sha)
+            notes.append(f"parent_commit_snapshot_missing:{sha}")
+            continue
+        if all(match.id != item.id for item in found):
+            found.append(match)
+    return found, missing, notes
+
+
+def _resolve_lineage(
+    db: Session, owner_id: UUID, payload: AttributionRevisionCreate
+) -> tuple[list[CodeFileRevision], str, list[str]]:
+    """Return ``(previous revisions, lineage status, lineage notes)``.
+
+    Lineage is explicit and branch-safe:
+
+    * an explicit ``previous_revision_label`` wins;
+    * otherwise declared parent commits are matched (merge commits name both
+      parents); a parent with no recorded snapshot is reported incomplete;
+    * a newly created file starts a fresh history;
+    * a rename follows ``previous_relative_path`` only when rename evidence is
+      declared (``change_kind == "renamed"``);
+    * otherwise only the latest revision on the same branch is used — there is
+      no universal fallback to another branch's latest revision.
+    """
     paths = [payload.relative_path]
     if payload.previous_relative_path:
         paths.insert(0, payload.previous_relative_path)
+
     if payload.previous_revision_label:
-        for path in paths:
-            row = _find_revision_by_label(
+        found = [
+            row
+            for row in (
+                _find_revision_by_label(
+                    db,
+                    owner_id,
+                    payload.repository_identifier,
+                    path,
+                    payload.previous_revision_label,
+                )
+                for path in paths
+            )
+            if row is not None
+        ]
+        if found:
+            return found, "complete", []
+        return [], "incomplete", ["previous_revision_label_not_found"]
+
+    if payload.parent_commit_sha or payload.parent_commit_shas:
+        found, missing, notes = _parent_revisions(db, owner_id, payload, paths)
+        if not found:
+            return [], "incomplete", notes or ["parent_commit_snapshot_missing"]
+        return found, "incomplete" if missing else "complete", notes
+
+    if payload.change_kind == "created":
+        return [], "none", []
+
+    if payload.change_kind == "renamed" and payload.previous_relative_path:
+        row = _latest_revision_on_branch(
+            db,
+            owner_id,
+            payload.repository_identifier,
+            payload.previous_relative_path,
+            payload.git_branch,
+        )
+        if row is None:
+            row = _latest_revision(
                 db,
                 owner_id,
                 payload.repository_identifier,
-                path,
-                payload.previous_revision_label,
+                payload.previous_relative_path,
             )
-            if row is not None and all(row.id != f.id for f in found):
-                found.append(row)
-    parents = [
-        sha
-        for sha in ([payload.parent_commit_sha] + list(payload.parent_commit_shas))
-        if sha
-    ]
-    for sha in dict.fromkeys(parents):
-        for path in paths:
-            row = db.scalar(
-                select(CodeFileRevision)
-                .where(
-                    CodeFileRevision.owner_id == owner_id,
-                    CodeFileRevision.repository_identifier
-                    == payload.repository_identifier,
-                    CodeFileRevision.relative_path == path,
-                    CodeFileRevision.commit_sha == sha,
-                )
-                .order_by(CodeFileRevision.created_at.desc())
-                .limit(1)
-            )
-            if row is not None and all(row.id != f.id for f in found):
-                found.append(row)
-    if found:
-        return found
-    if payload.change_kind == "created" and not payload.previous_relative_path:
-        return []
-    for path in paths:
-        row = _latest_revision(db, owner_id, payload.repository_identifier, path)
         if row is not None:
-            return [row]
-    return []
+            return [row], "complete", []
+        return [], "incomplete", ["rename_source_snapshot_missing"]
+
+    row = _latest_revision_on_branch(
+        db,
+        owner_id,
+        payload.repository_identifier,
+        payload.relative_path,
+        payload.git_branch,
+    )
+    if row is not None:
+        return [row], "complete", []
+    if not payload.git_branch:
+        return [], "none", ["branch_unknown_no_lineage"]
+    return [], "none", ["no_previous_revision_on_branch"]
 
 
 def _revision_regions(db: Session, revision_id: UUID) -> list[CodeAttribution]:
@@ -220,7 +318,7 @@ def _revision_regions(db: Session, revision_id: UUID) -> list[CodeAttribution]:
 def _summary_from_rows(rows: list[CodeAttribution]) -> AttributionSummary:
     regions = [_region_from_row(row) for row in rows]
     classification, provenance, coverage = summarize_regions(regions)
-    lines: dict[str, int] = {name: 0 for name in attribution_service.CONTRIBUTION_TYPES}
+    lines: dict[str, int] = dict.fromkeys(attribution_service.CONTRIBUTION_TYPES, 0)
     for region in regions:
         lines[region.contribution_type] = lines.get(region.contribution_type, 0) + (
             region.end_line - region.start_line + 1
@@ -289,6 +387,11 @@ def _revision_read(
     events: list[CodeAttributionEvent],
     *,
     uncertain_regions: int,
+    lineage_status: str = "none",
+    lineage_notes: list[str] | None = None,
+    rejected_claims: list[dict] | None = None,
+    unscoped_events: list[str] | None = None,
+    reconciled: bool = False,
 ) -> AttributionRevisionRead:
     evidence_ids = sorted(
         {event_id for row in rows for event_id in (row.evidence_event_ids or [])}
@@ -307,6 +410,12 @@ def _revision_read(
         history_events=[_event_read(event) for event in events],
         uncertain_regions=uncertain_regions,
         evidence_event_ids_used=evidence_ids,
+        lineage_status=lineage_status,  # type: ignore[arg-type]
+        lineage_notes=list(lineage_notes or []),
+        rejected_claims=list(rejected_claims or []),
+        unscoped_evidence_events=list(unscoped_events or []),
+        supersedes_revision_id=revision.supersedes_revision_id,
+        reconciled=reconciled,
     )
 
 
@@ -321,74 +430,38 @@ def _default_revision_label(payload: AttributionRevisionCreate) -> str:
     return f"worktree:{digest[:12]}"
 
 
-@router.post(
-    "/revisions",
-    response_model=ApiResponse[AttributionRevisionRead],
-    status_code=status.HTTP_201_CREATED,
-)
-def capture_attribution_revision(
-    payload: AttributionRevisionCreate,
-    db: DbSession,
-    user: CurrentUser,
-) -> ApiResponse[AttributionRevisionRead]:
-    session: DevelopmentSession | None = None
-    if payload.session_id is not None:
-        session = db.scalar(
-            select(DevelopmentSession).where(
-                DevelopmentSession.id == payload.session_id,
-                DevelopmentSession.owner_id == user.id,
-            )
+def _get_owned_session(
+    db: Session, user: User, session_id: UUID | None, repository_identifier: str
+) -> DevelopmentSession | None:
+    if session_id is None:
+        return None
+    session = db.scalar(
+        select(DevelopmentSession).where(
+            DevelopmentSession.id == session_id,
+            DevelopmentSession.owner_id == user.id,
         )
-        if session is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Development session not found",
-            )
-        if session.repository_identifier != payload.repository_identifier:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Session repository does not match the revision repository",
-            )
-
-    try:
-        line_hashes = normalize_line_hashes(payload.line_hashes)
-    except attribution_service.AttributionError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-        ) from None
-
-    revision_label = _default_revision_label(payload)
-    existing = _find_revision_by_label(
-        db,
-        user.id,
-        payload.repository_identifier,
-        payload.relative_path,
-        revision_label,
     )
-    if existing is not None:
-        if (
-            existing.file_digest == payload.file_digest
-            and list(existing.line_hashes or []) == line_hashes
-        ):
-            rows = _revision_regions(db, existing.id)
-            events = list(
-                db.scalars(
-                    select(CodeAttributionEvent)
-                    .where(CodeAttributionEvent.revision_id == existing.id)
-                    .order_by(CodeAttributionEvent.occurred_at)
-                ).all()
-            )
-            uncertain = sum(1 for event in events if event.event_type == "uncertain")
-            return ApiResponse(
-                data=_revision_read(existing, rows, events, uncertain_regions=uncertain)
-            )
+    if session is None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A different revision already exists for this file and revision label",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Development session not found",
         )
+    if session.repository_identifier != repository_identifier:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session repository does not match the revision repository",
+        )
+    return session
 
-    # 1. Claims come from recorded evidence only.
-    claims: list[EvidenceClaim] = []
+
+def _collect_claims(
+    db: Session,
+    user: User,
+    payload: AttributionRevisionCreate,
+    session: DevelopmentSession | None,
+    line_hashes: list[str],
+) -> ClaimSet:
+    claim_set = ClaimSet()
     if session is not None:
         events = list(
             db.scalars(
@@ -397,13 +470,12 @@ def capture_attribution_revision(
                 .order_by(EvidenceEvent.occurred_at, EvidenceEvent.created_at)
             ).all()
         )
-        claims.extend(
-            claims_from_evidence(
-                [_evidence_event_dict(event) for event in events],
-                relative_path=payload.relative_path,
-                previous_relative_path=payload.previous_relative_path,
-                file_digest=payload.file_digest,
-            )
+        claim_set = claims_from_evidence(
+            [_evidence_event_dict(event) for event in events],
+            relative_path=payload.relative_path,
+            previous_relative_path=payload.previous_relative_path,
+            file_digest=payload.file_digest,
+            line_hashes=line_hashes,
         )
     if payload.generation_record_id is not None:
         record = db.scalar(
@@ -417,7 +489,7 @@ def capture_attribution_revision(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Generation record not found",
             )
-        claims.extend(
+        claim_set.claims.extend(
             claims_from_generation_record(
                 {
                     "content_hash": record.content_hash,
@@ -427,35 +499,39 @@ def capture_attribution_revision(
                 file_digest=payload.file_digest,
             )
         )
+    return claim_set
 
-    # 2. Map attribution from previous revisions deterministically.
-    previous_rows = _resolve_previous_revisions(db, user.id, payload)
+
+def _previous_revisions(
+    db: Session, previous_rows: list[CodeFileRevision]
+) -> list[PreviousRevision]:
     previous: list[PreviousRevision] = []
     for row in previous_rows:
-        regions = [_region_from_row(item) for item in _revision_regions(db, row.id)]
         previous.append(
             PreviousRevision(
                 revision_id=str(row.id),
                 line_hashes=list(row.line_hashes or []),
-                regions=regions,
+                regions=[
+                    _region_from_row(item) for item in _revision_regions(db, row.id)
+                ],
                 relative_path=row.relative_path,
             )
         )
-    renamed_from: str | None = None
-    if (
-        payload.previous_relative_path
-        and payload.previous_relative_path != payload.relative_path
-    ):
-        if previous_rows:
-            renamed_from = payload.previous_relative_path
-    result: AttributionResult = compute_revision_attribution(
-        new_line_hashes=line_hashes,
-        claims=claims,
-        previous=previous,
-        renamed_from=renamed_from,
-    )
+    return previous
 
-    # 3. Persist the revision, its regions and its change history.
+
+def _persist_revision(
+    db: Session,
+    user: User,
+    payload: AttributionRevisionCreate,
+    *,
+    revision_label: str,
+    line_hashes: list[str],
+    signature: str,
+    result: AttributionResult,
+    previous_rows: list[CodeFileRevision],
+    supersedes: CodeFileRevision | None,
+) -> tuple[CodeFileRevision, list[CodeAttribution], list[CodeAttributionEvent]]:
     revision = CodeFileRevision(
         owner_id=user.id,
         session_id=payload.session_id,
@@ -470,6 +546,8 @@ def capture_attribution_revision(
         change_kind=payload.change_kind,
         file_digest=payload.file_digest,
         line_hashes=line_hashes,
+        evidence_signature=signature,
+        supersedes_revision_id=supersedes.id if supersedes else None,
     )
     db.add(revision)
     db.flush()
@@ -509,16 +587,7 @@ def capture_attribution_revision(
 
     saved_events: list[CodeAttributionEvent] = []
     for event in result.events:
-        attribution_id = None
-        if event.region_index is not None and event.region_index < len(saved_rows):
-            attribution_id = saved_rows[event.region_index].id
-        elif event.event_type in {"modified", "renamed"} and event.detail:
-            to_start = event.detail.get("to_start_line")
-            if isinstance(to_start, int):
-                for row in saved_rows:
-                    if row.start_line <= to_start <= row.end_line:
-                        attribution_id = row.id
-                        break
+        attribution_id = _event_attribution_id(event, saved_rows)
         record = CodeAttributionEvent(
             owner_id=user.id,
             attribution_id=attribution_id,
@@ -533,19 +602,211 @@ def capture_attribution_revision(
         db.add(record)
         saved_events.append(record)
     db.commit()
-    for row in saved_rows + [revision] + saved_events:
-        db.refresh(row)
+    for item in [*saved_rows, revision, *saved_events]:
+        db.refresh(item)
+    return revision, saved_rows, saved_events
+
+
+def _event_attribution_id(event, saved_rows: list[CodeAttribution]) -> UUID | None:
+    if event.region_index is not None and event.region_index < len(saved_rows):
+        return saved_rows[event.region_index].id
+    if event.event_type in {"modified", "renamed"} and event.detail:
+        to_start = event.detail.get("to_start_line")
+        if isinstance(to_start, int):
+            for row in saved_rows:
+                if row.start_line <= to_start <= row.end_line:
+                    return row.id
+    return None
+
+
+def _revision_events(db: Session, revision_id: UUID) -> list[CodeAttributionEvent]:
+    return list(
+        db.scalars(
+            select(CodeAttributionEvent)
+            .where(CodeAttributionEvent.revision_id == revision_id)
+            .order_by(CodeAttributionEvent.occurred_at)
+        ).all()
+    )
+
+
+def _find_reconciled_revision(
+    db: Session,
+    owner_id: UUID,
+    repository_identifier: str,
+    relative_path: str,
+    *,
+    file_digest: str,
+    line_hashes: list[str],
+    signature: str,
+) -> CodeFileRevision | None:
+    """Latest revision of this exact snapshot already built from this evidence."""
+    for row in db.scalars(
+        select(CodeFileRevision)
+        .where(
+            CodeFileRevision.owner_id == owner_id,
+            CodeFileRevision.repository_identifier == repository_identifier,
+            CodeFileRevision.relative_path == relative_path,
+            CodeFileRevision.file_digest == file_digest,
+        )
+        .order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+    ).all():
+        if (
+            list(row.line_hashes or []) == line_hashes
+            and row.evidence_signature == signature
+        ):
+            return row
+    return None
+
+
+def _superseding_label(
+    db: Session, user: User, payload: AttributionRevisionCreate, base_label: str
+) -> str:
+    index = 2
+    while (
+        _find_revision_by_label(
+            db,
+            user.id,
+            payload.repository_identifier,
+            payload.relative_path,
+            f"{base_label}#{index}",
+        )
+        is not None
+    ):
+        index += 1
+    return f"{base_label}#{index}"
+
+
+def _existing_revision_response(
+    db: Session,
+    existing: CodeFileRevision,
+    claim_set: ClaimSet,
+    lineage_status: str,
+    lineage_notes: list[str],
+) -> ApiResponse[AttributionRevisionRead]:
+    rows = _revision_regions(db, existing.id)
+    events = _revision_events(db, existing.id)
+    uncertain = sum(1 for event in events if event.event_type == "uncertain")
+    return ApiResponse(
+        data=_revision_read(
+            existing,
+            rows,
+            events,
+            uncertain_regions=uncertain,
+            lineage_status=lineage_status,
+            lineage_notes=lineage_notes,
+            rejected_claims=claim_set.rejected,
+            unscoped_events=claim_set.unscoped_events,
+        )
+    )
+
+
+@router.post(
+    "/revisions",
+    status_code=status.HTTP_201_CREATED,
+)
+def capture_attribution_revision(
+    payload: AttributionRevisionCreate,
+    db: DbSession,
+    user: CurrentUser,
+) -> ApiResponse[AttributionRevisionRead]:
+    session = _get_owned_session(
+        db, user, payload.session_id, payload.repository_identifier
+    )
+    try:
+        line_hashes = normalize_line_hashes(payload.line_hashes)
+    except attribution_service.AttributionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from None
+
+    claim_set = _collect_claims(db, user, payload, session, line_hashes)
+    signature = evidence_signature(
+        claim_set.claims, human_edit_observed=claim_set.human_edit_observed
+    )
+    previous_rows, lineage_status, lineage_notes = _resolve_lineage(
+        db, user.id, payload
+    )
+
+    base_label = _default_revision_label(payload)
+    revision_label = base_label
+    existing = _find_revision_by_label(
+        db, user.id, payload.repository_identifier, payload.relative_path, base_label
+    )
+    supersedes: CodeFileRevision | None = None
+    if existing is not None:
+        same_snapshot = (
+            existing.file_digest == payload.file_digest
+            and list(existing.line_hashes or []) == line_hashes
+        )
+        if not same_snapshot:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A different revision already exists for this file and revision label",
+            )
+        if existing.evidence_signature == signature:
+            return _existing_revision_response(
+                db, existing, claim_set, lineage_status, lineage_notes
+            )
+        # A superseding revision for this exact snapshot and evidence may
+        # already exist (duplicate delivery): return it instead of creating
+        # another one.
+        reconciled_match = _find_reconciled_revision(
+            db,
+            user.id,
+            payload.repository_identifier,
+            payload.relative_path,
+            file_digest=payload.file_digest,
+            line_hashes=line_hashes,
+            signature=signature,
+        )
+        if reconciled_match is not None:
+            return _existing_revision_response(
+                db, reconciled_match, claim_set, lineage_status, lineage_notes
+            )
+        # Evidence for this snapshot materially changed (for example the
+        # supporting evidence synced later): record an explicit superseding
+        # revision; the earlier revision is never rewritten.
+        supersedes = existing
+        revision_label = _superseding_label(db, user, payload, base_label)
+
+    result = compute_revision_attribution(
+        new_line_hashes=line_hashes,
+        claims=claim_set.claims,
+        human_edit_observed=claim_set.human_edit_observed,
+        previous=_previous_revisions(db, previous_rows),
+        renamed_from=(
+            payload.previous_relative_path
+            if payload.previous_relative_path and previous_rows
+            else None
+        ),
+    )
+    revision, saved_rows, saved_events = _persist_revision(
+        db,
+        user,
+        payload,
+        revision_label=revision_label,
+        line_hashes=line_hashes,
+        signature=signature,
+        result=result,
+        previous_rows=previous_rows,
+        supersedes=supersedes,
+    )
     return ApiResponse(
         data=_revision_read(
             revision,
             saved_rows,
             saved_events,
             uncertain_regions=result.uncertain_regions,
+            lineage_status=lineage_status,
+            lineage_notes=lineage_notes,
+            rejected_claims=claim_set.rejected,
+            unscoped_events=claim_set.unscoped_events,
+            reconciled=supersedes is not None,
         )
     )
 
 
-@router.get("/files", response_model=ApiResponse[AttributionFileList])
+@router.get("/files")
 def list_attribution_files(
     db: DbSession,
     user: CurrentUser,
@@ -570,7 +831,8 @@ def list_attribution_files(
         key = (revision.repository_identifier, revision.relative_path)
         latest.setdefault(key, revision)
     ordered = sorted(
-        latest.values(), key=lambda r: (r.repository_identifier, r.relative_path)
+        latest.values(),
+        key=lambda item: (item.repository_identifier, item.relative_path),
     )
     total = len(ordered)
     page = ordered[offset : offset + limit]
@@ -582,7 +844,7 @@ def list_attribution_files(
     )
 
 
-@router.get("/file", response_model=ApiResponse[AttributionFileDetail])
+@router.get("/file")
 def get_attribution_file(
     db: DbSession,
     user: CurrentUser,
@@ -648,15 +910,14 @@ def get_attribution_file(
     )
 
 
-@router.get("/graph", response_model=ApiResponse[AttributionGraph])
-def get_attribution_graph(
-    db: DbSession,
-    user: CurrentUser,
-    repository_identifier: str | None = Query(default=None, max_length=255),
-    session_id: UUID | None = Query(default=None),
-    passport_id: str | None = Query(default=None, max_length=48),
-) -> ApiResponse[AttributionGraph]:
+def _graph_session_filter(
+    db: Session,
+    user: User,
+    session_id: UUID | None,
+    passport_id: str | None,
+) -> tuple[set[str], str | None]:
     session_filter: set[str] = set()
+    passport_repo: str | None = None
     if session_id is not None:
         session = db.scalar(
             select(DevelopmentSession).where(
@@ -682,8 +943,23 @@ def get_attribution_graph(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Development passport not found",
             )
-        session_filter.update(passport.session_ids or [])
-        repository_identifier = repository_identifier or passport.repository_identifier
+        session_filter.update(str(item) for item in (passport.session_ids or []))
+        passport_repo = passport.repository_identifier
+    return session_filter, passport_repo
+
+
+@router.get("/graph")
+def get_attribution_graph(
+    db: DbSession,
+    user: CurrentUser,
+    repository_identifier: str | None = Query(default=None, max_length=255),
+    session_id: UUID | None = Query(default=None),
+    passport_id: str | None = Query(default=None, max_length=48),
+) -> ApiResponse[AttributionGraph]:
+    session_filter, passport_repo = _graph_session_filter(
+        db, user, session_id, passport_id
+    )
+    repository_identifier = repository_identifier or passport_repo
 
     query = select(CodeFileRevision).where(CodeFileRevision.owner_id == user.id)
     if repository_identifier:
@@ -713,9 +989,10 @@ def get_attribution_graph(
     }
     provenance_counts: dict[str, int] = {}
     classifications: dict[str, int] = {}
-    total_lines = attributed_lines = unknown_lines = 0
+    totals = {"total_lines": 0, "attributed_lines": 0, "unknown_lines": 0}
     for revision in sorted(
-        latest.values(), key=lambda r: (r.repository_identifier, r.relative_path)
+        latest.values(),
+        key=lambda item: (item.repository_identifier, item.relative_path),
     ):
         rows = _revision_regions(db, revision.id)
         summary = _file_summary(revision, rows)
@@ -723,9 +1000,8 @@ def get_attribution_graph(
         classifications[summary.summary.classification] = (
             classifications.get(summary.summary.classification, 0) + 1
         )
-        total_lines += summary.summary.coverage["total_lines"]
-        attributed_lines += summary.summary.coverage["attributed_lines"]
-        unknown_lines += summary.summary.coverage["unknown_lines"]
+        for name in totals:
+            totals[name] += summary.summary.coverage[name]
         for row in rows:
             bucket = buckets.setdefault(
                 row.contribution_type, {"lines": 0, "regions": 0}
@@ -748,6 +1024,15 @@ def get_attribution_graph(
             change_query.order_by(CodeAttributionEvent.occurred_at.desc()).limit(100)
         ).all()
     )
+    tracked_event_types = {
+        "preserved",
+        "modified",
+        "deleted",
+        "uncertain",
+        "conflict",
+        "renamed",
+        "created",
+    }
     commit_changes = [
         AttributionCommitChange(
             commit_sha=event.to_commit_sha,
@@ -757,25 +1042,16 @@ def get_attribution_graph(
             occurred_at=_utc(event.occurred_at),
         )
         for event in changes
-        if event.event_type
-        in {
-            "preserved",
-            "modified",
-            "deleted",
-            "uncertain",
-            "conflict",
-            "renamed",
-            "created",
-        }
+        if event.event_type in tracked_event_types
     ]
     return ApiResponse(
         data=AttributionGraph(
             repository_identifier=repository_identifier,
             session_id=session_id,
             total_files=len(files),
-            total_lines=total_lines,
-            attributed_lines=attributed_lines,
-            unknown_lines=unknown_lines,
+            total_lines=totals["total_lines"],
+            attributed_lines=totals["attributed_lines"],
+            unknown_lines=totals["unknown_lines"],
             buckets=[
                 AttributionGraphBucket(
                     contribution_type=name,

@@ -59,6 +59,7 @@ class EvidenceEventType(str, enum.Enum):
     AGENT_ACTIVITY = "agent_activity"
     SESSION_PAUSED = "session_paused"
     SESSION_RESUMED = "session_resumed"
+    AUTHORSHIP_CONFIRMED = "authorship_confirmed"
 
 
 class ArtifactApprovalStatus(str, enum.Enum):
@@ -415,6 +416,10 @@ class DevelopmentPassport(Base):
     )
 
 
+_DEVELOPMENT_SESSIONS_ID = "development_sessions.id"
+_ON_DELETE_SET_NULL = "SET NULL"
+
+
 class AttributionProvenance(str, enum.Enum):
     VERIFIED = "verified"
     USER_CONFIRMED = "user_confirmed"
@@ -472,7 +477,9 @@ class CodeFileRevision(Base):
         Uuid, ForeignKey("users.id"), index=True
     )
     session_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("development_sessions.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey(_DEVELOPMENT_SESSIONS_ID, ondelete=_ON_DELETE_SET_NULL),
+        nullable=True,
     )
     repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
     relative_path: Mapped[str] = mapped_column(String(1024), index=True)
@@ -486,6 +493,15 @@ class CodeFileRevision(Base):
     change_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     file_digest: Mapped[str] = mapped_column(String(64))
     line_hashes: Mapped[list] = mapped_column(JSON, default=list)
+    # Digest of the evidence that produced this revision's attribution. A
+    # repeated submission for the same snapshot with a different signature is
+    # reconciled as a new superseding revision instead of returning stale data.
+    evidence_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    supersedes_revision_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("code_file_revisions.id", ondelete=_ON_DELETE_SET_NULL),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -548,11 +564,15 @@ class CodeAttribution(Base):
     agent_identity: Mapped[str | None] = mapped_column(String(120), nullable=True)
     model_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
     session_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("development_sessions.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey(_DEVELOPMENT_SESSIONS_ID, ondelete=_ON_DELETE_SET_NULL),
+        nullable=True,
     )
     evidence_event_ids: Mapped[list] = mapped_column(JSON, default=list)
     source_attribution_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("code_attributions.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey("code_attributions.id", ondelete=_ON_DELETE_SET_NULL),
+        nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

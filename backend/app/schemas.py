@@ -447,6 +447,67 @@ class RepositoryChangeDetails(BaseModel):
         return _reject_blank_text(value, "repository_identifier")
 
 
+class LineScope(BaseModel):
+    """One inclusive 1-based line range plus the sha-256 digest of each line.
+
+    Positions identify an exact occurrence; digests let the backend validate
+    the positions against the recorded revision snapshot so client-supplied
+    positions are never trusted on their own.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    line_hashes: list[str] = Field(min_length=1, max_length=50000)
+
+    @field_validator("line_hashes")
+    @classmethod
+    def validate_line_hashes(cls, value: list[str]) -> list[str]:
+        for item in value:
+            if len(item) != 64 or any(c not in "0123456789abcdef" for c in item):
+                raise ValueError("line hashes must be sha-256 hex digests")
+        return value
+
+    @model_validator(mode="after")
+    def validate_scope_shape(self) -> "LineScope":
+        if self.end_line < self.start_line:
+            raise ValueError("end_line must not be earlier than start_line")
+        expected = self.end_line - self.start_line + 1
+        if len(self.line_hashes) != expected:
+            raise ValueError(
+                "line_hashes must contain exactly one digest per line in the range"
+            )
+        return self
+
+
+class AuthorshipConfirmationDetails(BaseModel):
+    """Developer-confirmed authorship for specific line ranges of one file.
+
+    Confirms authorship only for the validated line positions; it never
+    establishes authorship of the rest of the file. Hashes only — no content.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    attribution: Literal["human", "ai_agent"]
+    agent_name: str | None = Field(default=None, max_length=120)
+    model_id: str | None = Field(default=None, max_length=255)
+    line_scopes: list[LineScope] = Field(min_length=1, max_length=50)
+    content_sha256: str = Field(pattern=_SHA256_PATTERN)
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_confirmation_shape(self) -> "AuthorshipConfirmationDetails":
+        if self.attribution == "ai_agent" and not self.agent_name:
+            raise ValueError(
+                "agent_name is required when confirming AI agent authorship"
+            )
+        if self.attribution == "human" and self.agent_name:
+            raise ValueError("agent_name is only valid for AI agent confirmation")
+        return self
+
+
 class AgentActivityDetails(BaseModel):
     """Metadata-only coding-agent activity observation.
 
@@ -476,31 +537,28 @@ class AgentActivityDetails(BaseModel):
         "UNOBSERVED_AGENT_ACTIVITY",
     ]
     notes: str | None = Field(default=None, max_length=1000)
-    # Optional line-level attribution scope: SHA-256 of each normalized line the
-    # confirmed agent activity produced, keyed by repository-relative path.
-    # Hashes only — never source content.
-    line_hashes_by_path: dict[str, list[str]] | None = Field(default=None)
+    # Optional occurrence-aware attribution scope: validated line ranges (with
+    # one SHA-256 digest per line) the confirmed agent activity produced, keyed
+    # by repository-relative path. Hashes only — never source content.
+    line_scopes_by_path: dict[str, list[LineScope]] | None = Field(default=None)
     # Optional content digest the activity applies to, for whole-file scope.
     affected_content_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
 
-    @field_validator("line_hashes_by_path")
+    @field_validator("line_scopes_by_path")
     @classmethod
-    def validate_line_hashes_by_path(
-        cls, value: dict[str, list[str]] | None
-    ) -> dict[str, list[str]] | None:
+    def validate_line_scopes_by_path(
+        cls, value: dict[str, list[LineScope]] | None
+    ) -> dict[str, list[LineScope]] | None:
         if value is None:
             return None
         if len(value) > 50:
-            raise ValueError("line_hashes_by_path accepts at most 50 paths")
-        normalized: dict[str, list[str]] = {}
-        for path, hashes in value.items():
+            raise ValueError("line_scopes_by_path accepts at most 50 paths")
+        normalized: dict[str, list[LineScope]] = {}
+        for path, scopes in value.items():
             key = _validate_relative_path(path, allow_root=False)
-            if len(hashes) > 50000:
-                raise ValueError("too many line hashes for one path")
-            for item in hashes:
-                if len(item) != 64 or any(c not in "0123456789abcdef" for c in item):
-                    raise ValueError("line hashes must be sha-256 hex digests")
-            normalized[key] = list(hashes)
+            if not scopes:
+                raise ValueError("each path needs at least one line scope")
+            normalized[key] = list(scopes)
         return normalized
 
     @field_validator("started_at", "completed_at")
@@ -724,6 +782,10 @@ class EvidenceEventCreate(BaseModel):
             if self.details is None:
                 raise ValueError("details are required for agent_activity events")
             validated = AgentActivityDetails.model_validate(self.details)
+        elif self.event_type == EvidenceEventType.AUTHORSHIP_CONFIRMED:
+            if self.details is None:
+                raise ValueError("details are required for authorship_confirmed events")
+            validated = AuthorshipConfirmationDetails.model_validate(self.details)
         elif self.details is not None:
             raise ValueError(
                 "details are only valid for commit/test/build/repository events"
@@ -992,6 +1054,18 @@ class AttributionRevisionCreate(BaseModel):
             raise ValueError("path must be repository-relative")
         return normalized
 
+    @model_validator(mode="after")
+    def validate_rename_relationship(self) -> "AttributionRevisionCreate":
+        if self.change_kind == "renamed" and not self.previous_relative_path:
+            raise ValueError(
+                "change_kind 'renamed' requires previous_relative_path as rename evidence"
+            )
+        if self.previous_relative_path and self.change_kind != "renamed":
+            raise ValueError(
+                "previous_relative_path is only valid when change_kind is 'renamed'"
+            )
+        return self
+
 
 class AttributionRegionRead(BaseModel):
     id: UUID
@@ -1049,6 +1123,12 @@ class AttributionRevisionRead(BaseModel):
     history_events: list[AttributionHistoryEventRead]
     uncertain_regions: int
     evidence_event_ids_used: list[str]
+    lineage_status: Literal["complete", "incomplete", "none"]
+    lineage_notes: list[str] = Field(default_factory=list)
+    rejected_claims: list[dict] = Field(default_factory=list)
+    unscoped_evidence_events: list[str] = Field(default_factory=list)
+    supersedes_revision_id: UUID | None = None
+    reconciled: bool = False
 
 
 class AttributionFileSummary(BaseModel):

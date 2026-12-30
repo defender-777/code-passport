@@ -70,14 +70,15 @@ def create_session(client, headers, repo="repo-attribution"):
     return response.json()["data"]
 
 
-def submit_events(client, headers, session_id, events):
+def submit_events(client, headers, session_id, events, check=True):
     response = client.post(
         f"/api/development-sessions/{session_id}/evidence",
         headers=headers,
         json={"events": events},
     )
-    assert response.status_code == 201, response.text
-    return response.json()["data"]
+    if check:
+        assert response.status_code == 201, response.text
+    return response.json()["data"] if check else response
 
 
 def file_event(session_id, event_id, path, digest, event_type="file_modified"):
@@ -92,17 +93,31 @@ def file_event(session_id, event_id, path, digest, event_type="file_modified"):
     }
 
 
+def line_scopes(path, lines, start_line=1):
+    """Occurrence-aware scope: 1-based range plus one digest per line."""
+    end_line = start_line + len(lines) - 1
+    return {
+        path: [
+            {
+                "start_line": start_line,
+                "end_line": end_line,
+                "line_hashes": file_hashes(lines),
+            }
+        ]
+    }
+
+
 def agent_event(
     session_id,
     event_id,
     path,
-    lines,
+    lines=None,
     *,
     agent_name="github-copilot",
     classification="USER_CONFIRMED_AGENT_ACTIVITY",
     digest=None,
     model_id="gpt-5.1",
-    line_hashes=None,
+    scopes=None,
 ):
     details = {
         "agent_name": agent_name,
@@ -114,8 +129,10 @@ def agent_event(
     }
     if model_id is not None:
         details["model_id"] = model_id
-    if line_hashes is not None:
-        details["line_hashes_by_path"] = {path: line_hashes}
+    if scopes is None and lines is not None:
+        scopes = line_scopes(path, lines)
+    if scopes is not None:
+        details["line_scopes_by_path"] = scopes
     if digest is not None:
         details["affected_content_sha256"] = digest
     return {
@@ -126,6 +143,46 @@ def agent_event(
         "git_branch": "main",
         "occurred_at": "2026-12-29T10:05:00Z",
         "evidence_source": f"agent-adapter.{agent_name}",
+        "details": details,
+    }
+
+
+def confirmation_event(
+    session_id,
+    event_id,
+    path,
+    lines,
+    *,
+    attribution="human",
+    agent_name=None,
+    model_id=None,
+    start_line=1,
+    digest=None,
+):
+    """Developer-confirmed authorship for a specific line range."""
+    details = {
+        "attribution": attribution,
+        "line_scopes": [
+            {
+                "start_line": start_line,
+                "end_line": start_line + len(lines) - 1,
+                "line_hashes": file_hashes(lines),
+            }
+        ],
+        "content_sha256": digest or file_digest(lines),
+    }
+    if agent_name:
+        details["agent_name"] = agent_name
+    if model_id:
+        details["model_id"] = model_id
+    return {
+        "event_id": event_id,
+        "session_id": session_id,
+        "event_type": "authorship_confirmed",
+        "relative_path": path,
+        "git_branch": "main",
+        "occurred_at": "2026-12-29T10:06:00Z",
+        "evidence_source": "vscode-extension",
         "details": details,
     }
 
@@ -189,7 +246,6 @@ def test_ai_generated_contribution_with_user_confirmed_evidence(client):
                 "evt-agent-0001",
                 "src/math.py",
                 lines,
-                line_hashes=file_hashes(lines),
             )
         ],
     )
@@ -282,7 +338,6 @@ def test_human_modification_of_ai_generated_code(client):
                 "evt-agent-0010",
                 "src/greet.py",
                 original,
-                line_hashes=file_hashes(original),
             )
         ],
     )
@@ -344,19 +399,16 @@ def test_collaborative_contribution_within_same_file(client):
     register(client, "collab@example.com", "collabuser")
     headers = auth(client, "collab@example.com")
     session = create_session(client, headers)
-    # Human writes a file, then a confirmed agent rewrites one of its lines.
+    # Developer confirms human authorship of both lines, then a confirmed
+    # agent rewrites one of them.
     human_lines = ["def parse(value):", "    return value.split(',')"]
     submit_events(
         client,
         headers,
         session["id"],
         [
-            file_event(
-                session["id"],
-                "evt-file-0100",
-                "src/parse.py",
-                file_digest(human_lines),
-                event_type="file_created",
+            confirmation_event(
+                session["id"], "evt-confirm-0100", "src/parse.py", human_lines
             )
         ],
     )
@@ -381,8 +433,15 @@ def test_collaborative_contribution_within_same_file(client):
                 session["id"],
                 "evt-agent-0101",
                 "src/parse.py",
-                [agent_line],
-                line_hashes=[line_hash(agent_line)],
+                scopes={
+                    "src/parse.py": [
+                        {
+                            "start_line": 2,
+                            "end_line": 2,
+                            "line_hashes": [line_hash(agent_line)],
+                        }
+                    ]
+                },
             )
         ],
     )
@@ -422,7 +481,6 @@ def test_attribution_preserved_across_subsequent_edits(client):
                 "evt-agent-0200",
                 "src/seq.py",
                 original,
-                line_hashes=file_hashes(original),
             )
         ],
     )
@@ -472,7 +530,6 @@ def test_attribution_mapping_across_git_commits(client):
                 "evt-agent-0300",
                 "src/commit.py",
                 lines,
-                line_hashes=file_hashes(lines),
             ),
             commit_event(session["id"], "evt-commit-0300", "src/commit.py", COMMIT_1),
         ],
@@ -540,7 +597,6 @@ def test_file_rename_handling(client):
                 "evt-agent-0400",
                 "src/old_name.py",
                 lines,
-                line_hashes=file_hashes(lines),
             )
         ],
     )
@@ -593,7 +649,6 @@ def test_deleted_and_replaced_code(client):
                 "evt-agent-0500",
                 "src/drop.py",
                 original,
-                line_hashes=file_hashes(original),
             )
         ],
     )
@@ -694,7 +749,6 @@ def test_major_rewrite_marks_attribution_uncertain(client):
                 "evt-agent-0600",
                 "src/rewrite.py",
                 original,
-                line_hashes=file_hashes(original),
             )
         ],
     )
@@ -741,7 +795,6 @@ def test_missing_model_metadata_stays_empty(client):
                 "evt-agent-0700",
                 "src/nomodel.py",
                 lines,
-                line_hashes=file_hashes(lines),
                 model_id=None,
             )
         ],
@@ -770,7 +823,6 @@ def test_conflicting_agent_evidence_stays_unknown(client):
                 "src/conflict.py",
                 lines,
                 agent_name="github-copilot",
-                line_hashes=file_hashes(lines),
             ),
             agent_event(
                 session["id"],
@@ -779,7 +831,6 @@ def test_conflicting_agent_evidence_stays_unknown(client):
                 lines,
                 agent_name="cursor",
                 classification="DIRECT_AGENT_EVENT",
-                line_hashes=file_hashes(lines),
             ),
         ],
     )
@@ -844,7 +895,6 @@ def test_user_confirmed_evidence_is_never_promoted_to_verified(client):
                 "evt-agent-1000",
                 "src/promote.py",
                 lines,
-                line_hashes=file_hashes(lines),
             ),
             commit_event(session["id"], "evt-commit-1000", "src/promote.py", COMMIT_1),
         ],
@@ -912,19 +962,10 @@ def test_service_mapping_is_deterministic():
         )
     ]
     new_lines = ["a", "b", "c", "d"]
-    claim = EvidenceClaim(
-        kind="human",
-        contribution_type="human_written",
-        contributor_type="human",
-        provenance="observed",
-        basis="observed_editor_file_activity",
-        confidence=0.7,
-        evidence_event_id="evt-file-1",
-        line_hashes=None,
-    )
     first = compute_revision_attribution(
         new_line_hashes=file_hashes(new_lines),
-        claims=[claim],
+        claims=[],
+        human_edit_observed=True,
         previous=[
             PreviousRevision(
                 revision_id="rev-1",
@@ -936,7 +977,8 @@ def test_service_mapping_is_deterministic():
     )
     second = compute_revision_attribution(
         new_line_hashes=file_hashes(new_lines),
-        claims=[claim],
+        claims=[],
+        human_edit_observed=True,
         previous=[
             PreviousRevision(
                 revision_id="rev-1",
@@ -1025,7 +1067,6 @@ def test_attribution_history_persists_across_revisions(client):
                 "evt-agent-1100",
                 "src/history.py",
                 lines,
-                line_hashes=file_hashes(lines),
             )
         ],
     )
@@ -1170,7 +1211,6 @@ def test_merge_with_conflicting_parents_stays_unknown(client):
                 "evt-agent-2000",
                 "src/merged.py",
                 lines,
-                line_hashes=file_hashes(lines),
             )
         ],
     )
@@ -1196,12 +1236,8 @@ def test_merge_with_conflicting_parents_stays_unknown(client):
         headers,
         other_session["id"],
         [
-            file_event(
-                other_session["id"],
-                "evt-file-2001",
-                "src/merged.py",
-                file_digest(lines),
-                event_type="file_created",
+            confirmation_event(
+                other_session["id"], "evt-confirm-2001", "src/merged.py", lines
             )
         ],
     )
@@ -1255,7 +1291,6 @@ def test_merge_with_agreeing_parents_preserves_attribution(client):
                 "evt-agent-2100",
                 "src/agree.py",
                 lines,
-                line_hashes=file_hashes(lines),
             )
         ],
     )
@@ -1299,8 +1334,7 @@ def test_branch_switch_reports_uncertain_instead_of_guessing(client):
                 session["id"],
                 "evt-agent-2200",
                 "src/branchy.py",
-                main_lines,
-                line_hashes=file_hashes(main_lines),
+                scopes=line_scopes("src/branchy.py", main_lines[:2]),
             )
         ],
     )
@@ -1317,10 +1351,10 @@ def test_branch_switch_reports_uncertain_instead_of_guessing(client):
     assert first.status_code == 201, first.text
 
     # Switching to another branch with a largely different file version: the
-    # similarity is below the rewrite threshold, so no prior history is mapped
-    # across. The two lines still present keep attribution only because the
-    # hash-exact agent evidence still covers them — not because history was
-    # inherited (no lineage link); every other line stays unknown.
+    # similarity is below the rewrite threshold, so line mapping is not used.
+    # The two lines that are still present remain attributed only because they
+    # still match the validated agent-evidence scope (and the exact preserved
+    # region); every other line is reported uncertain and stays unknown.
     feature_lines = [
         "def main_a():",
         "    return 1",
@@ -1345,7 +1379,7 @@ def test_branch_switch_reports_uncertain_instead_of_guessing(client):
     assert data["uncertain_regions"] >= 1
     assert any(event["event_type"] == "uncertain" for event in data["history_events"])
     assert region_for_line(data, 1)["contribution_type"] == "ai_generated"
-    assert region_for_line(data, 1)["source_attribution_id"] is None
+    assert region_for_line(data, 1)["provenance"] == "user_confirmed"
     for line_number in (3, 4, 5, 6, 7):
         unknown = region_for_line(data, line_number)
         assert unknown["contribution_type"] == "unknown"
@@ -1383,7 +1417,6 @@ def test_created_file_does_not_inherit_prior_history(client):
                 "evt-agent-2300",
                 "src/replaced.py",
                 first_lines,
-                line_hashes=file_hashes(first_lines),
             )
         ],
     )

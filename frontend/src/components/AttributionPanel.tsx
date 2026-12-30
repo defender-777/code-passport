@@ -28,6 +28,14 @@ const CONTRIBUTION_TONES: Record<string, string> = {
   unknown: "border-white/15 bg-white/[.04] text-slate-300",
 };
 
+const CONTRIBUTION_BARS: Record<string, string> = {
+  ai_generated: "h-full bg-cyan-300/70",
+  human_written: "h-full bg-emerald-300/70",
+  human_modified: "h-full bg-amber-300/70",
+  collaborative: "h-full bg-violet-300/70",
+  unknown: "h-full bg-slate-400/60",
+};
+
 const PROVENANCE_LABELS: Record<string, string> = {
   verified: "Verified evidence",
   user_confirmed: "User-confirmed evidence",
@@ -36,13 +44,13 @@ const PROVENANCE_LABELS: Record<string, string> = {
   unknown: "No evidence",
 };
 
-function SummaryBadge({ summary }: { summary: AttributionSummary }) {
+function SummaryBadge({ summary }: { readonly summary: AttributionSummary }) {
   const label = CONTRIBUTION_LABELS[summary.classification] ?? summary.classification;
   const tone = CONTRIBUTION_TONES[summary.classification] ?? CONTRIBUTION_TONES.unknown;
   return <span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${tone}`}>{label}</span>;
 }
 
-function RegionRow({ region }: { region: AttributionRegion }) {
+function RegionRow({ region }: { readonly region: AttributionRegion }) {
   const label = CONTRIBUTION_LABELS[region.contribution_type] ?? region.contribution_type;
   const tone = CONTRIBUTION_TONES[region.contribution_type] ?? CONTRIBUTION_TONES.unknown;
   return (
@@ -62,7 +70,13 @@ function RegionRow({ region }: { region: AttributionRegion }) {
   );
 }
 
-export default function AttributionPanel({ passportId, repositoryIdentifier }: { passportId?: string; repositoryIdentifier?: string }) {
+export default function AttributionPanel({
+  passportId,
+  repositoryIdentifier,
+}: {
+  readonly passportId?: string;
+  readonly repositoryIdentifier?: string;
+}) {
   const [graph, setGraph] = useState<AttributionGraph | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,7 +147,7 @@ export default function AttributionPanel({ passportId, repositoryIdentifier }: {
                     </div>
                     <div className="mt-1 h-2 overflow-hidden rounded-full bg-white/[.06]">
                       <div
-                        className={bucket.contribution_type === "ai_generated" ? "h-full bg-cyan-300/70" : bucket.contribution_type === "human_written" ? "h-full bg-emerald-300/70" : bucket.contribution_type === "human_modified" ? "h-full bg-amber-300/70" : bucket.contribution_type === "collaborative" ? "h-full bg-violet-300/70" : "h-full bg-slate-400/60"}
+                        className={CONTRIBUTION_BARS[bucket.contribution_type] ?? CONTRIBUTION_BARS.unknown}
                         style={{ width: `${Math.round((bucket.lines / totalLines) * 100)}%` }}
                       />
                     </div>
@@ -162,7 +176,7 @@ export default function AttributionPanel({ passportId, repositoryIdentifier }: {
             </div>
           </div>
 
-          <div className="overflow-x-auto border-t border-white/[.08]" role="region" tabIndex={0}>
+          <section aria-label="File-level attribution" className="overflow-x-auto border-t border-white/[.08]">
             <table className="w-full min-w-[760px] text-left text-sm">
               <caption className="sr-only">File-level attribution for the latest recorded revision of each file.</caption>
               <thead>
@@ -222,7 +236,7 @@ export default function AttributionPanel({ passportId, repositoryIdentifier }: {
                                     <History aria-hidden="true" className="h-3.5 w-3.5" /> Contribution history across revisions
                                   </h3>
                                   <ul className="space-y-2 text-xs text-slate-300">
-                                    {detail.history.length === 0 && <li>No history events recorded yet.</li>}
+                                    {(detail.history?.length ?? 0) === 0 && <li>No history events recorded yet.</li>}
                                     {detail.history.slice(0, 12).map((event) => (
                                       <li className="rounded-lg border border-white/[.08] px-3 py-2" key={event.id}>
                                         <span className="font-semibold text-slate-200">{event.event_type}</span>
@@ -254,7 +268,7 @@ export default function AttributionPanel({ passportId, repositoryIdentifier }: {
                 })}
               </tbody>
             </table>
-          </div>
+          </section>
 
           {graph.commit_changes.length > 0 && (
             <div className="border-t border-white/[.08] px-5 py-5 sm:px-7">

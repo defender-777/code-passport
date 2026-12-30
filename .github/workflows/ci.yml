@@ -55,12 +55,15 @@ jobs:
             raise SystemExit(f"Missing expected API routes: {missing}")
           print("Root agent/crypto imports succeeded; FastAPI app and required routes loaded.")
           PY
-      - name: Run complete pytest suite
+      - name: Run complete pytest suite with coverage
         env:
           PYTHONPATH: backend
         run: |
           mkdir -p test-results
-          python -m pytest -q --junitxml=test-results/junit.xml tests backend/tests
+          python -m pytest -q --junitxml=test-results/junit.xml \
+            --cov=app --cov=agent --cov=crypto \
+            --cov-report=xml:coverage.xml --cov-report=term-missing \
+            tests backend/tests
 
       - name: Upload pytest report
         if: always()
@@ -70,6 +73,45 @@ jobs:
           path: test-results/junit.xml
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sonarcloud:
+    name: SonarCloud scan with coverage
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Check out repository
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Download backend coverage report
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: coverage-report
+          path: .
+      - name: SonarCloud scan
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=defender-777
+            -Dsonar.projectKey=defender-777_code-passport
+            -Dsonar.python.coverage.reportPaths=coverage.xml
 
   quality:
     name: Code quality

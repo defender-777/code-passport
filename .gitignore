@@ -15,3 +15,7 @@ dist/
 
 # Example / local outputs
 out/
+
+# Test coverage reports
+.coverage
+coverage.xml

@@ -9,11 +9,14 @@ investigation graph relationships.
 
 import hashlib
 from types import SimpleNamespace
+
+import pytest
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
 from app.models import User
+from app.services import investigation as investigation_service
 from app.services.provenance import AttestationResult
 
 PASSWORD = "correct-horse-battery"
@@ -132,11 +135,26 @@ def commit_event(
     parent=SHA0,
     occurred_at="2026-12-29T10:00:00Z",
     changed_paths=None,
+    extra_parents=None,
+    is_merge=None,
 ):
     paths = changed_paths or [
         {"path": "src/app.py", "change_type": "modified"},
         {"path": "src/util.py", "change_type": "created"},
     ]
+    details = {
+        "changed_paths": paths,
+        "stats": {
+            "files_changed": len(paths),
+            "insertions": 12,
+            "deletions": 3,
+        },
+        "is_merge": bool(extra_parents) if is_merge is None else is_merge,
+    }
+    if extra_parents:
+        details["parent_shas"] = (
+            [parent, *extra_parents] if parent else list(extra_parents)
+        )
     return {
         "event_id": event_id,
         "session_id": session_id,
@@ -146,15 +164,7 @@ def commit_event(
         "commit_sha": sha,
         "parent_sha": parent,
         "occurred_at": occurred_at,
-        "details": {
-            "changed_paths": paths,
-            "stats": {
-                "files_changed": len(paths),
-                "insertions": 12,
-                "deletions": 3,
-            },
-            "is_merge": False,
-        },
+        "details": details,
     }
 
 
@@ -1721,3 +1731,543 @@ def test_regression_parent_reference_endpoint_is_not_a_commit_record(client):
     )
     assert head_record["certainty"] == "probable"
     assert head_record["evidence_status"] == "parent_reference"
+
+
+# ---------------------------------------------------------------------------
+# Merge-aware regression analysis and evidence-safe commit attribution
+# ---------------------------------------------------------------------------
+
+MB = "a1" * 20
+MA1 = "a2" * 20
+MA2 = "a3" * 20
+MC = "a4" * 20
+MM = "a5" * 20
+MH = "a6" * 20
+MOTHER = "a7" * 20
+
+
+def _commit_session(
+    client,
+    headers,
+    sha,
+    parent,
+    *,
+    extra_parents=None,
+    changed_paths=None,
+    event_id=None,
+    repo=None,
+    occurred_at="2026-12-29T10:00:00Z",
+):
+    session = create_session(
+        client,
+        headers,
+        repo=repo or f"acme/{sha[:10]}",
+        start=parent or sha,
+    )
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            commit_event(
+                session["id"],
+                event_id=event_id or f"evt-{sha[:12]}",
+                sha=sha,
+                parent=parent,
+                extra_parents=extra_parents,
+                changed_paths=changed_paths
+                or [{"path": f"src/{sha[:10]}.py", "change_type": "modified"}],
+                occurred_at=occurred_at,
+            )
+        ],
+    )
+    return session
+
+
+def _merge_history(client, headers):
+    """BASE root -> A1 -> A2 --\\
+    BASE -> C --------------- M -> HEAD, where M has parents A2 and C."""
+    _commit_session(client, headers, MB, None, event_id="evt-base-0001")
+    _commit_session(client, headers, MA1, MB, event_id="evt-a1-0001")
+    _commit_session(client, headers, MA2, MA1, event_id="evt-a2-0001")
+    _commit_session(client, headers, MC, MB, event_id="evt-c-0001")
+    _commit_session(
+        client,
+        headers,
+        MM,
+        MA2,
+        extra_parents=[MC],
+        event_id="evt-merge-0001",
+    )
+    _commit_session(client, headers, MH, MM, event_id="evt-head-0001")
+
+
+def _regression_commit_shas(result):
+    return [
+        item["commit_sha"]
+        for item in result["overview"]["relevant_commits"]
+        if item["relation"] == "regression_range"
+    ]
+
+
+def test_regression_merge_commit_includes_both_parent_branches(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _merge_history(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "regression", "base_commit": MB, "head_commit": MH},
+    )
+    assert _regression_commit_shas(result) == sorted([MA1, MA2, MC, MM, MH])
+    assert result["overview"]["regression_range_complete"] is True
+    assert result["overview"]["regression_incomplete_reasons"] == []
+    commits = {
+        item["commit_sha"]: item for item in result["overview"]["relevant_commits"]
+    }
+    assert commits[MM]["is_merge"] is True
+    assert commits[MM]["parent_shas"] == sorted([MA2, MC])
+    assert all(
+        commits[sha]["certainty"] == "confirmed"
+        and commits[sha]["evidence_status"] == "independently_recorded"
+        for sha in (MA1, MA2, MC, MM, MH)
+    )
+    assert MB not in _regression_commit_shas(result)
+    assert "incomplete_ancestry_evidence" not in {
+        gap["code"] for gap in result["evidence_gaps"]
+    }
+
+
+def test_regression_base_on_first_parent_chain(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _merge_history(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "regression", "base_commit": MA1, "head_commit": MH},
+    )
+    assert _regression_commit_shas(result) == sorted([MA2, MC, MM, MH])
+    assert MA1 not in _regression_commit_shas(result)
+    assert MB not in _regression_commit_shas(result)
+    assert result["overview"]["regression_range_complete"] is True
+
+
+def test_regression_base_on_second_parent_chain(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _merge_history(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "regression", "base_commit": MC, "head_commit": MH},
+    )
+    assert _regression_commit_shas(result) == sorted([MA1, MA2, MM, MH])
+    assert MC not in _regression_commit_shas(result)
+    assert MB not in _regression_commit_shas(result)
+    assert result["overview"]["regression_range_complete"] is True
+
+
+def test_regression_unrelated_histories_not_fabricated(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    base_root = _commit_session(client, headers, MB, None, event_id="evt-base-0001")
+    head_root = _commit_session(
+        client, headers, MOTHER, None, event_id="evt-other-root"
+    )
+    head_child = "a8" * 20
+    _commit_session(client, headers, head_child, MOTHER, event_id="evt-other-child")
+    assert base_root["id"] != head_root["id"]
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "regression",
+            "base_commit": MB,
+            "head_commit": head_child,
+        },
+    )
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "insufficient_ancestry_evidence" in gap_codes
+    assert _regression_commit_shas(result) == []
+    assert result["overview"]["regression_range_complete"] is False
+    assert result["overview"]["regression_incomplete_reasons"]
+
+
+def test_regression_missing_parent_evidence_is_reported_as_incomplete(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    missing_parent = "a9" * 20
+    _commit_session(client, headers, MB, None, event_id="evt-base-0001")
+    _commit_session(
+        client,
+        headers,
+        MA1,
+        MB,
+        extra_parents=[missing_parent],
+        event_id="evt-merge-missing",
+    )
+    _commit_session(client, headers, MH, MA1, event_id="evt-head-0001")
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "regression", "base_commit": MB, "head_commit": MH},
+    )
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "incomplete_ancestry_evidence" in gap_codes
+    assert result["overview"]["regression_range_complete"] is False
+    reasons = " ".join(result["overview"]["regression_incomplete_reasons"])
+    assert missing_parent[:10] in reasons
+    assert "incomplete" in reasons.lower()
+    # The partial range is returned explicitly, with the missing parent kept as
+    # a parent reference rather than an independently recorded commit.
+    shas = _regression_commit_shas(result)
+    assert MA1 in shas and MH in shas
+    assert missing_parent in shas
+    commits = {
+        item["commit_sha"]: item for item in result["overview"]["relevant_commits"]
+    }
+    assert commits[missing_parent]["certainty"] == "probable"
+    assert commits[missing_parent]["evidence_status"] == "parent_reference"
+    assert "parent_only_commit_reference" in gap_codes
+
+
+def test_regression_depth_limit_is_not_silently_complete(client, monkeypatch):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _commit_session(client, headers, MB, None, event_id="evt-base-0001")
+    _commit_session(client, headers, MA1, MB, event_id="evt-a1-0001")
+    _commit_session(client, headers, MA2, MA1, event_id="evt-a2-0001")
+    _commit_session(client, headers, MH, MA2, event_id="evt-head-0001")
+    monkeypatch.setattr(investigation_service, "_MAX_ANCESTOR_DEPTH", 1)
+    result = investigate(
+        client,
+        headers,
+        {"investigation_type": "regression", "base_commit": MB, "head_commit": MH},
+    )
+    assert result["overview"]["regression_range_complete"] is False
+    reasons = " ".join(result["overview"]["regression_incomplete_reasons"])
+    assert "depth limit" in reasons.lower()
+    assert "incomplete_ancestry_evidence" in {
+        gap["code"] for gap in result["evidence_gaps"]
+    }
+
+
+def test_regression_results_are_deterministic_across_insertion_order(client):
+    first_token = make_user(client, "first@example.com", "first")
+    second_token = make_user(client, "second@example.com", "second")
+    first_headers = auth(first_token)
+    second_headers = auth(second_token)
+
+    _merge_history(client, first_headers)
+
+    # Same evidence, opposite insertion order, for the second account.
+    events = [
+        (MH, MM, None, "evt-head-0001"),
+        (MM, MA2, [MC], "evt-merge-0001"),
+        (MC, MB, None, "evt-c-0001"),
+        (MA2, MA1, None, "evt-a2-0001"),
+        (MA1, MB, None, "evt-a1-0001"),
+        (MB, None, None, "evt-base-0001"),
+    ]
+    for sha, parent, extra, event_id in events:
+        _commit_session(
+            client,
+            second_headers,
+            sha,
+            parent,
+            extra_parents=extra,
+            event_id=event_id,
+            repo=f"acme/rev-{sha[:8]}",
+        )
+
+    first = investigate(
+        client,
+        first_headers,
+        {"investigation_type": "regression", "base_commit": MB, "head_commit": MH},
+    )
+    second = investigate(
+        client,
+        second_headers,
+        {"investigation_type": "regression", "base_commit": MB, "head_commit": MH},
+    )
+    first_shas = _regression_commit_shas(first)
+    second_shas = _regression_commit_shas(second)
+    assert first_shas == second_shas == sorted([MA1, MA2, MC, MM, MH])
+    assert first["overview"]["regression_range_complete"] is True
+    assert second["overview"]["regression_range_complete"] is True
+
+
+# --- Evidence-safe commit attribution (Issue 2) ----------------------------
+
+
+def test_bug_file_activity_with_commit_reference_is_not_confirmed_changed_file(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start=SHA0)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"],
+                event_id="evt-file-0001",
+                path="src/app.py",
+                commit_sha=SHA1,
+            ),
+            commit_event(
+                session["id"],
+                event_id="evt-commit-0001",
+                sha=SHA1,
+                parent=SHA0,
+                changed_paths=[{"path": "src/other.py", "change_type": "modified"}],
+            ),
+        ],
+    )
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Application fails while processing a request",
+            "file_path": "src/app.py",
+        },
+    )
+    commit = next(
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA1
+    )
+    assert commit["relation"] == "file_activity_reference"
+    assert commit["certainty"] == "probable"
+    assert commit["basis"] == "file_activity_commit_reference"
+    assert commit["evidence_status"] == "independently_recorded"
+    assert "evt-file-0001" in commit["evidence_event_ids"]
+    assert not any(
+        change["commit_sha"] == SHA1 and change["path"] == "src/app.py"
+        for change in result["code_changes"]
+    )
+    assert result["code_changes"] == []
+    # File activity remains confirmed and keeps the session link.
+    affected = {item["path"]: item for item in result["overview"]["affected_files"]}
+    assert "evt-file-0001" in affected["src/app.py"]["evidence_event_ids"]
+    origin = result["development_origin"]["sessions"][0]
+    assert origin["session"]["id"] == session["id"]
+    assert origin["file_activity_confirmed"] is True
+    assert any(
+        basis["basis"] == "path_activity_match"
+        and basis["establishes"] == "file_activity"
+        and basis["evidence_event_ids"] == ["evt-file-0001"]
+        for basis in origin["correlation_basis"]
+    )
+    assert origin["certainty"] == "probable"
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "commit_file_relationship_unverified" in gap_codes
+    confirmed = _finding_statements(result["conclusion"]["confirmed_findings"])
+    assert "recorded confirmed file activity" in confirmed
+    assert "changed:" not in confirmed
+    assert "introduced the bug" not in confirmed
+    assert any(
+        "potentially related" in finding["statement"]
+        for finding in result["conclusion"]["probable_correlations"]
+    )
+    # Graph never links the commit to the file without recorded changed-path evidence.
+    edges = {
+        (edge["source"], edge["target"], edge["relationship"])
+        for edge in result["graph"]["edges"]
+    }
+    assert (f"commit:{SHA1}", "file:src/app.py", "changes_file") not in edges
+    commit_node = next(
+        node for node in result["graph"]["nodes"] if node["node_id"] == f"commit:{SHA1}"
+    )
+    assert commit_node["attributes"]["relation"] == "file_activity_reference"
+    assert commit_node["certainty"] == "probable"
+
+
+def test_bug_commit_with_recorded_changed_path_is_confirmed(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = _bug_session(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Application fails while processing a request",
+            "file_path": "src/app.py",
+        },
+    )
+    commit = next(
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA1
+    )
+    assert commit["relation"] == "changed_file"
+    assert commit["certainty"] == "confirmed"
+    assert commit["basis"] == "explicit_file_path_changed_path_match"
+    assert any(
+        change["commit_sha"] == SHA1
+        and change["path"] == "src/app.py"
+        and change["certainty"] == "confirmed"
+        for change in result["code_changes"]
+    )
+    assert "commit_file_relationship_unverified" not in {
+        gap["code"] for gap in result["evidence_gaps"]
+    }
+    origin = result["development_origin"]["sessions"][0]
+    assert origin["session"]["id"] == session["id"]
+    assert origin["certainty"] == "confirmed"
+
+
+def test_event_referenced_commit_only_stays_event_referenced(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start=SHA0)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"],
+                event_id="evt-file-ref",
+                path="src/app.py",
+                commit_sha=SHA2,
+            )
+        ],
+    )
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Application fails while processing a request",
+            "file_path": "src/app.py",
+        },
+    )
+    commit = next(
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA2
+    )
+    assert commit["certainty"] == "probable"
+    assert commit["evidence_status"] == "event_referenced"
+    assert commit["relation"] == "file_activity_reference"
+    assert commit["basis"] == "file_activity_commit_reference"
+    assert result["code_changes"] == []
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "event_referenced_commit_only" in gap_codes
+    confirmed = _finding_statements(result["conclusion"]["confirmed_findings"])
+    assert "changed:" not in confirmed
+    assert not any(
+        item["certainty"] == "confirmed"
+        for item in result["overview"]["relevant_commits"]
+    )
+
+
+def test_recorded_rename_establishes_alias_relationship_only_when_recorded(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start=SHA0)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            commit_event(
+                session["id"],
+                event_id="evt-rename-commit",
+                sha=SHA1,
+                parent=SHA0,
+                changed_paths=[
+                    {
+                        "path": "src/new_name.py",
+                        "change_type": "renamed",
+                        "previous_path": "src/old_name.py",
+                    }
+                ],
+            )
+        ],
+    )
+    file_result = investigate(
+        client,
+        headers,
+        {"investigation_type": "file", "file_path": "src/old_name.py"},
+    )
+    commit = next(
+        item
+        for item in file_result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA1
+    )
+    assert commit["relation"] == "changed_file"
+    assert commit["certainty"] == "confirmed"
+    assert any(
+        region["path"] == "src/new_name.py"
+        and region["previous_path"] == "src/old_name.py"
+        and region["change_type"] == "renamed"
+        and region["certainty"] == "confirmed"
+        for region in file_result["code_changes"]
+    )
+
+    # A file activity event for an unrelated path that references a recorded
+    # commit whose changed paths do not establish that path is not confirmed.
+    other_session = create_session(client, headers, repo="acme/other", start=SHA0)
+    submit_events(
+        client,
+        headers,
+        other_session["id"],
+        [
+            file_event(
+                other_session["id"],
+                event_id="evt-unrelated-file",
+                path="src/legacy.py",
+                commit_sha=SHA2,
+            ),
+            commit_event(
+                other_session["id"],
+                event_id="evt-unrelated-commit",
+                sha=SHA2,
+                parent=SHA0,
+                changed_paths=[{"path": "src/new_name.py", "change_type": "modified"}],
+            ),
+        ],
+    )
+    bug_result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Legacy module crashes",
+            "file_path": "src/legacy.py",
+        },
+    )
+    legacy_commit = next(
+        item
+        for item in bug_result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA2
+    )
+    assert legacy_commit["relation"] == "file_activity_reference"
+    assert legacy_commit["certainty"] == "probable"
+    assert bug_result["code_changes"] == []
+
+
+def test_keyword_only_bug_description_remains_probable(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _bug_session(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "util helper fails during request parsing",
+        },
+    )
+    assert result["overview"]["relevant_commits"]
+    assert all(
+        item["certainty"] == "probable"
+        for item in result["overview"]["relevant_commits"]
+    )
+    affirmative = _finding_statements(result["conclusion"]["confirmed_findings"])
+    assert "changed:" not in affirmative

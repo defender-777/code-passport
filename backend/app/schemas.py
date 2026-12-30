@@ -914,3 +914,106 @@ class SessionTimeline(BaseModel):
     total_entries: int
     limit: int
     offset: int
+
+
+class ScorecardCriterionRead(BaseModel):
+    key: str
+    title: str
+    score: int
+    max_score: int
+    status: str
+    reason: str
+    evidence: list[dict] = Field(default_factory=list)
+    missing_requirements: list[str] = Field(default_factory=list)
+
+
+class ScorecardDimensionRead(BaseModel):
+    key: str
+    title: str
+    weight: int
+    score: int
+    max_score: int
+    provenance_status: str
+    reason: str
+    evidence: list[dict] = Field(default_factory=list)
+    missing_requirements: list[str] = Field(default_factory=list)
+    criteria_with_evidence: int = 0
+    criteria_total: int = 0
+    criteria: list[ScorecardCriterionRead] = Field(default_factory=list)
+
+
+class ScorecardOverallRead(BaseModel):
+    score: int | None
+    max_score: int
+    classification: str
+    evidence_completeness: dict
+    insufficient_evidence: bool
+    insufficient_reasons: list[str] = Field(default_factory=list)
+    gating_failures: list[str] = Field(default_factory=list)
+
+
+class ScorecardWarningRead(BaseModel):
+    code: str
+    severity: str
+    message: str
+
+
+class ScorecardActionRead(BaseModel):
+    code: str
+    action: str
+    reason: str
+
+
+class ScorecardResultRead(BaseModel):
+    schema_version: str
+    scoring_definition_version: str
+    snapshot_digest: str
+    result_digest: str
+    evaluated_at: str
+    overall: ScorecardOverallRead
+    dimensions: list[ScorecardDimensionRead] = Field(default_factory=list)
+    warnings: list[ScorecardWarningRead] = Field(default_factory=list)
+    recommended_actions: list[ScorecardActionRead] = Field(default_factory=list)
+    attribution: dict
+    test_summary: dict
+    navigation: dict
+    limitations: list[str] = Field(default_factory=list)
+
+
+class ScorecardRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    subject_key: str
+    artifact_id: UUID | None
+    development_passport_id: UUID | None
+    requested_by: UUID
+    snapshot_digest: str
+    overall_score: int | None
+    classification: str
+    evidence_completeness: float
+    scoring_definition_version: str
+    created_at: datetime
+    result: ScorecardResultRead
+    evidence_changed: bool = False
+    current_snapshot_digest: str | None = None
+    reused: bool = False
+
+
+class ScorecardSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    snapshot_digest: str
+    overall_score: int | None
+    classification: str
+    evidence_completeness: float
+    scoring_definition_version: str
+    created_at: datetime
+
+
+class ScorecardList(BaseModel):
+    items: list[ScorecardSummary]
+    total: int
+    limit: int
+    offset: int

@@ -12,7 +12,15 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from app.models import Attestation, CodeArtifact, User, VerificationScorecard
+from app.models import (
+    Attestation,
+    CodeArtifact,
+    DevelopmentPassport,
+    EvidenceEvent,
+    GenerationRecord,
+    User,
+    VerificationScorecard,
+)
 from app.services.provenance import Ed25519RekorProvenanceService
 from app.services.scorecard import evaluate_scorecard
 from app.services.scorecard_evidence import build_snapshot, snapshot_digest
@@ -124,6 +132,19 @@ def file_event(event_id, path, artifact_id=None, occurred_at="2026-12-29T10:00:0
     if artifact_id:
         payload["artifact_id"] = artifact_id
     return payload
+
+
+def session_bound_event(artifact_id, event_id="evt-session-0001"):
+    """Session event that links the session to an artifact without file activity."""
+
+    return {
+        "event_id": event_id,
+        "event_type": "session_started",
+        "relative_path": ".",
+        "git_branch": "main",
+        "occurred_at": "2026-12-29T09:30:00Z",
+        "artifact_id": artifact_id,
+    }
 
 
 def commit_event(
@@ -909,3 +930,523 @@ def test_development_passport_scorecard_and_ownership(client):
     )
     assert history.status_code == 200
     assert history.json()["data"]["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Attribution semantics
+# ---------------------------------------------------------------------------
+
+
+def test_direct_agent_activity_alone_is_not_ai_generated(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(classification="DIRECT_AGENT_EVENT"),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "agent_assisted"
+    assert attribution["claim"] != "ai_generated"
+    assert attribution["verified"] is False
+    assert attribution["agent_activity"]["direct_events"] == 1
+    assert attribution["artifact_linkage"]["bound_generation_record"] is False
+
+
+def test_user_confirmed_activity_alone_is_not_ai_generated(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(classification="USER_CONFIRMED_AGENT_ACTIVITY"),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "agent_assisted"
+    assert attribution["agent_activity"]["user_confirmed_events"] == 1
+    assert attribution["agent_activity"]["direct_events"] == 0
+    assert attribution["verified"] is False
+    assert any(
+        "user-confirmed" in note or "does not establish" in note
+        for note in attribution["notes"]
+    )
+    # User confirmation is never promoted to direct observation.
+    assert (
+        criterion(
+            dimension(scorecard, "attribution_quality"),
+            "attribution_provenance_strength",
+        )["score"]
+        == 2
+    )
+
+
+def test_missing_file_activity_does_not_imply_ai_authorship(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            session_bound_event(artifact["id"]),
+            agent_event(classification="DIRECT_AGENT_EVENT"),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "unknown"
+    assert attribution["file_activity_recorded"] is False
+    assert attribution["agent_activity"]["unlinked_events"] == 1
+    assert any("Missing file activity" in note for note in attribution["notes"])
+
+
+def test_direct_and_user_confirmed_activity_stay_distinguishable(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(
+                event_id="evt-agent-0001",
+                classification="DIRECT_AGENT_EVENT",
+                paths=("src/app.py",),
+            ),
+            agent_event(
+                event_id="evt-agent-0002",
+                classification="USER_CONFIRMED_AGENT_ACTIVITY",
+                paths=("src/app.py",),
+            ),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+    activity = attribution["agent_activity"]
+
+    assert activity["direct_events"] == 1
+    assert activity["user_confirmed_events"] == 1
+    assert activity["linked_events"] == 2
+    assert attribution["claim"] == "agent_assisted"
+    classifications = {
+        item["detail"]
+        for item in criterion(
+            dimension(scorecard, "attribution_quality"),
+            "change_classification_coverage",
+        )["evidence"]
+    }
+    assert any("DIRECT_AGENT_EVENT" in detail for detail in classifications)
+    assert any("USER_CONFIRMED_AGENT_ACTIVITY" in detail for detail in classifications)
+
+
+def test_unknown_model_identity_stays_unknown_with_agent_activity(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(model_id=None),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+
+    assert scorecard["result"]["attribution"]["model"]["known"] is False
+    assert scorecard["result"]["attribution"]["model"]["id"] is None
+    assert "unknown_ai_model" in warning_codes(scorecard)
+
+
+def test_agent_activity_bound_to_the_artifact_is_agent_assisted(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    linked_agent = agent_event(paths=("src/app.py",))
+    linked_agent["artifact_id"] = artifact["id"]
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [linked_agent],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "agent_assisted"
+    assert attribution["agent_activity"]["linked_events"] == 1
+    assert attribution["artifact_linkage"]["linked_agent_events"] == 1
+
+
+def test_only_owner_bound_generation_record_qualifies_for_ai_generated(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    bound = generate_scorecard(client, owner_token, artifact["id"])
+    assert bound["result"]["attribution"]["claim"] == "ai_generated"
+    assert (
+        bound["result"]["attribution"]["artifact_linkage"]["bound_generation_record"]
+        is True
+    )
+
+    # A generation record whose content hash does not match the artifact cannot
+    # support an AI-generated claim.
+    with client.app.state.test_session() as db:
+        artifact_row = db.get(CodeArtifact, UUID(artifact["id"]))
+        generation = db.get(GenerationRecord, artifact_row.generation_record_id)
+        generation.content_hash = "f" * 64
+        db.commit()
+    unbound = generate_scorecard(client, owner_token, artifact["id"])
+    assert unbound["result"]["attribution"]["claim"] == "unknown"
+    assert (
+        unbound["result"]["attribution"]["artifact_linkage"]["bound_generation_record"]
+        is False
+    )
+    assert "incomplete_attribution" in warning_codes(unbound)
+
+
+def test_generation_record_owned_by_another_account_is_not_ai_generated(client):
+    owner_token = create_account(client)
+    other_token = create_account(client, "other@example.com", "other")
+    other_artifact = create_generated_artifact(client, other_token)
+    artifact = create_generated_artifact(client, owner_token)
+    del other_artifact
+    with client.app.state.test_session() as db:
+        artifact_row = db.get(CodeArtifact, UUID(artifact["id"]))
+        generation = db.get(GenerationRecord, artifact_row.generation_record_id)
+        generation.owner_id = db.scalar(
+            select(User).where(User.email == "other@example.com")
+        ).id
+        db.commit()
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "unknown"
+    assert attribution["artifact_linkage"]["bound_generation_record"] is False
+
+
+def test_insufficient_attribution_evidence_is_unknown(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+
+    assert scorecard["result"]["attribution"]["claim"] == "unknown"
+    assert scorecard["result"]["attribution"]["verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# GET by scorecard id: current evidence digest
+# ---------------------------------------------------------------------------
+
+
+def test_get_scorecard_by_id_reports_unchanged_evidence(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    created = generate_scorecard(client, owner_token, artifact["id"])
+    response = client.get(f"/api/scorecards/{created['id']}", headers=auth(owner_token))
+
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["evidence_changed"] is False
+    assert payload["current_snapshot_digest"] == created["snapshot_digest"]
+
+
+def test_get_scorecard_by_id_detects_new_evidence_event(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+        ],
+    )
+    created = generate_scorecard(client, owner_token, artifact["id"])
+
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [run_event()],
+    )
+    response = client.get(f"/api/scorecards/{created['id']}", headers=auth(owner_token))
+
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["evidence_changed"] is True
+    assert payload["current_snapshot_digest"] != created["snapshot_digest"]
+    # The historical digest and result are never rewritten by a read.
+    assert payload["snapshot_digest"] == created["snapshot_digest"]
+    assert payload["result"]["result_digest"] == created["result"]["result_digest"]
+
+
+def test_get_scorecard_by_id_detects_modified_evidence(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+        ],
+    )
+    created = generate_scorecard(client, owner_token, artifact["id"])
+
+    with client.app.state.test_session() as db:
+        event = db.scalar(
+            select(EvidenceEvent).where(EvidenceEvent.event_id == "evt-test-0001")
+        )
+        details = dict(event.details)
+        details["command_label"] = "pytest -q changed"
+        event.details = details
+        db.commit()
+
+    response = client.get(f"/api/scorecards/{created['id']}", headers=auth(owner_token))
+    payload = response.json()["data"]
+    assert payload["evidence_changed"] is True
+    assert payload["snapshot_digest"] == created["snapshot_digest"]
+
+
+def test_get_scorecard_by_id_does_not_create_history(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    created = generate_scorecard(client, owner_token, artifact["id"])
+
+    for _ in range(3):
+        response = client.get(
+            f"/api/scorecards/{created['id']}", headers=auth(owner_token)
+        )
+        assert response.status_code == 200
+
+    history = client.get(
+        f"/api/artifacts/{artifact['id']}/scorecard/history", headers=auth(owner_token)
+    )
+    assert history.json()["data"]["total"] == 1
+    with client.app.state.test_session() as db:
+        assert len(db.scalars(select(VerificationScorecard)).all()) == 1
+
+
+def test_get_scorecard_by_id_enforces_account_isolation(client):
+    owner_token = create_account(client)
+    outsider_token = create_account(client, "outsider@example.com", "outsider")
+    artifact = create_generated_artifact(client, owner_token)
+    created = generate_scorecard(client, owner_token, artifact["id"])
+
+    denied = client.get(
+        f"/api/scorecards/{created['id']}", headers=auth(outsider_token)
+    )
+    assert denied.status_code == 404
+    anonymous = client.get(f"/api/scorecards/{created['id']}")
+    assert anonymous.status_code == 401
+
+
+def test_get_scorecard_by_id_reports_missing_subject(client):
+    owner_token = create_account(client)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py"),
+            commit_event(paths=("src/app.py",)),
+        ],
+    )
+    completed = client.post(
+        f"/api/development-sessions/{session['id']}/complete",
+        headers=auth(owner_token),
+    )
+    assert completed.status_code == 200
+    passport = client.post(
+        "/api/development-passports",
+        headers=auth(owner_token),
+        json={"title": "Work", "session_ids": [session["id"]]},
+    )
+    passport_id = passport.json()["data"]["id"]
+    created = client.post(
+        f"/api/development-passports/{passport_id}/scorecard", headers=auth(owner_token)
+    )
+    assert created.status_code == 201
+    scorecard_id = created.json()["data"]["id"]
+
+    with client.app.state.test_session() as db:
+        row = db.get(DevelopmentPassport, UUID(passport_id))
+        db.delete(row)
+        db.commit()
+
+    response = client.get(f"/api/scorecards/{scorecard_id}", headers=auth(owner_token))
+    # The subject is gone, so the API must not report the stored scorecard as
+    # current; it reports the missing subject instead.
+    assert response.status_code == 404
+    assert "evidence_changed" not in response.text
+    message = response.json()["error"]["message"]
+    assert "not found" in message or "no longer available" in message
+
+
+# ---------------------------------------------------------------------------
+# Scoring calibration scenarios
+# ---------------------------------------------------------------------------
+
+
+def test_scenario_a_strongly_verified_contribution(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    overall = scorecard["result"]["overall"]
+
+    assert overall["insufficient_evidence"] is False
+    assert overall["score"] >= 85
+    assert overall["classification"] == "verified"
+    assert overall["gating_failures"] == []
+    assert scorecard["result"]["attribution"]["claim"] == "ai_generated"
+
+
+def test_scenario_b_agent_activity_without_generation_binding(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+            agent_event(classification="DIRECT_AGENT_EVENT"),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    result = scorecard["result"]
+
+    assert result["attribution"]["claim"] == "agent_assisted"
+    assert result["attribution"]["claim"] != "ai_generated"
+    assert (
+        criterion(dimension(scorecard, "test_verification"), "relevant_tests_exist")[
+            "score"
+        ]
+        == 8
+    )
+    assert (
+        criterion(
+            dimension(scorecard, "test_verification"), "latest_relevant_run_passed"
+        )["score"]
+        == 9
+    )
+
+
+def test_scenario_c_tests_pass_without_reviewer_approval(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+
+    assert dimension(scorecard, "test_verification")["score"] >= 20
+    assert dimension(scorecard, "review_quality")["score"] == 0
+    assert "missing_reviewer_approval" in warning_codes(scorecard)
+    assert scorecard["result"]["overall"]["classification"] != "verified"
+
+
+def test_scenario_d_review_without_owner_attestation(client):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    artifact = create_generated_artifact(client, owner_token)
+    approve(client, reviewer_token, artifact["id"])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+
+    assert dimension(scorecard, "review_quality")["score"] == 15
+    assert dimension(scorecard, "owner_attestation")["score"] == 0
+    assert "missing_owner_attestation" in warning_codes(scorecard)
+    assert scorecard["result"]["overall"]["classification"] != "verified"
+
+
+def test_scenario_e_integrity_failure_is_not_fully_verified(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    with client.app.state.test_session() as db:
+        row = db.scalar(
+            select(Attestation).where(Attestation.artifact_id == UUID(artifact["id"]))
+        )
+        envelope = dict(row.dsse_envelope)
+        envelope["signatures"] = [{"keyid": "tampered", "sig": "AAAA"}]
+        row.dsse_envelope = envelope
+        db.commit()
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    overall = scorecard["result"]["overall"]
+
+    assert overall["classification"] != "verified"
+    assert "dsse_signature_verified" in overall["gating_failures"]
+    assert "integrity_evidence_invalid" in warning_codes(scorecard)
+
+
+def test_scenario_f_missing_evidence_receives_no_full_credit(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    result = scorecard["result"]
+
+    assert result["overall"]["insufficient_evidence"] is True
+    assert result["overall"]["score"] is None
+    for dimension_payload in result["dimensions"]:
+        assert dimension_payload["score"] < dimension_payload["max_score"]
+
+
+def test_scenario_g_historical_scorecard_with_changed_evidence(client):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    artifact = create_generated_artifact(client, owner_token)
+    first = generate_scorecard(client, owner_token, artifact["id"])
+
+    approve(client, reviewer_token, artifact["id"])
+
+    stored = client.get(
+        f"/api/scorecards/{first['id']}", headers=auth(owner_token)
+    ).json()["data"]
+    assert stored["evidence_changed"] is True
+    assert stored["snapshot_digest"] == first["snapshot_digest"]
+    assert stored["result"]["result_digest"] == first["result"]["result_digest"]
+
+    history = client.get(
+        f"/api/artifacts/{artifact['id']}/scorecard/history", headers=auth(owner_token)
+    ).json()["data"]
+    assert history["total"] == 1

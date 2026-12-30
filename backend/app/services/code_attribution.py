@@ -169,7 +169,9 @@ def normalize_line_hash(value: str) -> str:
     return lowered
 
 
-def normalize_line_hashes(values: Sequence[str], *, max_lines: int = 50000) -> list[str]:
+def normalize_line_hashes(
+    values: Sequence[str], *, max_lines: int = 50000
+) -> list[str]:
     if not isinstance(values, (list, tuple)):
         raise AttributionError("line_hashes must be a list")
     if len(values) > max_lines:
@@ -369,7 +371,9 @@ class _LineDisposition:
     lineage: str = "new"  # new | preserved | modified
 
 
-def _unknown_disposition(basis: str, *, source: str | None = None, lineage: str = "new") -> _LineDisposition:
+def _unknown_disposition(
+    basis: str, *, source: str | None = None, lineage: str = "new"
+) -> _LineDisposition:
     return _LineDisposition(
         contribution_type="unknown",
         contributor_type="unknown",
@@ -387,7 +391,9 @@ def _classify_new_line(
     exact_agent = [
         c
         for c in claims
-        if c.kind == "agent" and c.line_hashes is not None and line_hash in c.line_hashes
+        if c.kind == "agent"
+        and c.line_hashes is not None
+        and line_hash in c.line_hashes
     ]
     if exact_agent:
         return _disposition_from_claims(exact_agent)
@@ -437,7 +443,9 @@ def _derived_from_region(
     exact_agent = [
         c
         for c in claims
-        if c.kind == "agent" and c.line_hashes is not None and line_hash in c.line_hashes
+        if c.kind == "agent"
+        and c.line_hashes is not None
+        and line_hash in c.line_hashes
     ]
     if exact_agent:
         return _lineage_from_claims(region, exact_agent)
@@ -507,9 +515,7 @@ def _human_modification(
     )
 
 
-def _find_contiguous(
-    haystack: Sequence[str], needle: Sequence[str]
-) -> list[int]:
+def _find_contiguous(haystack: Sequence[str], needle: Sequence[str]) -> list[int]:
     if not needle or len(needle) > len(haystack):
         return []
     length = len(needle)
@@ -714,16 +720,16 @@ def compute_revision_attribution(
                 continue
         disp = _classify_new_line(line_hash, claims)
         dispositions[index] = disp
-        lineage[index] = (
-            "modified" if isinstance(origin, list) and origin else "new"
-        )
+        lineage[index] = "modified" if isinstance(origin, list) and origin else "new"
 
     # 3. Group consecutive lines with the same attribution into regions.
     regions: list[AttributionRegion] = []
     current: AttributionRegion | None = None
     current_key: tuple[Any, ...] | None = None
     for index in range(count):
-        disp = dispositions[index] or _unknown_disposition("no_recorded_evidence_for_lines")
+        disp = dispositions[index] or _unknown_disposition(
+            "no_recorded_evidence_for_lines"
+        )
         key = (
             disp.contribution_type,
             disp.contributor_type,
@@ -877,12 +883,20 @@ def summarize_regions(
     regions: Sequence[AttributionRegion],
 ) -> tuple[str, str, dict[str, int]]:
     """File-level classification, evidence status and line coverage."""
-    counts = {"ai_generated": 0, "human_written": 0, "human_modified": 0, "collaborative": 0, "unknown": 0}
+    counts = {
+        "ai_generated": 0,
+        "human_written": 0,
+        "human_modified": 0,
+        "collaborative": 0,
+        "unknown": 0,
+    }
     total = 0
     for region in regions:
         lines = region.end_line - region.start_line + 1
         total += lines
-        counts[region.contribution_type] = counts.get(region.contribution_type, 0) + lines
+        counts[region.contribution_type] = (
+            counts.get(region.contribution_type, 0) + lines
+        )
     human_lines = counts["human_written"] + counts["human_modified"]
     ai_lines = counts["ai_generated"]
     if counts["collaborative"] or (human_lines and ai_lines):
@@ -895,7 +909,9 @@ def summarize_regions(
         classification = "unknown"
     attributed = [r for r in regions if r.contribution_type != "unknown"]
     file_provenance = (
-        weakest_provenance(*(r.provenance for r in attributed)) if attributed else "unknown"
+        weakest_provenance(*(r.provenance for r in attributed))
+        if attributed
+        else "unknown"
     )
     coverage = {
         "total_lines": total,

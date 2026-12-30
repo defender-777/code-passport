@@ -167,18 +167,27 @@ def _resolve_previous_revisions(
     if payload.previous_revision_label:
         for path in paths:
             row = _find_revision_by_label(
-                db, owner_id, payload.repository_identifier, path, payload.previous_revision_label
+                db,
+                owner_id,
+                payload.repository_identifier,
+                path,
+                payload.previous_revision_label,
             )
             if row is not None and all(row.id != f.id for f in found):
                 found.append(row)
-    parents = [sha for sha in ([payload.parent_commit_sha] + list(payload.parent_commit_shas)) if sha]
+    parents = [
+        sha
+        for sha in ([payload.parent_commit_sha] + list(payload.parent_commit_shas))
+        if sha
+    ]
     for sha in dict.fromkeys(parents):
         for path in paths:
             row = db.scalar(
                 select(CodeFileRevision)
                 .where(
                     CodeFileRevision.owner_id == owner_id,
-                    CodeFileRevision.repository_identifier == payload.repository_identifier,
+                    CodeFileRevision.repository_identifier
+                    == payload.repository_identifier,
                     CodeFileRevision.relative_path == path,
                     CodeFileRevision.commit_sha == sha,
                 )
@@ -258,7 +267,9 @@ def _event_read(row: CodeAttributionEvent) -> AttributionHistoryEventRead:
     )
 
 
-def _file_summary(revision: CodeFileRevision, rows: list[CodeAttribution]) -> AttributionFileSummary:
+def _file_summary(
+    revision: CodeFileRevision, rows: list[CodeAttribution]
+) -> AttributionFileSummary:
     return AttributionFileSummary(
         repository_identifier=revision.repository_identifier,
         relative_path=revision.relative_path,
@@ -348,7 +359,11 @@ def capture_attribution_revision(
 
     revision_label = _default_revision_label(payload)
     existing = _find_revision_by_label(
-        db, user.id, payload.repository_identifier, payload.relative_path, revision_label
+        db,
+        user.id,
+        payload.repository_identifier,
+        payload.relative_path,
+        revision_label,
     )
     if existing is not None:
         if (
@@ -364,7 +379,9 @@ def capture_attribution_revision(
                 ).all()
             )
             uncertain = sum(1 for event in events if event.event_type == "uncertain")
-            return ApiResponse(data=_revision_read(existing, rows, events, uncertain_regions=uncertain))
+            return ApiResponse(
+                data=_revision_read(existing, rows, events, uncertain_regions=uncertain)
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A different revision already exists for this file and revision label",
@@ -425,7 +442,10 @@ def capture_attribution_revision(
             )
         )
     renamed_from: str | None = None
-    if payload.previous_relative_path and payload.previous_relative_path != payload.relative_path:
+    if (
+        payload.previous_relative_path
+        and payload.previous_relative_path != payload.relative_path
+    ):
         if previous_rows:
             renamed_from = payload.previous_relative_path
     result: AttributionResult = compute_revision_attribution(
@@ -475,7 +495,9 @@ def capture_attribution_revision(
             basis=region.basis,
             agent_identity=region.agent_identity,
             model_identifier=region.model_identifier,
-            session_id=UUID(region.session_id) if region.session_id else payload.session_id,
+            session_id=UUID(region.session_id)
+            if region.session_id
+            else payload.session_id,
             evidence_event_ids=list(region.evidence_event_ids),
             source_attribution_id=UUID(region.source_attribution_id)
             if region.source_attribution_id
@@ -515,7 +537,10 @@ def capture_attribution_revision(
         db.refresh(row)
     return ApiResponse(
         data=_revision_read(
-            revision, saved_rows, saved_events, uncertain_regions=result.uncertain_regions
+            revision,
+            saved_rows,
+            saved_events,
+            uncertain_regions=result.uncertain_regions,
         )
     )
 
@@ -535,14 +560,18 @@ def list_attribution_files(
         )
     revisions = list(
         db.scalars(
-            query.order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+            query.order_by(
+                CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc()
+            )
         ).all()
     )
     latest: dict[tuple[str, str], CodeFileRevision] = {}
     for revision in revisions:
         key = (revision.repository_identifier, revision.relative_path)
         latest.setdefault(key, revision)
-    ordered = sorted(latest.values(), key=lambda r: (r.repository_identifier, r.relative_path))
+    ordered = sorted(
+        latest.values(), key=lambda r: (r.repository_identifier, r.relative_path)
+    )
     total = len(ordered)
     page = ordered[offset : offset + limit]
     items = [
@@ -637,7 +666,8 @@ def get_attribution_graph(
         )
         if session is None:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Development session not found"
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Development session not found",
             )
         session_filter.add(str(session.id))
     if passport_id is not None:
@@ -649,7 +679,8 @@ def get_attribution_graph(
         )
         if passport is None:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Development passport not found"
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Development passport not found",
             )
         session_filter.update(passport.session_ids or [])
         repository_identifier = repository_identifier or passport.repository_identifier
@@ -661,7 +692,9 @@ def get_attribution_graph(
         )
     revisions = list(
         db.scalars(
-            query.order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+            query.order_by(
+                CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc()
+            )
         ).all()
     )
     latest: dict[tuple[str, str], CodeFileRevision] = {}
@@ -675,7 +708,8 @@ def get_attribution_graph(
 
     files: list[AttributionFileSummary] = []
     buckets: dict[str, dict[str, int]] = {
-        name: {"lines": 0, "regions": 0} for name in attribution_service.CONTRIBUTION_TYPES
+        name: {"lines": 0, "regions": 0}
+        for name in attribution_service.CONTRIBUTION_TYPES
     }
     provenance_counts: dict[str, int] = {}
     classifications: dict[str, int] = {}
@@ -693,12 +727,18 @@ def get_attribution_graph(
         attributed_lines += summary.summary.coverage["attributed_lines"]
         unknown_lines += summary.summary.coverage["unknown_lines"]
         for row in rows:
-            bucket = buckets.setdefault(row.contribution_type, {"lines": 0, "regions": 0})
+            bucket = buckets.setdefault(
+                row.contribution_type, {"lines": 0, "regions": 0}
+            )
             bucket["lines"] += row.end_line - row.start_line + 1
             bucket["regions"] += 1
-            provenance_counts[row.provenance] = provenance_counts.get(row.provenance, 0) + 1
+            provenance_counts[row.provenance] = (
+                provenance_counts.get(row.provenance, 0) + 1
+            )
 
-    change_query = select(CodeAttributionEvent).where(CodeAttributionEvent.owner_id == user.id)
+    change_query = select(CodeAttributionEvent).where(
+        CodeAttributionEvent.owner_id == user.id
+    )
     if repository_identifier:
         change_query = change_query.where(
             CodeAttributionEvent.repository_identifier == repository_identifier
@@ -718,7 +758,15 @@ def get_attribution_graph(
         )
         for event in changes
         if event.event_type
-        in {"preserved", "modified", "deleted", "uncertain", "conflict", "renamed", "created"}
+        in {
+            "preserved",
+            "modified",
+            "deleted",
+            "uncertain",
+            "conflict",
+            "renamed",
+            "created",
+        }
     ]
     return ApiResponse(
         data=AttributionGraph(

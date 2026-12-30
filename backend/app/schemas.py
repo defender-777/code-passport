@@ -984,7 +984,11 @@ class AttributionRevisionCreate(BaseModel):
         if value is None:
             return None
         normalized = value.replace("\\", "/").strip()
-        if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+        if (
+            not normalized
+            or normalized.startswith("/")
+            or ".." in normalized.split("/")
+        ):
             raise ValueError("path must be repository-relative")
         return normalized
 

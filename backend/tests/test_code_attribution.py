@@ -335,7 +335,9 @@ def test_human_modification_of_ai_generated_code(client):
     assert region_for_line(data, 3)["contribution_type"] == "ai_generated"
     # The original AI region id is preserved as the lineage anchor.
     preserved = region_for_line(data, 1)
-    assert preserved["source_attribution_id"] == first.json()["data"]["regions"][0]["id"]
+    assert (
+        preserved["source_attribution_id"] == first.json()["data"]["regions"][0]["id"]
+    )
 
 
 def test_collaborative_contribution_within_same_file(client):
@@ -475,9 +477,7 @@ def test_attribution_mapping_across_git_commits(client):
             commit_event(session["id"], "evt-commit-0300", "src/commit.py", COMMIT_1),
         ],
     )
-    capture(
-        client, headers, session["id"], "src/commit.py", lines, commit_sha=COMMIT_1
-    )
+    capture(client, headers, session["id"], "src/commit.py", lines, commit_sha=COMMIT_1)
 
     # A commit that adds one unattributed line and keeps the rest.
     changed = ["line one", "line two", "line three"]
@@ -485,7 +485,11 @@ def test_attribution_mapping_across_git_commits(client):
         client,
         headers,
         session["id"],
-        [commit_event(session["id"], "evt-commit-0301", "src/commit.py", COMMIT_2, COMMIT_1)],
+        [
+            commit_event(
+                session["id"], "evt-commit-0301", "src/commit.py", COMMIT_2, COMMIT_1
+            )
+        ],
     )
     second = capture(
         client,
@@ -516,7 +520,9 @@ def test_attribution_mapping_across_git_commits(client):
     assert graph.status_code == 200, graph.text
     graph_data = graph.json()["data"]
     assert graph_data["total_files"] == 1
-    assert any(change["event_type"] == "preserved" for change in graph_data["commit_changes"])
+    assert any(
+        change["event_type"] == "preserved" for change in graph_data["commit_changes"]
+    )
 
 
 def test_file_rename_handling(client):
@@ -591,7 +597,9 @@ def test_deleted_and_replaced_code(client):
             )
         ],
     )
-    capture(client, headers, session["id"], "src/drop.py", original, commit_sha=COMMIT_1)
+    capture(
+        client, headers, session["id"], "src/drop.py", original, commit_sha=COMMIT_1
+    )
 
     # The last two lines are deleted.
     shortened = ["def keep():", "    return 1"]
@@ -938,8 +946,12 @@ def test_service_mapping_is_deterministic():
             )
         ],
     )
-    assert [(r.start_line, r.end_line, r.contribution_type, r.provenance) for r in first.regions] == [
-        (r.start_line, r.end_line, r.contribution_type, r.provenance) for r in second.regions
+    assert [
+        (r.start_line, r.end_line, r.contribution_type, r.provenance)
+        for r in first.regions
+    ] == [
+        (r.start_line, r.end_line, r.contribution_type, r.provenance)
+        for r in second.regions
     ]
     # The appended line is human-written per the recorded edit event; the
     # original three lines keep their AI attribution.
@@ -983,9 +995,13 @@ def test_revision_capture_is_idempotent(client):
     headers = auth(client, "idem@example.com")
     session = create_session(client, headers)
     lines = ["x = 1"]
-    first = capture(client, headers, session["id"], "src/x.py", lines, commit_sha=COMMIT_1)
+    first = capture(
+        client, headers, session["id"], "src/x.py", lines, commit_sha=COMMIT_1
+    )
     assert first.status_code == 201, first.text
-    second = capture(client, headers, session["id"], "src/x.py", lines, commit_sha=COMMIT_1)
+    second = capture(
+        client, headers, session["id"], "src/x.py", lines, commit_sha=COMMIT_1
+    )
     assert second.status_code == 201, second.text
     assert second.json()["data"]["revision_id"] == first.json()["data"]["revision_id"]
     different = capture(
@@ -1013,7 +1029,9 @@ def test_attribution_history_persists_across_revisions(client):
             )
         ],
     )
-    capture(client, headers, session["id"], "src/history.py", lines, commit_sha=COMMIT_1)
+    capture(
+        client, headers, session["id"], "src/history.py", lines, commit_sha=COMMIT_1
+    )
     edited = ["one", "two edited"]
     submit_events(
         client,
@@ -1039,7 +1057,9 @@ def test_attribution_history_persists_across_revisions(client):
     db = client.app.state.test_session()
     rows = db.query(CodeAttribution).order_by(CodeAttribution.start_line).all()
     assert any(row.commit_sha == COMMIT_1 for row in rows)
-    modified = [row for row in rows if row.commit_sha == COMMIT_2 and row.start_line == 2]
+    modified = [
+        row for row in rows if row.commit_sha == COMMIT_2 and row.start_line == 2
+    ]
     assert modified and modified[0].source_attribution_id is not None
     db.close()
     detail = client.get(
@@ -1159,7 +1179,10 @@ def test_merge_with_conflicting_parents_stays_unknown(client):
         client, headers, session["id"], "src/merged.py", lines, COMMIT_1
     )
     assert parent_a.status_code == 201, parent_a.text
-    assert region_for_line(parent_a.json()["data"], 1)["contribution_type"] == "ai_generated"
+    assert (
+        region_for_line(parent_a.json()["data"], 1)["contribution_type"]
+        == "ai_generated"
+    )
 
     # Parent B (branch feat): same content, human-observed edit only, recorded
     # in a separate session so no agent evidence applies to it.
@@ -1193,7 +1216,10 @@ def test_merge_with_conflicting_parents_stays_unknown(client):
     )
     assert parent_b.status_code == 201, parent_b.text
     # The recreated file did not inherit the AI history of the earlier file.
-    assert region_for_line(parent_b.json()["data"], 1)["contribution_type"] == "human_written"
+    assert (
+        region_for_line(parent_b.json()["data"], 1)["contribution_type"]
+        == "human_written"
+    )
 
     merged = capture(
         client,
@@ -1362,7 +1388,12 @@ def test_created_file_does_not_inherit_prior_history(client):
         ],
     )
     first = capture(
-        client, headers, session["id"], "src/replaced.py", first_lines, commit_sha=COMMIT_1
+        client,
+        headers,
+        session["id"],
+        "src/replaced.py",
+        first_lines,
+        commit_sha=COMMIT_1,
     )
     assert first.status_code == 201, first.text
 

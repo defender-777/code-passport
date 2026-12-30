@@ -1101,7 +1101,8 @@ def test_attribution_history_persists_across_revisions(client):
     modified = [
         row for row in rows if row.commit_sha == COMMIT_2 and row.start_line == 2
     ]
-    assert modified and modified[0].source_attribution_id is not None
+    assert modified
+    assert modified[0].source_attribution_id is not None
     db.close()
     detail = client.get(
         "/api/attribution/file?repository_identifier=repo-attribution&relative_path=src/history.py",

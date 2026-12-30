@@ -256,6 +256,31 @@ def _validate_line_scopes(
     return frozenset(positions), rejected
 
 
+def _agent_claim(
+    event: dict[str, Any],
+    details: dict[str, Any],
+    *,
+    provenance: str,
+    scope: str,
+    positions: frozenset[int] | None,
+    basis_suffix: str,
+) -> EvidenceClaim:
+    return EvidenceClaim(
+        kind="agent",
+        contribution_type="ai_generated",
+        contributor_type="ai_agent",
+        provenance=provenance,
+        basis=f"{provenance}_agent_{basis_suffix}",
+        confidence=CONFIDENCE_BY_PROVENANCE[provenance],
+        scope=scope,
+        line_positions=positions,
+        agent_identity=details.get("agent_name"),
+        model_identifier=details.get("model_id") or None,
+        session_id=event.get("session_id"),
+        evidence_event_id=event.get("event_id"),
+    )
+
+
 def _agent_claim_from_event(
     event: dict[str, Any],
     details: dict[str, Any],
@@ -290,42 +315,29 @@ def _agent_claim_from_event(
                     **item,
                 }
             )
-        if not positions:
-            return
-        claim_set.claims.append(
-            EvidenceClaim(
-                kind="agent",
-                contribution_type="ai_generated",
-                contributor_type="ai_agent",
-                provenance=provenance,
-                basis=f"{provenance}_agent_activity",
-                confidence=CONFIDENCE_BY_PROVENANCE[provenance],
-                scope="positions",
-                line_positions=positions,
-                agent_identity=details.get("agent_name"),
-                model_identifier=details.get("model_id") or None,
-                session_id=event.get("session_id"),
-                evidence_event_id=event.get("event_id"),
+        if positions:
+            claim_set.claims.append(
+                _agent_claim(
+                    event,
+                    details,
+                    provenance=provenance,
+                    scope="positions",
+                    positions=positions,
+                    basis_suffix="activity",
+                )
             )
-        )
         return
     # Without line detail the claim applies only when the evidence names the
     # exact content it applies to — never merely because a session was active.
     if details.get("affected_content_sha256") == file_digest:
         claim_set.claims.append(
-            EvidenceClaim(
-                kind="agent",
-                contribution_type="ai_generated",
-                contributor_type="ai_agent",
+            _agent_claim(
+                event,
+                details,
                 provenance=provenance,
-                basis=f"{provenance}_agent_file_scope",
-                confidence=CONFIDENCE_BY_PROVENANCE[provenance],
                 scope="file",
-                line_positions=None,
-                agent_identity=details.get("agent_name"),
-                model_identifier=details.get("model_id") or None,
-                session_id=event.get("session_id"),
-                evidence_event_id=event.get("event_id"),
+                positions=None,
+                basis_suffix="file_scope",
             )
         )
     elif event.get("event_id"):
@@ -932,6 +944,56 @@ def _map_equal_block(
         state.assign(new_line, _preserved_disposition(region), lineage="preserved")
 
 
+def _record_replace_events(
+    state: _MappingState,
+    parent: PreviousRevision,
+    covered: Sequence[AttributionRegion],
+    *,
+    new_start_line: int,
+    new_end_line: int,
+) -> None:
+    for region in covered:
+        state.events.append(
+            HistoryEvent(
+                event_type="modified",
+                detail={
+                    "previous_path": parent.relative_path,
+                    "from_start_line": region.start_line,
+                    "from_end_line": region.end_line,
+                    "to_start_line": new_start_line,
+                    "to_end_line": new_end_line,
+                    "previous_contribution_type": region.contribution_type,
+                    "previous_provenance": region.provenance,
+                },
+            )
+        )
+
+
+def _record_delete_events(
+    state: _MappingState,
+    parent: PreviousRevision,
+    covered: Sequence[AttributionRegion],
+    *,
+    deleted_start_line: int,
+    deleted_end_line: int,
+) -> None:
+    for region in covered:
+        state.events.append(
+            HistoryEvent(
+                event_type="deleted",
+                detail={
+                    "previous_path": parent.relative_path,
+                    "start_line": deleted_start_line,
+                    "end_line": deleted_end_line,
+                    "region_start_line": region.start_line,
+                    "region_end_line": region.end_line,
+                    "contribution_type": region.contribution_type,
+                    "provenance": region.provenance,
+                },
+            )
+        )
+
+
 def _map_parent(
     state: _MappingState, parent: PreviousRevision, new_hashes: Sequence[str]
 ) -> None:
@@ -959,42 +1021,25 @@ def _map_parent(
             covered = _covered_regions(prev_index, i1, i2)
             for new_line in range(j1, j2):
                 state.replaced_from[new_line] = covered
-            for region in covered:
-                state.events.append(
-                    HistoryEvent(
-                        event_type="modified",
-                        detail={
-                            "previous_path": parent.relative_path,
-                            "from_start_line": region.start_line,
-                            "from_end_line": region.end_line,
-                            "to_start_line": j1 + 1,
-                            "to_end_line": j2,
-                            "previous_contribution_type": region.contribution_type,
-                            "previous_provenance": region.provenance,
-                        },
-                    )
-                )
+            _record_replace_events(
+                state,
+                parent,
+                covered,
+                new_start_line=j1 + 1,
+                new_end_line=j2,
+            )
         elif tag == "delete":
-            for region in _covered_regions(prev_index, i1, i2):
-                state.events.append(
-                    HistoryEvent(
-                        event_type="deleted",
-                        detail={
-                            "previous_path": parent.relative_path,
-                            "start_line": i1 + 1,
-                            "end_line": i2,
-                            "region_start_line": region.start_line,
-                            "region_end_line": region.end_line,
-                            "contribution_type": region.contribution_type,
-                            "provenance": region.provenance,
-                        },
-                    )
-                )
+            _record_delete_events(
+                state,
+                parent,
+                _covered_regions(prev_index, i1, i2),
+                deleted_start_line=i1 + 1,
+                deleted_end_line=i2,
+            )
 
 
 def _classify_unmapped(
     state: _MappingState,
-    new_hashes: Sequence[str],
     claims: Sequence[EvidenceClaim],
     *,
     human_edit_observed: bool,
@@ -1114,9 +1159,7 @@ def compute_revision_attribution(
     for parent in previous:
         if parent is not None:
             _map_parent(state, parent, new_hashes)
-    _classify_unmapped(
-        state, new_hashes, claims, human_edit_observed=human_edit_observed
-    )
+    _classify_unmapped(state, claims, human_edit_observed=human_edit_observed)
     regions = _group_regions(state, new_hashes)
     events = _history_events(state, regions, renamed_from)
     classification, file_provenance, coverage = summarize_regions(regions)

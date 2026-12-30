@@ -417,6 +417,7 @@ class DevelopmentPassport(Base):
 
 
 _DEVELOPMENT_SESSIONS_ID = "development_sessions.id"
+_CODE_FILE_REVISIONS_ID = "code_file_revisions.id"
 _ON_DELETE_SET_NULL = "SET NULL"
 
 
@@ -499,7 +500,7 @@ class CodeFileRevision(Base):
     evidence_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
     supersedes_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid,
-        ForeignKey("code_file_revisions.id", ondelete=_ON_DELETE_SET_NULL),
+        ForeignKey(_CODE_FILE_REVISIONS_ID, ondelete=_ON_DELETE_SET_NULL),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -546,7 +547,7 @@ class CodeAttribution(Base):
         Uuid, ForeignKey("users.id"), index=True
     )
     revision_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("code_file_revisions.id", ondelete="CASCADE"), index=True
+        Uuid, ForeignKey(_CODE_FILE_REVISIONS_ID, ondelete="CASCADE"), index=True
     )
     repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
     relative_path: Mapped[str] = mapped_column(String(1024), index=True)
@@ -599,7 +600,7 @@ class CodeAttributionEvent(Base):
         Uuid, ForeignKey("code_attributions.id", ondelete="CASCADE"), nullable=True
     )
     revision_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("code_file_revisions.id", ondelete="CASCADE"), index=True
+        Uuid, ForeignKey(_CODE_FILE_REVISIONS_ID, ondelete="CASCADE"), index=True
     )
     repository_identifier: Mapped[str] = mapped_column(String(255), index=True)
     relative_path: Mapped[str] = mapped_column(String(1024))

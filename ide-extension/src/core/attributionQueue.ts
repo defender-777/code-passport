@@ -113,7 +113,7 @@ function normalizeState(value: unknown): AttributionQueueState {
 }
 
 export class AttributionQueue {
-  private state: AttributionQueueState;
+  private readonly state: AttributionQueueState;
   private accountKey: string | null = null;
   private processing = false;
 

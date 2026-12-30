@@ -60,7 +60,7 @@ function sha256Hex(value: string): string {
  * Indentation is preserved because it is a real (human-originated) edit.
  */
 export function normalizeAttributionLine(line: string): string {
-  return line.replace(/\r$/, "").replace(/[ \t]+$/, "");
+  return line.trimEnd();
 }
 
 /** One SHA-256 digest per normalized line; a trailing newline adds no line. */
@@ -208,13 +208,15 @@ export function buildConfirmedLineScope(
   const lineScopesByPath: Record<string, LineScope[]> = {};
   for (const file of files) {
     const ranges = rangesByPath[file.path] ?? null;
-    const hashes = attributionLineHashes(file.content);
-    const scopes =
-      !ranges || ranges.length === 0
-        ? hashes.length > 0
-          ? [{ start_line: 1, end_line: hashes.length, line_hashes: hashes }]
-          : []
-        : buildLineScopes(file.content, ranges);
+    let scopes: LineScope[] = [];
+    if (ranges && ranges.length > 0) {
+      scopes = buildLineScopes(file.content, ranges);
+    } else {
+      const hashes = attributionLineHashes(file.content);
+      if (hashes.length > 0) {
+        scopes = [{ start_line: 1, end_line: hashes.length, line_hashes: hashes }];
+      }
+    }
     if (scopes.length > 0) {
       lineScopesByPath[file.path] = scopes;
     }

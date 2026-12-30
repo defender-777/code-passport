@@ -224,6 +224,52 @@ def _parent_revisions(
     return found, missing, notes
 
 
+def _lineage_by_label(
+    db: Session, owner_id: UUID, payload: AttributionRevisionCreate, paths: list[str]
+) -> tuple[list[CodeFileRevision], str, list[str]]:
+    found = [
+        row
+        for row in (
+            _find_revision_by_label(
+                db,
+                owner_id,
+                payload.repository_identifier,
+                path,
+                payload.previous_revision_label or "",
+            )
+            for path in paths
+        )
+        if row is not None
+    ]
+    if found:
+        return found, "complete", []
+    return [], "incomplete", ["previous_revision_label_not_found"]
+
+
+def _lineage_by_rename(
+    db: Session, owner_id: UUID, payload: AttributionRevisionCreate
+) -> tuple[list[CodeFileRevision], str, list[str]]:
+    if not payload.previous_relative_path:
+        return [], "none", []
+    row = _latest_revision_on_branch(
+        db,
+        owner_id,
+        payload.repository_identifier,
+        payload.previous_relative_path,
+        payload.git_branch,
+    )
+    if row is None:
+        row = _latest_revision(
+            db,
+            owner_id,
+            payload.repository_identifier,
+            payload.previous_relative_path,
+        )
+    if row is not None:
+        return [row], "complete", []
+    return [], "incomplete", ["rename_source_snapshot_missing"]
+
+
 def _resolve_lineage(
     db: Session, owner_id: UUID, payload: AttributionRevisionCreate
 ) -> tuple[list[CodeFileRevision], str, list[str]]:
@@ -245,23 +291,7 @@ def _resolve_lineage(
         paths.insert(0, payload.previous_relative_path)
 
     if payload.previous_revision_label:
-        found = [
-            row
-            for row in (
-                _find_revision_by_label(
-                    db,
-                    owner_id,
-                    payload.repository_identifier,
-                    path,
-                    payload.previous_revision_label,
-                )
-                for path in paths
-            )
-            if row is not None
-        ]
-        if found:
-            return found, "complete", []
-        return [], "incomplete", ["previous_revision_label_not_found"]
+        return _lineage_by_label(db, owner_id, payload, paths)
 
     if payload.parent_commit_sha or payload.parent_commit_shas:
         found, missing, notes = _parent_revisions(db, owner_id, payload, paths)
@@ -272,24 +302,8 @@ def _resolve_lineage(
     if payload.change_kind == "created":
         return [], "none", []
 
-    if payload.change_kind == "renamed" and payload.previous_relative_path:
-        row = _latest_revision_on_branch(
-            db,
-            owner_id,
-            payload.repository_identifier,
-            payload.previous_relative_path,
-            payload.git_branch,
-        )
-        if row is None:
-            row = _latest_revision(
-                db,
-                owner_id,
-                payload.repository_identifier,
-                payload.previous_relative_path,
-            )
-        if row is not None:
-            return [row], "complete", []
-        return [], "incomplete", ["rename_source_snapshot_missing"]
+    if payload.change_kind == "renamed":
+        return _lineage_by_rename(db, owner_id, payload)
 
     row = _latest_revision_on_branch(
         db,

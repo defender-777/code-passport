@@ -129,7 +129,7 @@ export default function AttributionPanel({
       {loading && <p className="px-6 py-8 text-sm text-slate-300">Loading attribution…</p>}
       {error && <div className="m-5 flex gap-3 rounded-xl border border-rose-300/25 bg-rose-300/[.05] p-4 text-sm text-rose-100" role="alert"><AlertCircle aria-hidden="true" className="h-5 w-5 shrink-0" />{error}</div>}
 
-      {!loading && !error && graph && graph.total_files === 0 && (
+      {!loading && !error && graph?.total_files === 0 && (
         <p className="px-6 py-8 text-sm text-slate-300">No attributed revisions recorded yet. Capture file activity from the Code Passport VS Code extension to build a contribution graph.</p>
       )}
 

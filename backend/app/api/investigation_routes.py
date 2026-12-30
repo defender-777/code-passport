@@ -27,7 +27,7 @@ DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-@router.post("", response_model=ApiResponse[InvestigationResult])
+@router.post("")
 def create_investigation(
     payload: InvestigationCreate, db: DbSession, user: CurrentUser
 ) -> ApiResponse[InvestigationResult]:

@@ -1012,10 +1012,13 @@ class InvestigationInputEcho(BaseModel):
     investigation_type: Literal["commit", "file", "bug_description", "regression"]
     commit_sha: str | None = None
     resolved_commit_sha: str | None = None
+    commit_resolution_kind: str | None = None
     base_commit: str | None = None
     resolved_base_commit: str | None = None
+    base_resolution_kind: str | None = None
     head_commit: str | None = None
     resolved_head_commit: str | None = None
+    head_resolution_kind: str | None = None
     file_path: str | None = None
     bug_description: str | None = None
     error_message: str | None = None
@@ -1061,6 +1064,13 @@ class RelevantCommit(BaseModel):
         "base_commit",
     ]
     certainty: Literal["confirmed", "probable", "unknown"]
+    evidence_status: Literal[
+        "independently_recorded",
+        "event_referenced",
+        "parent_reference",
+        "session_boundary_reference",
+        "unknown",
+    ] = "unknown"
     basis: str
     repository_identifiers: list[str] = Field(default_factory=list)
     git_branch: str | None = None
@@ -1071,6 +1081,8 @@ class RelevantCommit(BaseModel):
     stats: CommitStats | None = None
     is_merge: bool = False
     evidence_event_ids: list[str] = Field(default_factory=list)
+    parent_reference_child_shas: list[str] = Field(default_factory=list)
+    parent_reference_event_ids: list[str] = Field(default_factory=list)
     session_ids: list[str] = Field(default_factory=list)
 
 
@@ -1106,13 +1118,29 @@ class CorrelationBasisItem(BaseModel):
     basis: str
     description: str
     certainty: Literal["confirmed", "probable"]
+    establishes: Literal[
+        "commit_link",
+        "file_activity",
+        "keyword_activity",
+        "ancestry",
+    ] = "commit_link"
     commit_sha: str | None = None
     evidence_event_ids: list[str] = Field(default_factory=list)
 
 
 class SessionOrigin(BaseModel):
+    """Session origin assessment.
+
+    ``certainty`` describes the origin relationship only: "confirmed" requires
+    a direct recorded commit-to-session relationship; a session linked through
+    file activity alone stays a "probable" origin candidate. ``certainty``
+    never asserts that a session introduced a bug or specific code.
+    """
+
     session: DevelopmentSessionRead
     certainty: Literal["confirmed", "probable"]
+    file_activity_confirmed: bool = False
+    code_introduction_established: Literal[False] = False
     correlation_basis: list[CorrelationBasisItem] = Field(default_factory=list)
     related_commits: list[str] = Field(default_factory=list)
     evidence: list[SessionEvidenceRef] = Field(default_factory=list)
@@ -1216,6 +1244,7 @@ class ArtifactReviewRecord(BaseModel):
     authorship_type: str
     approval_status: str
     link_basis: list[str] = Field(default_factory=list)
+    linked_session_ids: list[str] = Field(default_factory=list)
     review_decisions: list[ReviewDecisionRecord] = Field(default_factory=list)
     reviewer_approval_status: Literal[
         "approved", "rejected", "pending", "not_required", "none"
@@ -1292,6 +1321,7 @@ class GraphEdge(BaseModel):
     relationship: str
     certainty: Literal["confirmed", "probable", "unknown"]
     basis: str
+    establishes: str | None = None
     evidence_event_ids: list[str] = Field(default_factory=list)
 
 

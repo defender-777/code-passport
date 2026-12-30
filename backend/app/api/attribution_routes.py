@@ -1,0 +1,741 @@
+"""Human–AI code attribution API.
+
+Attribution is evidence-backed and hash-only: the client sends a file digest
+and one SHA-256 digest per normalized line, never source content. Provenance
+is derived server-side — a client cannot submit ``verified``, and existing
+evidence can never be promoted beyond what supports it.
+
+Every endpoint is owner-scoped: a user only ever sees attribution for
+revisions they submitted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timezone
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.models import (
+    CodeAttribution,
+    CodeAttributionEvent,
+    CodeFileRevision,
+    DevelopmentPassport,
+    DevelopmentSession,
+    EvidenceEvent,
+    GenerationRecord,
+    User,
+)
+from app.schemas import (
+    ApiResponse,
+    AttributionCommitChange,
+    AttributionFileDetail,
+    AttributionFileList,
+    AttributionFileSummary,
+    AttributionGraph,
+    AttributionGraphBucket,
+    AttributionHistoryEventRead,
+    AttributionRegionRead,
+    AttributionRevisionCreate,
+    AttributionRevisionRead,
+    AttributionSummary,
+)
+from app.security import get_current_user
+from app.services import code_attribution as attribution_service
+from app.services.code_attribution import (
+    AttributionRegion,
+    AttributionResult,
+    EvidenceClaim,
+    PreviousRevision,
+    claims_from_evidence,
+    claims_from_generation_record,
+    compute_revision_attribution,
+    normalize_line_hashes,
+    summarize_regions,
+)
+
+router = APIRouter(prefix="/api/attribution", tags=["code-attribution"])
+DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+NOTED_LIMITATIONS = [
+    "Attribution covers only code that recorded evidence accounts for; all other lines stay unknown.",
+    "A Git commit records who committed code, not who or what wrote it; commits alone never establish authorship.",
+    "A model identifier is stored only when the supporting evidence carried one.",
+    "Verified attribution requires a server-recorded generation whose content hash equals the file's digest.",
+    "Line mapping uses a deterministic line-digest diff; after a major rewrite only exact preserved regions stay attributed.",
+]
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _evidence_event_dict(event: EvidenceEvent) -> dict:
+    return {
+        "event_id": event.event_id,
+        "session_id": str(event.session_id),
+        "event_type": event.event_type,
+        "relative_path": event.relative_path,
+        "previous_relative_path": event.previous_relative_path,
+        "content_sha256": event.content_sha256,
+        "git_branch": event.git_branch,
+        "commit_sha": event.commit_sha,
+        "parent_sha": event.parent_sha,
+        "details": event.details or {},
+        "occurred_at": _utc(event.occurred_at).isoformat(),
+        "evidence_source": event.evidence_source,
+    }
+
+
+def _region_from_row(row: CodeAttribution) -> AttributionRegion:
+    return AttributionRegion(
+        start_line=row.start_line,
+        end_line=row.end_line,
+        line_hashes=list(row.line_hashes or []),
+        contribution_type=row.contribution_type,
+        contributor_type=row.contributor_type,
+        provenance=row.provenance,
+        confidence=row.confidence,
+        basis=row.basis,
+        agent_identity=row.agent_identity,
+        model_identifier=row.model_identifier,
+        session_id=str(row.session_id) if row.session_id else None,
+        evidence_event_ids=list(row.evidence_event_ids or []),
+        # The row id is the lineage anchor for the next revision.
+        source_attribution_id=str(row.id),
+    )
+
+
+def _latest_revision(
+    db: Session, owner_id: UUID, repository_identifier: str, relative_path: str
+) -> CodeFileRevision | None:
+    return db.scalar(
+        select(CodeFileRevision)
+        .where(
+            CodeFileRevision.owner_id == owner_id,
+            CodeFileRevision.repository_identifier == repository_identifier,
+            CodeFileRevision.relative_path == relative_path,
+        )
+        .order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+        .limit(1)
+    )
+
+
+def _find_revision_by_label(
+    db: Session,
+    owner_id: UUID,
+    repository_identifier: str,
+    relative_path: str,
+    revision_label: str,
+) -> CodeFileRevision | None:
+    return db.scalar(
+        select(CodeFileRevision).where(
+            CodeFileRevision.owner_id == owner_id,
+            CodeFileRevision.repository_identifier == repository_identifier,
+            CodeFileRevision.relative_path == relative_path,
+            CodeFileRevision.revision_label == revision_label,
+        )
+    )
+
+
+def _resolve_previous_revisions(
+    db: Session, owner_id: UUID, payload: AttributionRevisionCreate
+) -> list[CodeFileRevision]:
+    """Find the revisions this one derives from.
+
+    * explicit ``previous_revision_label`` wins;
+    * otherwise each declared parent commit is looked up (merge commits have
+      two parents);
+    * otherwise a rename is followed to ``previous_relative_path``;
+    * otherwise the latest revision of the same file is used.
+    """
+    found: list[CodeFileRevision] = []
+    paths = [payload.relative_path]
+    if payload.previous_relative_path:
+        paths.insert(0, payload.previous_relative_path)
+    if payload.previous_revision_label:
+        for path in paths:
+            row = _find_revision_by_label(
+                db, owner_id, payload.repository_identifier, path, payload.previous_revision_label
+            )
+            if row is not None and all(row.id != f.id for f in found):
+                found.append(row)
+    parents = [sha for sha in ([payload.parent_commit_sha] + list(payload.parent_commit_shas)) if sha]
+    for sha in dict.fromkeys(parents):
+        for path in paths:
+            row = db.scalar(
+                select(CodeFileRevision)
+                .where(
+                    CodeFileRevision.owner_id == owner_id,
+                    CodeFileRevision.repository_identifier == payload.repository_identifier,
+                    CodeFileRevision.relative_path == path,
+                    CodeFileRevision.commit_sha == sha,
+                )
+                .order_by(CodeFileRevision.created_at.desc())
+                .limit(1)
+            )
+            if row is not None and all(row.id != f.id for f in found):
+                found.append(row)
+    if found:
+        return found
+    for path in paths:
+        row = _latest_revision(db, owner_id, payload.repository_identifier, path)
+        if row is not None:
+            return [row]
+    return []
+
+
+def _revision_regions(db: Session, revision_id: UUID) -> list[CodeAttribution]:
+    return list(
+        db.scalars(
+            select(CodeAttribution)
+            .where(CodeAttribution.revision_id == revision_id)
+            .order_by(CodeAttribution.start_line, CodeAttribution.end_line)
+        ).all()
+    )
+
+
+def _summary_from_rows(rows: list[CodeAttribution]) -> AttributionSummary:
+    regions = [_region_from_row(row) for row in rows]
+    classification, provenance, coverage = summarize_regions(regions)
+    lines: dict[str, int] = {name: 0 for name in attribution_service.CONTRIBUTION_TYPES}
+    for region in regions:
+        lines[region.contribution_type] = lines.get(region.contribution_type, 0) + (
+            region.end_line - region.start_line + 1
+        )
+    return AttributionSummary(
+        classification=classification,
+        provenance=provenance,
+        coverage=coverage,
+        contribution_lines=lines,
+        noted_limitations=list(NOTED_LIMITATIONS),
+    )
+
+
+def _region_read(row: CodeAttribution) -> AttributionRegionRead:
+    return AttributionRegionRead(
+        id=row.id,
+        start_line=row.start_line,
+        end_line=row.end_line,
+        contribution_type=row.contribution_type,
+        contributor_type=row.contributor_type,
+        provenance=row.provenance,
+        confidence=row.confidence,
+        basis=row.basis,
+        agent_identity=row.agent_identity,
+        model_identifier=row.model_identifier,
+        session_id=row.session_id,
+        evidence_event_ids=list(row.evidence_event_ids or []),
+        source_attribution_id=row.source_attribution_id,
+        commit_sha=row.commit_sha,
+        parent_commit_sha=row.parent_commit_sha,
+    )
+
+
+def _event_read(row: CodeAttributionEvent) -> AttributionHistoryEventRead:
+    return AttributionHistoryEventRead(
+        id=row.id,
+        event_type=row.event_type,
+        relative_path=row.relative_path,
+        attribution_id=row.attribution_id,
+        from_commit_sha=row.from_commit_sha,
+        to_commit_sha=row.to_commit_sha,
+        detail=row.detail,
+        occurred_at=_utc(row.occurred_at),
+    )
+
+
+def _file_summary(revision: CodeFileRevision, rows: list[CodeAttribution]) -> AttributionFileSummary:
+    return AttributionFileSummary(
+        repository_identifier=revision.repository_identifier,
+        relative_path=revision.relative_path,
+        revision_label=revision.revision_label,
+        commit_sha=revision.commit_sha,
+        parent_commit_sha=revision.parent_commit_sha,
+        file_digest=revision.file_digest,
+        line_count=len(revision.line_hashes or []),
+        summary=_summary_from_rows(rows),
+        updated_at=_utc(revision.created_at),
+    )
+
+
+def _revision_read(
+    revision: CodeFileRevision,
+    rows: list[CodeAttribution],
+    events: list[CodeAttributionEvent],
+    *,
+    uncertain_regions: int,
+) -> AttributionRevisionRead:
+    evidence_ids = sorted(
+        {event_id for row in rows for event_id in (row.evidence_event_ids or [])}
+    )
+    return AttributionRevisionRead(
+        revision_id=revision.id,
+        repository_identifier=revision.repository_identifier,
+        relative_path=revision.relative_path,
+        revision_label=revision.revision_label,
+        commit_sha=revision.commit_sha,
+        parent_commit_sha=revision.parent_commit_sha,
+        file_digest=revision.file_digest,
+        line_count=len(revision.line_hashes or []),
+        summary=_summary_from_rows(rows),
+        regions=[_region_read(row) for row in rows],
+        history_events=[_event_read(event) for event in events],
+        uncertain_regions=uncertain_regions,
+        evidence_event_ids_used=evidence_ids,
+    )
+
+
+def _default_revision_label(payload: AttributionRevisionCreate) -> str:
+    if payload.revision_label:
+        return payload.revision_label
+    if payload.commit_sha:
+        return payload.commit_sha
+    digest = hashlib.sha256(
+        f"{payload.file_digest}:{len(payload.line_hashes)}".encode("utf-8")
+    ).hexdigest()
+    return f"worktree:{digest[:12]}"
+
+
+@router.post(
+    "/revisions",
+    response_model=ApiResponse[AttributionRevisionRead],
+    status_code=status.HTTP_201_CREATED,
+)
+def capture_attribution_revision(
+    payload: AttributionRevisionCreate,
+    db: DbSession,
+    user: CurrentUser,
+) -> ApiResponse[AttributionRevisionRead]:
+    session: DevelopmentSession | None = None
+    if payload.session_id is not None:
+        session = db.scalar(
+            select(DevelopmentSession).where(
+                DevelopmentSession.id == payload.session_id,
+                DevelopmentSession.owner_id == user.id,
+            )
+        )
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Development session not found",
+            )
+        if session.repository_identifier != payload.repository_identifier:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Session repository does not match the revision repository",
+            )
+
+    try:
+        line_hashes = normalize_line_hashes(payload.line_hashes)
+    except attribution_service.AttributionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from None
+
+    revision_label = _default_revision_label(payload)
+    existing = _find_revision_by_label(
+        db, user.id, payload.repository_identifier, payload.relative_path, revision_label
+    )
+    if existing is not None:
+        if (
+            existing.file_digest == payload.file_digest
+            and list(existing.line_hashes or []) == line_hashes
+        ):
+            rows = _revision_regions(db, existing.id)
+            events = list(
+                db.scalars(
+                    select(CodeAttributionEvent)
+                    .where(CodeAttributionEvent.revision_id == existing.id)
+                    .order_by(CodeAttributionEvent.occurred_at)
+                ).all()
+            )
+            uncertain = sum(1 for event in events if event.event_type == "uncertain")
+            return ApiResponse(data=_revision_read(existing, rows, events, uncertain_regions=uncertain))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A different revision already exists for this file and revision label",
+        )
+
+    # 1. Claims come from recorded evidence only.
+    claims: list[EvidenceClaim] = []
+    if session is not None:
+        events = list(
+            db.scalars(
+                select(EvidenceEvent)
+                .where(EvidenceEvent.session_id == session.id)
+                .order_by(EvidenceEvent.occurred_at, EvidenceEvent.created_at)
+            ).all()
+        )
+        claims.extend(
+            claims_from_evidence(
+                [_evidence_event_dict(event) for event in events],
+                relative_path=payload.relative_path,
+                previous_relative_path=payload.previous_relative_path,
+                file_digest=payload.file_digest,
+            )
+        )
+    if payload.generation_record_id is not None:
+        record = db.scalar(
+            select(GenerationRecord).where(
+                GenerationRecord.id == payload.generation_record_id,
+                GenerationRecord.owner_id == user.id,
+            )
+        )
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Generation record not found",
+            )
+        claims.extend(
+            claims_from_generation_record(
+                {
+                    "content_hash": record.content_hash,
+                    "ai_model": record.ai_model,
+                    "requested_model": record.requested_model,
+                },
+                file_digest=payload.file_digest,
+            )
+        )
+
+    # 2. Map attribution from previous revisions deterministically.
+    previous_rows = _resolve_previous_revisions(db, user.id, payload)
+    previous: list[PreviousRevision] = []
+    for row in previous_rows:
+        regions = [_region_from_row(item) for item in _revision_regions(db, row.id)]
+        previous.append(
+            PreviousRevision(
+                revision_id=str(row.id),
+                line_hashes=list(row.line_hashes or []),
+                regions=regions,
+                relative_path=row.relative_path,
+            )
+        )
+    renamed_from: str | None = None
+    if payload.previous_relative_path and payload.previous_relative_path != payload.relative_path:
+        if previous_rows:
+            renamed_from = payload.previous_relative_path
+    result: AttributionResult = compute_revision_attribution(
+        new_line_hashes=line_hashes,
+        claims=claims,
+        previous=previous,
+        renamed_from=renamed_from,
+    )
+
+    # 3. Persist the revision, its regions and its change history.
+    revision = CodeFileRevision(
+        owner_id=user.id,
+        session_id=payload.session_id,
+        repository_identifier=payload.repository_identifier,
+        relative_path=payload.relative_path,
+        previous_relative_path=payload.previous_relative_path,
+        revision_label=revision_label,
+        commit_sha=payload.commit_sha,
+        parent_commit_sha=payload.parent_commit_sha
+        or (payload.parent_commit_shas[0] if payload.parent_commit_shas else None),
+        git_branch=payload.git_branch,
+        change_kind=payload.change_kind,
+        file_digest=payload.file_digest,
+        line_hashes=line_hashes,
+    )
+    db.add(revision)
+    db.flush()
+
+    from_commit = previous_rows[0].commit_sha if previous_rows else None
+    saved_rows: list[CodeAttribution] = []
+    for region in result.regions:
+        row = CodeAttribution(
+            owner_id=user.id,
+            revision_id=revision.id,
+            repository_identifier=payload.repository_identifier,
+            relative_path=payload.relative_path,
+            commit_sha=payload.commit_sha,
+            parent_commit_sha=revision.parent_commit_sha,
+            start_line=region.start_line,
+            end_line=region.end_line,
+            line_hashes=list(region.line_hashes),
+            region_hash=region.region_hash,
+            contribution_type=region.contribution_type,
+            contributor_type=region.contributor_type,
+            provenance=region.provenance,
+            confidence=region.confidence,
+            basis=region.basis,
+            agent_identity=region.agent_identity,
+            model_identifier=region.model_identifier,
+            session_id=UUID(region.session_id) if region.session_id else payload.session_id,
+            evidence_event_ids=list(region.evidence_event_ids),
+            source_attribution_id=UUID(region.source_attribution_id)
+            if region.source_attribution_id
+            else None,
+        )
+        db.add(row)
+        saved_rows.append(row)
+    db.flush()
+
+    saved_events: list[CodeAttributionEvent] = []
+    for event in result.events:
+        attribution_id = None
+        if event.region_index is not None and event.region_index < len(saved_rows):
+            attribution_id = saved_rows[event.region_index].id
+        elif event.event_type in {"modified", "renamed"} and event.detail:
+            to_start = event.detail.get("to_start_line")
+            if isinstance(to_start, int):
+                for row in saved_rows:
+                    if row.start_line <= to_start <= row.end_line:
+                        attribution_id = row.id
+                        break
+        record = CodeAttributionEvent(
+            owner_id=user.id,
+            attribution_id=attribution_id,
+            revision_id=revision.id,
+            repository_identifier=payload.repository_identifier,
+            relative_path=payload.relative_path,
+            event_type=event.event_type,
+            from_commit_sha=from_commit,
+            to_commit_sha=payload.commit_sha,
+            detail=event.detail,
+        )
+        db.add(record)
+        saved_events.append(record)
+    db.commit()
+    for row in saved_rows + [revision] + saved_events:
+        db.refresh(row)
+    return ApiResponse(
+        data=_revision_read(
+            revision, saved_rows, saved_events, uncertain_regions=result.uncertain_regions
+        )
+    )
+
+
+@router.get("/files", response_model=ApiResponse[AttributionFileList])
+def list_attribution_files(
+    db: DbSession,
+    user: CurrentUser,
+    repository_identifier: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> ApiResponse[AttributionFileList]:
+    query = select(CodeFileRevision).where(CodeFileRevision.owner_id == user.id)
+    if repository_identifier:
+        query = query.where(
+            CodeFileRevision.repository_identifier == repository_identifier
+        )
+    revisions = list(
+        db.scalars(
+            query.order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+        ).all()
+    )
+    latest: dict[tuple[str, str], CodeFileRevision] = {}
+    for revision in revisions:
+        key = (revision.repository_identifier, revision.relative_path)
+        latest.setdefault(key, revision)
+    ordered = sorted(latest.values(), key=lambda r: (r.repository_identifier, r.relative_path))
+    total = len(ordered)
+    page = ordered[offset : offset + limit]
+    items = [
+        _file_summary(revision, _revision_regions(db, revision.id)) for revision in page
+    ]
+    return ApiResponse(
+        data=AttributionFileList(items=items, total=total, limit=limit, offset=offset)
+    )
+
+
+@router.get("/file", response_model=ApiResponse[AttributionFileDetail])
+def get_attribution_file(
+    db: DbSession,
+    user: CurrentUser,
+    repository_identifier: str = Query(min_length=1, max_length=255),
+    relative_path: str = Query(min_length=1, max_length=1024),
+    revision_label: str | None = Query(default=None, max_length=100),
+) -> ApiResponse[AttributionFileDetail]:
+    revision = (
+        _find_revision_by_label(
+            db, user.id, repository_identifier, relative_path, revision_label
+        )
+        if revision_label
+        else _latest_revision(db, user.id, repository_identifier, relative_path)
+    )
+    if revision is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attribution file not found"
+        )
+    rows = _revision_regions(db, revision.id)
+    history = list(
+        db.scalars(
+            select(CodeAttributionEvent)
+            .where(
+                CodeAttributionEvent.owner_id == user.id,
+                CodeAttributionEvent.repository_identifier == repository_identifier,
+                CodeAttributionEvent.relative_path == relative_path,
+            )
+            .order_by(CodeAttributionEvent.occurred_at.desc())
+            .limit(200)
+        ).all()
+    )
+    revisions = list(
+        db.scalars(
+            select(CodeFileRevision)
+            .where(
+                CodeFileRevision.owner_id == user.id,
+                CodeFileRevision.repository_identifier == repository_identifier,
+                CodeFileRevision.relative_path == relative_path,
+            )
+            .order_by(CodeFileRevision.created_at.desc())
+            .limit(50)
+        ).all()
+    )
+    return ApiResponse(
+        data=AttributionFileDetail(
+            file=_file_summary(revision, rows),
+            regions=[_region_read(row) for row in rows],
+            history=[_event_read(event) for event in history],
+            revisions=[
+                {
+                    "revision_id": str(item.id),
+                    "revision_label": item.revision_label,
+                    "commit_sha": item.commit_sha,
+                    "parent_commit_sha": item.parent_commit_sha,
+                    "file_digest": item.file_digest,
+                    "line_count": len(item.line_hashes or []),
+                    "change_kind": item.change_kind,
+                    "created_at": _utc(item.created_at).isoformat(),
+                }
+                for item in revisions
+            ],
+        )
+    )
+
+
+@router.get("/graph", response_model=ApiResponse[AttributionGraph])
+def get_attribution_graph(
+    db: DbSession,
+    user: CurrentUser,
+    repository_identifier: str | None = Query(default=None, max_length=255),
+    session_id: UUID | None = Query(default=None),
+    passport_id: str | None = Query(default=None, max_length=48),
+) -> ApiResponse[AttributionGraph]:
+    session_filter: set[str] = set()
+    if session_id is not None:
+        session = db.scalar(
+            select(DevelopmentSession).where(
+                DevelopmentSession.id == session_id,
+                DevelopmentSession.owner_id == user.id,
+            )
+        )
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Development session not found"
+            )
+        session_filter.add(str(session.id))
+    if passport_id is not None:
+        passport = db.scalar(
+            select(DevelopmentPassport).where(
+                DevelopmentPassport.passport_id == passport_id,
+                DevelopmentPassport.owner_id == user.id,
+            )
+        )
+        if passport is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Development passport not found"
+            )
+        session_filter.update(passport.session_ids or [])
+        repository_identifier = repository_identifier or passport.repository_identifier
+
+    query = select(CodeFileRevision).where(CodeFileRevision.owner_id == user.id)
+    if repository_identifier:
+        query = query.where(
+            CodeFileRevision.repository_identifier == repository_identifier
+        )
+    revisions = list(
+        db.scalars(
+            query.order_by(CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc())
+        ).all()
+    )
+    latest: dict[tuple[str, str], CodeFileRevision] = {}
+    for revision in revisions:
+        if session_filter and str(revision.session_id) not in session_filter:
+            # A file only counts when one of its revisions belongs to the
+            # requested sessions; otherwise it is unrelated work.
+            continue
+        key = (revision.repository_identifier, revision.relative_path)
+        latest.setdefault(key, revision)
+
+    files: list[AttributionFileSummary] = []
+    buckets: dict[str, dict[str, int]] = {
+        name: {"lines": 0, "regions": 0} for name in attribution_service.CONTRIBUTION_TYPES
+    }
+    provenance_counts: dict[str, int] = {}
+    classifications: dict[str, int] = {}
+    total_lines = attributed_lines = unknown_lines = 0
+    for revision in sorted(
+        latest.values(), key=lambda r: (r.repository_identifier, r.relative_path)
+    ):
+        rows = _revision_regions(db, revision.id)
+        summary = _file_summary(revision, rows)
+        files.append(summary)
+        classifications[summary.summary.classification] = (
+            classifications.get(summary.summary.classification, 0) + 1
+        )
+        total_lines += summary.summary.coverage["total_lines"]
+        attributed_lines += summary.summary.coverage["attributed_lines"]
+        unknown_lines += summary.summary.coverage["unknown_lines"]
+        for row in rows:
+            bucket = buckets.setdefault(row.contribution_type, {"lines": 0, "regions": 0})
+            bucket["lines"] += row.end_line - row.start_line + 1
+            bucket["regions"] += 1
+            provenance_counts[row.provenance] = provenance_counts.get(row.provenance, 0) + 1
+
+    change_query = select(CodeAttributionEvent).where(CodeAttributionEvent.owner_id == user.id)
+    if repository_identifier:
+        change_query = change_query.where(
+            CodeAttributionEvent.repository_identifier == repository_identifier
+        )
+    changes = list(
+        db.scalars(
+            change_query.order_by(CodeAttributionEvent.occurred_at.desc()).limit(100)
+        ).all()
+    )
+    commit_changes = [
+        AttributionCommitChange(
+            commit_sha=event.to_commit_sha,
+            relative_path=event.relative_path,
+            event_type=event.event_type,
+            detail=event.detail,
+            occurred_at=_utc(event.occurred_at),
+        )
+        for event in changes
+        if event.event_type
+        in {"preserved", "modified", "deleted", "uncertain", "conflict", "renamed", "created"}
+    ]
+    return ApiResponse(
+        data=AttributionGraph(
+            repository_identifier=repository_identifier,
+            session_id=session_id,
+            total_files=len(files),
+            total_lines=total_lines,
+            attributed_lines=attributed_lines,
+            unknown_lines=unknown_lines,
+            buckets=[
+                AttributionGraphBucket(
+                    contribution_type=name,
+                    lines=values["lines"],
+                    regions=values["regions"],
+                )
+                for name, values in buckets.items()
+            ],
+            file_classifications=classifications,
+            files=files[:200],
+            commit_changes=commit_changes,
+            provenance_counts=provenance_counts,
+            noted_limitations=list(NOTED_LIMITATIONS),
+        )
+    )

@@ -1922,7 +1922,8 @@ def test_regression_missing_parent_evidence_is_reported_as_incomplete(client):
     # The partial range is returned explicitly, with the missing parent kept as
     # a parent reference rather than an independently recorded commit.
     shas = _regression_commit_shas(result)
-    assert MA1 in shas and MH in shas
+    assert MA1 in shas
+    assert MH in shas
     assert missing_parent in shas
     commits = {
         item["commit_sha"]: item for item in result["overview"]["relevant_commits"]

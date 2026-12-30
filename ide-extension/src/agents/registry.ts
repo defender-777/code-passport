@@ -107,6 +107,34 @@ export class AgentEventNormalizer {
         notes: input.notes ?? null,
       },
     };
+    if (input.lineHashesByPath && Object.keys(input.lineHashesByPath).length > 0) {
+      for (const [path, hashes] of Object.entries(input.lineHashesByPath)) {
+        for (const hash of hashes) {
+          if (!/^[a-f0-9]{64}$/.test(hash)) {
+            throw new Error("line hash must be a sha-256 hex digest");
+          }
+        }
+        if (!affectedPaths.includes(path.replace(/\\/g, "/"))) {
+          throw new Error(
+            "lineHashesByPath keys must be among the confirmed affected paths",
+          );
+        }
+      }
+      (event.details as Record<string, unknown>).line_hashes_by_path =
+        Object.fromEntries(
+          Object.entries(input.lineHashesByPath).map(([path, hashes]) => [
+            path.replace(/\\/g, "/"),
+            [...hashes],
+          ]),
+        );
+    }
+    if (input.affectedContentSha256) {
+      if (!/^[a-f0-9]{64}$/.test(input.affectedContentSha256)) {
+        throw new Error("affectedContentSha256 must be a sha-256 hex digest");
+      }
+      (event.details as Record<string, unknown>).affected_content_sha256 =
+        input.affectedContentSha256;
+    }
     if (repo.branch) {
       event.git_branch = repo.branch;
     }

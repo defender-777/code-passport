@@ -427,3 +427,115 @@ export async function createDevelopmentPassport(input: { title: string; session_
 export async function submitDevelopmentPassport(passportId: string): Promise<DevelopmentPassport> {
   return request(`/api/development-passports/${encodeURIComponent(passportId)}/submit`, { method: "POST" });
 }
+
+export interface AttributionSummary {
+  classification: string;
+  provenance: string;
+  coverage: { total_lines: number; attributed_lines: number; unknown_lines: number };
+  contribution_lines: Record<string, number>;
+  noted_limitations: string[];
+}
+
+export interface AttributionRegion {
+  id: string;
+  start_line: number;
+  end_line: number;
+  contribution_type: string;
+  contributor_type: string;
+  provenance: string;
+  confidence: number;
+  basis: string;
+  agent_identity: string | null;
+  model_identifier: string | null;
+  session_id: string | null;
+  evidence_event_ids: string[];
+  source_attribution_id: string | null;
+  commit_sha: string | null;
+  parent_commit_sha: string | null;
+}
+
+export interface AttributionHistoryEvent {
+  id: string;
+  event_type: string;
+  relative_path: string;
+  attribution_id: string | null;
+  from_commit_sha: string | null;
+  to_commit_sha: string | null;
+  detail: Record<string, unknown> | null;
+  occurred_at: string;
+}
+
+export interface AttributionFileSummary {
+  repository_identifier: string;
+  relative_path: string;
+  revision_label: string;
+  commit_sha: string | null;
+  parent_commit_sha: string | null;
+  file_digest: string;
+  line_count: number;
+  summary: AttributionSummary;
+  updated_at: string;
+}
+
+export interface AttributionGraphBucket {
+  contribution_type: string;
+  lines: number;
+  regions: number;
+}
+
+export interface AttributionCommitChange {
+  commit_sha: string | null;
+  relative_path: string;
+  event_type: string;
+  detail: Record<string, unknown> | null;
+  occurred_at: string;
+}
+
+export interface AttributionGraph {
+  repository_identifier: string | null;
+  session_id: string | null;
+  total_files: number;
+  total_lines: number;
+  attributed_lines: number;
+  unknown_lines: number;
+  buckets: AttributionGraphBucket[];
+  file_classifications: Record<string, number>;
+  files: AttributionFileSummary[];
+  commit_changes: AttributionCommitChange[];
+  provenance_counts: Record<string, number>;
+  noted_limitations: string[];
+}
+
+export interface AttributionFileDetail {
+  file: AttributionFileSummary;
+  regions: AttributionRegion[];
+  history: AttributionHistoryEvent[];
+  revisions: Array<{
+    revision_id: string;
+    revision_label: string;
+    commit_sha: string | null;
+    parent_commit_sha: string | null;
+    file_digest: string;
+    line_count: number;
+    change_kind: string | null;
+    created_at: string;
+  }>;
+}
+
+export async function getAttributionGraph(params: { repository_identifier?: string; session_id?: string; passport_id?: string } = {}): Promise<AttributionGraph> {
+  const query = new URLSearchParams();
+  if (params.repository_identifier) query.set("repository_identifier", params.repository_identifier);
+  if (params.session_id) query.set("session_id", params.session_id);
+  if (params.passport_id) query.set("passport_id", params.passport_id);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return request(`/api/attribution/graph${suffix}`);
+}
+
+export async function getAttributionFile(input: { repository_identifier: string; relative_path: string; revision_label?: string }): Promise<AttributionFileDetail> {
+  const query = new URLSearchParams({
+    repository_identifier: input.repository_identifier,
+    relative_path: input.relative_path,
+  });
+  if (input.revision_label) query.set("revision_label", input.revision_label);
+  return request(`/api/attribution/file?${query.toString()}`);
+}

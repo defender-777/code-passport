@@ -1,0 +1,911 @@
+"""AI Change Verification Scorecard: evidence rules, scoring and API tests.
+
+Covers complete and partial evidence, attribution provenance tiers, test
+relevance, review and owner-attestation separation, integrity results consumed
+from the existing verification pipeline, insufficient evidence, determinism,
+recalculation after evidence changes, authorization and historical consistency.
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import select
+
+from app.models import Attestation, CodeArtifact, User, VerificationScorecard
+from app.services.provenance import Ed25519RekorProvenanceService
+from app.services.scorecard import evaluate_scorecard
+from app.services.scorecard_evidence import build_snapshot, snapshot_digest
+
+PASSWORD = "correct-horse-battery-staple"
+SOURCE = "def greet():\n    return 'hello'\n"
+COMMIT = "a" * 40
+PARENT = "b" * 40
+OTHER_COMMIT = "c" * 40
+
+
+def auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def create_account(client, email="owner@example.com", username="owner", role="user"):
+    response = client.post(
+        "/api/auth/register",
+        json={"email": email, "username": username, "password": PASSWORD},
+    )
+    assert response.status_code == 201, response.text
+    if role != "user":
+        with client.app.state.test_session() as db:
+            user = db.scalar(select(User).where(User.email == email))
+            user.role = role
+            db.commit()
+    login = client.post("/api/auth/login", json={"email": email, "password": PASSWORD})
+    assert login.status_code == 200, login.text
+    return login.json()["data"]["access_token"]
+
+
+def install_fake_generation(client, *, model="particle-ai/particle-1"):
+    from app.services.generation import GeneratedCode
+
+    class FakeGenerationService:
+        async def generate(self, request):
+            return GeneratedCode(
+                source_code=SOURCE,
+                language=request.language,
+                ai_model=model,
+                prompt_hash="ignored",
+                content_hash="ignored",
+                requested_model="openrouter/free",
+                provider="particle-ai",
+                provider_response_id="gen-abc123",
+                temperature=0.2,
+                usage={"total_tokens": 42},
+                finish_reason="stop",
+                generation_timestamp="2026-12-27T10:00:00Z",
+            )
+
+    client.app.state.generation_service = FakeGenerationService()
+
+
+def install_real_signer(client, monkeypatch):
+    from crypto.keys import generate_keypair
+
+    pair = generate_keypair()
+    monkeypatch.setenv("PASSPORT_PRIVATE_KEY", pair["private_key_pem"])
+    monkeypatch.setenv("PASSPORT_PUBLIC_KEY", pair["public_key_pem"])
+    client.app.state.provenance_service = Ed25519RekorProvenanceService(
+        rekor_enabled=False
+    )
+    return pair
+
+
+def create_generated_artifact(client, token, *, with_generation=True):
+    generation_id = None
+    if with_generation:
+        install_fake_generation(client)
+        generated = client.post(
+            "/api/generate",
+            headers=auth(token),
+            json={"prompt": "write a greeting function", "language": "python"},
+        )
+        assert generated.status_code == 200, generated.text
+        generation_id = generated.json()["data"]["generation_id"]
+    payload = {"source_code": SOURCE, "language": "python"}
+    if generation_id:
+        payload["generation_id"] = generation_id
+    created = client.post("/api/artifacts", headers=auth(token), json=payload)
+    assert created.status_code == 201, created.text
+    return created.json()["data"]
+
+
+def create_session(client, token, repo="repo-a"):
+    response = client.post(
+        "/api/development-sessions",
+        headers=auth(token),
+        json={
+            "repository_identifier": repo,
+            "git_branch": "main",
+            "started_at": "2026-12-29T09:00:00Z",
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+def file_event(event_id, path, artifact_id=None, occurred_at="2026-12-29T10:00:00Z"):
+    payload = {
+        "event_id": event_id,
+        "event_type": "file_modified",
+        "relative_path": path,
+        "content_sha256": "d" * 64,
+        "git_branch": "main",
+        "occurred_at": occurred_at,
+    }
+    if artifact_id:
+        payload["artifact_id"] = artifact_id
+    return payload
+
+
+def commit_event(
+    event_id="evt-commit-0001",
+    paths=("src/app.py", "src/util.py"),
+    occurred_at="2026-12-29T10:05:00Z",
+):
+    return {
+        "event_id": event_id,
+        "event_type": "commit_created",
+        "relative_path": ".",
+        "commit_sha": COMMIT,
+        "parent_sha": PARENT,
+        "git_branch": "main",
+        "occurred_at": occurred_at,
+        "details": {
+            "changed_paths": [
+                {"path": path, "change_type": "modified"} for path in paths
+            ],
+            "stats": {"files_changed": len(paths), "insertions": 10, "deletions": 1},
+        },
+    }
+
+
+def run_event(
+    event_id="evt-test-0001",
+    commit=COMMIT,
+    success=True,
+    exit_status=0,
+    started_at="2026-12-29T10:06:00Z",
+    completed_at="2026-12-29T10:07:00Z",
+):
+    return {
+        "event_id": event_id,
+        "event_type": "test_run",
+        "relative_path": ".",
+        "commit_sha": commit,
+        "git_branch": "main",
+        "occurred_at": completed_at,
+        "details": {
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "exit_status": exit_status,
+            "success": success,
+            "source": "manual-command",
+        },
+    }
+
+
+def agent_event(
+    event_id="evt-agent-0001",
+    classification="DIRECT_AGENT_EVENT",
+    model_id="particle-ai/particle-1",
+    paths=("src/app.py",),
+):
+    details = {
+        "agent_name": "github-copilot",
+        "event_kind": "file-edit",
+        "affected_paths": list(paths),
+        "classification": classification,
+        "started_at": "2026-12-29T10:01:00Z",
+        "completed_at": "2026-12-29T10:02:00Z",
+    }
+    if model_id:
+        details["model_id"] = model_id
+    return {
+        "event_id": event_id,
+        "event_type": "agent_activity",
+        "relative_path": "src/app.py",
+        "git_branch": "main",
+        "occurred_at": "2026-12-29T10:02:00Z",
+        "evidence_source": "agent-adapter.github-copilot",
+        "details": details,
+    }
+
+
+def submit_events(client, token, session_id, events):
+    response = client.post(
+        f"/api/development-sessions/{session_id}/evidence",
+        headers=auth(token),
+        json={"events": events},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+def approve(client, reviewer_token, artifact_id):
+    response = client.post(
+        f"/api/artifacts/{artifact_id}/approve",
+        headers=auth(reviewer_token),
+        json={"reason": "Reviewed source, evidence and test results"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def attest(client, owner_token, artifact_id):
+    response = client.post(
+        f"/api/artifacts/{artifact_id}/attest", headers=auth(owner_token)
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+def generate_scorecard(client, token, artifact_id):
+    response = client.post(
+        f"/api/artifacts/{artifact_id}/scorecard", headers=auth(token)
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+def dimension(scorecard, key):
+    return next(
+        item for item in scorecard["result"]["dimensions"] if item["key"] == key
+    )
+
+
+def criterion(dimension_payload, key):
+    return next(item for item in dimension_payload["criteria"] if item["key"] == key)
+
+
+def warning_codes(scorecard):
+    return {item["code"] for item in scorecard["result"]["warnings"]}
+
+
+def action_codes(scorecard):
+    return {item["code"] for item in scorecard["result"]["recommended_actions"]}
+
+
+def build_complete_contribution(client, monkeypatch, *, with_session=True):
+    """Artifact with generation provenance, session evidence, review and attestation."""
+
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    install_real_signer(client, monkeypatch)
+    artifact = create_generated_artifact(client, owner_token)
+    session_id = None
+    if with_session:
+        session = create_session(client, owner_token)
+        session_id = session["id"]
+        submit_events(
+            client,
+            owner_token,
+            session_id,
+            [
+                file_event("evt-file-0001", "src/app.py", artifact["id"]),
+                file_event(
+                    "evt-file-0002",
+                    "src/util.py",
+                    artifact["id"],
+                    "2026-12-29T10:01:00Z",
+                ),
+                commit_event(),
+                run_event(),
+                agent_event(),
+            ],
+        )
+    approve(client, reviewer_token, artifact["id"])
+    attest(client, owner_token, artifact["id"])
+    return owner_token, reviewer_token, artifact, session_id
+
+
+# --- 1. complete evidence ---------------------------------------------------
+
+
+def test_complete_evidence_scores_all_dimensions(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    result = scorecard["result"]
+
+    assert result["overall"]["insufficient_evidence"] is False
+    assert result["overall"]["classification"] == "verified"
+    assert result["overall"]["score"] >= 85
+    assert dimension(scorecard, "origin_traceability")["score"] == 20
+    assert dimension(scorecard, "attribution_quality")["score"] == 15
+    assert dimension(scorecard, "review_quality")["score"] == 15
+    assert dimension(scorecard, "owner_attestation")["score"] == 10
+    tests = dimension(scorecard, "test_verification")
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert criterion(tests, "failures_resolved")["score"] == 4
+    integrity = dimension(scorecard, "integrity_provenance")
+    assert criterion(integrity, "content_hash_integrity")["score"] == 3
+    assert criterion(integrity, "dsse_signature_verified")["score"] == 5
+    assert criterion(integrity, "intoto_statement_valid")["score"] == 3
+    # Rekor is disabled in tests: transparency evidence must not earn full marks.
+    assert criterion(integrity, "transparency_evidence")["score"] == 0
+    assert result["attribution"]["verified"] is False
+    assert result["attribution"]["claim"] == "ai_generated"
+
+
+# --- 2. missing development session ----------------------------------------
+
+
+def test_missing_development_session_is_explained(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(
+        client, monkeypatch, with_session=False
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    origin = dimension(scorecard, "origin_traceability")
+
+    assert origin["score"] < origin["max_score"]
+    assert criterion(origin, "session_linked")["score"] == 0
+    assert criterion(origin, "session_linked")["status"] == "missing"
+    assert "missing_development_session" in warning_codes(scorecard)
+    assert "link_development_session" in action_codes(scorecard)
+    assert criterion(origin, "session_linked")["missing_requirements"]
+
+
+# --- 3. missing model metadata ---------------------------------------------
+
+
+def test_missing_model_metadata_stays_unknown(client, monkeypatch):
+    owner_token = create_account(client)
+    install_fake_generation(client, model=None)
+    generated = client.post(
+        "/api/generate",
+        headers=auth(owner_token),
+        json={"prompt": "write a greeting function", "language": "python"},
+    )
+    assert generated.status_code == 200
+    created = client.post(
+        "/api/artifacts",
+        headers=auth(owner_token),
+        json={
+            "source_code": SOURCE,
+            "language": "python",
+            "generation_id": generated.json()["data"]["generation_id"],
+        },
+    )
+    artifact = created.json()["data"]
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(model_id=None),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = dimension(scorecard, "attribution_quality")
+
+    assert criterion(attribution, "model_metadata_completeness")["score"] == 0
+    assert criterion(attribution, "model_metadata_completeness")["status"] == "unknown"
+    assert "unknown_ai_model" in warning_codes(scorecard)
+    assert "record_model_metadata" in action_codes(scorecard)
+
+
+# --- 4. unknown attribution -------------------------------------------------
+
+
+def test_unknown_attribution_is_not_invented(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = dimension(scorecard, "attribution_quality")
+
+    assert scorecard["result"]["attribution"]["claim"] == "unknown"
+    assert scorecard["result"]["attribution"]["verified"] is False
+    assert criterion(attribution, "attribution_evidence_present")["score"] == 0
+    assert criterion(attribution, "attribution_provenance_strength")["score"] == 0
+    assert "incomplete_attribution" in warning_codes(scorecard)
+
+
+# --- 5. user-confirmed versus verified attribution --------------------------
+
+
+def test_user_confirmed_attribution_is_not_promoted(client, monkeypatch):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            agent_event(classification="USER_CONFIRMED_AGENT_ACTIVITY"),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = dimension(scorecard, "attribution_quality")
+    provenance = criterion(attribution, "attribution_provenance_strength")
+
+    assert provenance["score"] == 2
+    assert provenance["reason"].startswith("Attribution rests on user-confirmed")
+    assert scorecard["result"]["attribution"]["verified"] is False
+    assert "unverified_attribution" in warning_codes(scorecard)
+
+    # A server-recorded generation record is a stronger provenance tier.
+    verified_owner = create_account(client, "second@example.com", "second")
+    install_fake_generation(client)
+    generated = client.post(
+        "/api/generate",
+        headers=auth(verified_owner),
+        json={"prompt": "write a greeting function", "language": "python"},
+    )
+    bound = client.post(
+        "/api/artifacts",
+        headers=auth(verified_owner),
+        json={
+            "source_code": SOURCE,
+            "language": "python",
+            "generation_id": generated.json()["data"]["generation_id"],
+        },
+    )
+    bound_scorecard = generate_scorecard(
+        client, verified_owner, bound.json()["data"]["id"]
+    )
+    bound_provenance = criterion(
+        dimension(bound_scorecard, "attribution_quality"),
+        "attribution_provenance_strength",
+    )
+    assert bound_provenance["score"] == 5
+    assert bound_scorecard["result"]["attribution"]["basis"] == (
+        "server_recorded_generation"
+    )
+
+
+# --- 6/7/8. test evidence ---------------------------------------------------
+
+
+def test_passing_relevant_tests_are_credited(client, monkeypatch):
+    owner_token, _, artifact, session_id = build_complete_contribution(
+        client, monkeypatch
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert "failed_tests" not in warning_codes(scorecard)
+    assert scorecard["result"]["test_summary"]["relevant_runs"] == 1
+
+
+def test_failed_relevant_tests_are_reported(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(success=False, exit_status=1),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert criterion(tests, "failures_resolved")["score"] == 0
+    assert "failed_tests" in warning_codes(scorecard)
+    assert "resolve_failed_tests" in action_codes(scorecard)
+
+
+def test_unrelated_passing_tests_are_not_credited(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(commit=OTHER_COMMIT),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert "missing_tests" in warning_codes(scorecard)
+    assert "unrelated_tests_not_credited" in warning_codes(scorecard)
+    assert scorecard["result"]["test_summary"]["unrelated_runs"] == 1
+    assert "run_relevant_tests" in action_codes(scorecard)
+
+
+def test_missing_test_evidence_is_explained(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert tests["score"] == 0
+    assert "missing_tests" in warning_codes(scorecard)
+    assert "run_relevant_tests" in action_codes(scorecard)
+
+
+# --- 9/10. reviewer approval ------------------------------------------------
+
+
+def test_reviewer_approval_present(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    review = dimension(scorecard, "review_quality")
+
+    assert criterion(review, "approval_recorded")["score"] == 6
+    assert criterion(review, "reviewer_identity_authorized")["score"] == 5
+    assert criterion(review, "workflow_consistency")["score"] == 2
+    assert "missing_reviewer_approval" not in warning_codes(scorecard)
+
+
+def test_missing_reviewer_approval_is_not_inferred(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    review = dimension(scorecard, "review_quality")
+
+    assert criterion(review, "approval_recorded")["score"] == 0
+    assert "missing_reviewer_approval" in warning_codes(scorecard)
+    assert "complete_review" in action_codes(scorecard)
+    # Reviewer approval must never imply owner attestation.
+    assert (
+        criterion(dimension(scorecard, "owner_attestation"), "attestation_present")[
+            "score"
+        ]
+        == 0
+    )
+
+
+# --- 11/12. owner attestation ----------------------------------------------
+
+
+def test_owner_attestation_present_and_lifecycle_valid(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attestation = dimension(scorecard, "owner_attestation")
+
+    assert criterion(attestation, "attestation_present")["score"] == 4
+    assert criterion(attestation, "owner_issued_under_lifecycle")["score"] == 4
+    assert criterion(attestation, "attestation_statement_approval")["score"] == 2
+    assert "missing_owner_attestation" not in warning_codes(scorecard)
+
+
+def test_missing_owner_attestation_is_explained(client):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    artifact = create_generated_artifact(client, owner_token)
+    approve(client, reviewer_token, artifact["id"])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attestation = dimension(scorecard, "owner_attestation")
+
+    assert attestation["score"] == 0
+    assert "missing_owner_attestation" in warning_codes(scorecard)
+    assert "obtain_owner_attestation" in action_codes(scorecard)
+    # Approval exists, attestation does not: the separation is preserved.
+    assert (
+        criterion(dimension(scorecard, "review_quality"), "approval_recorded")["score"]
+        == 6
+    )
+
+
+# --- 13/14. integrity -------------------------------------------------------
+
+
+def test_valid_signature_and_integrity_evidence(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    integrity = dimension(scorecard, "integrity_provenance")
+
+    assert criterion(integrity, "dsse_signature_verified")["status"] == "satisfied"
+    assert criterion(integrity, "intoto_statement_valid")["status"] == "satisfied"
+    assert "integrity_evidence_invalid" not in warning_codes(scorecard)
+    # A verified signature never implies correctness: limitations stay explicit.
+    assert any(
+        "not that the code is correct" in item
+        for item in scorecard["result"]["limitations"]
+    )
+
+
+def test_invalid_signature_is_reported(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    with client.app.state.test_session() as db:
+        row = db.scalar(
+            select(Attestation).where(Attestation.artifact_id == UUID(artifact["id"]))
+        )
+        envelope = dict(row.dsse_envelope)
+        envelope["signatures"] = [{"keyid": "tampered", "sig": "AAAA"}]
+        row.dsse_envelope = envelope
+        db.commit()
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    integrity = dimension(scorecard, "integrity_provenance")
+
+    assert criterion(integrity, "dsse_signature_verified")["score"] == 0
+    assert criterion(integrity, "dsse_signature_verified")["status"] == "partial"
+    assert "integrity_evidence_invalid" in warning_codes(scorecard)
+    assert "resolve_invalid_verification" in action_codes(scorecard)
+
+
+def test_unavailable_verification_key_earns_nothing(client):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+
+    class StubProvenanceService:
+        async def create_attestation(self, artifact, git_evidence=None):
+            from app.services.provenance import AttestationResult
+
+            return AttestationResult(
+                predicate_type="https://in-toto.io/Statement/v1",
+                statement={
+                    "_type": "https://in-toto.io/Statement/v1",
+                    "subject": [
+                        {
+                            "name": artifact.passport_id,
+                            "digest": {"sha256": artifact.content_hash},
+                        }
+                    ],
+                    "predicateType": "https://code-passport.dev/predicate/v1",
+                    "predicate": {
+                        "approval": {
+                            "required": True,
+                            "approved": True,
+                            "status": "APPROVED",
+                        }
+                    },
+                },
+                dsse_envelope={
+                    "payloadType": "application/vnd.in-toto+json",
+                    "signatures": [],
+                },
+                signature="stub",
+                rekor_log_index=None,
+            )
+
+    client.app.state.provenance_service = StubProvenanceService()
+    artifact = create_generated_artifact(client, owner_token)
+    approve(client, reviewer_token, artifact["id"])
+    attest(client, owner_token, artifact["id"])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    integrity = dimension(scorecard, "integrity_provenance")
+
+    assert criterion(integrity, "dsse_signature_verified")["score"] == 0
+    assert criterion(integrity, "dsse_signature_verified")["status"] == "unknown"
+    assert "integrity_evidence_unavailable" in warning_codes(scorecard)
+
+
+# --- 15. insufficient evidence ---------------------------------------------
+
+
+def test_insufficient_evidence_is_not_forced_to_a_score(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    overall = scorecard["result"]["overall"]
+
+    assert overall["insufficient_evidence"] is True
+    assert overall["score"] is None
+    assert overall["classification"] == "insufficient_evidence"
+    assert overall["insufficient_reasons"]
+    assert scorecard["overall_score"] is None
+    assert "insufficient_evidence" in warning_codes(scorecard)
+    # Dimension detail is still returned for transparency.
+    assert len(scorecard["result"]["dimensions"]) == 6
+
+
+# --- 16. determinism --------------------------------------------------------
+
+
+def test_identical_snapshot_produces_identical_scores(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    first = generate_scorecard(client, owner_token, artifact["id"])
+    second = generate_scorecard(client, owner_token, artifact["id"])
+
+    assert first["id"] == second["id"]
+    assert second["reused"] is True
+    assert first["result"]["result_digest"] == second["result"]["result_digest"]
+
+    with client.app.state.test_session() as db:
+        artifact_row = db.get(CodeArtifact, UUID(artifact["id"]))
+        snapshot = build_snapshot(db, artifact=artifact_row)
+    first_eval = evaluate_scorecard(
+        snapshot,
+        evaluated_at=__import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ),
+    )
+    second_eval = evaluate_scorecard(
+        snapshot,
+        evaluated_at=__import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ),
+    )
+    assert first_eval["result_digest"] == second_eval["result_digest"]
+    assert snapshot_digest(snapshot) == first["snapshot_digest"]
+
+
+# --- 17/19. recalculation and history --------------------------------------
+
+
+def test_scorecard_is_recalculated_when_evidence_changes(client):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    artifact = create_generated_artifact(client, owner_token)
+    first = generate_scorecard(client, owner_token, artifact["id"])
+    assert first["evidence_changed"] is False
+
+    approve(client, reviewer_token, artifact["id"])
+
+    current = client.get(
+        f"/api/artifacts/{artifact['id']}/scorecard", headers=auth(owner_token)
+    )
+    assert current.status_code == 200
+    stored = current.json()["data"]
+    assert stored["evidence_changed"] is True
+    assert stored["current_snapshot_digest"] != stored["snapshot_digest"]
+    # The outdated score is not presented as current.
+    assert stored["result"]["overall"]["classification"] != "verified"
+
+    recalculated = client.post(
+        f"/api/artifacts/{artifact['id']}/scorecard/recalculate",
+        headers=auth(owner_token),
+    )
+    assert recalculated.status_code == 200
+    refreshed = recalculated.json()["data"]
+    assert refreshed["id"] != first["id"]
+    assert refreshed["evidence_changed"] is False
+    assert refreshed["snapshot_digest"] != first["snapshot_digest"]
+
+    history = client.get(
+        f"/api/artifacts/{artifact['id']}/scorecard/history", headers=auth(owner_token)
+    )
+    assert history.status_code == 200
+    items = history.json()["data"]["items"]
+    assert history.json()["data"]["total"] == 2
+    assert {item["id"] for item in items} == {first["id"], refreshed["id"]}
+
+    # Historical results are preserved unchanged.
+    historical = client.get(f"/api/scorecards/{first['id']}", headers=auth(owner_token))
+    assert historical.status_code == 200
+    assert (
+        historical.json()["data"]["result"]["result_digest"]
+        == first["result"]["result_digest"]
+    )
+    assert historical.json()["data"]["snapshot_digest"] == first["snapshot_digest"]
+
+
+# --- 18. authorization ------------------------------------------------------
+
+
+def test_scorecard_respects_artifact_ownership(client, monkeypatch):
+    owner_token, reviewer_token, artifact, _ = build_complete_contribution(
+        client, monkeypatch
+    )
+    outsider_token = create_account(client, "outsider@example.com", "outsider")
+
+    denied = client.post(
+        f"/api/artifacts/{artifact['id']}/scorecard", headers=auth(outsider_token)
+    )
+    assert denied.status_code == 404
+    denied_read = client.get(
+        f"/api/artifacts/{artifact['id']}/scorecard", headers=auth(outsider_token)
+    )
+    assert denied_read.status_code == 404
+
+    anonymous = client.post(f"/api/artifacts/{artifact['id']}/scorecard")
+    assert anonymous.status_code == 401
+
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    other_read = client.get(
+        f"/api/scorecards/{scorecard['id']}", headers=auth(outsider_token)
+    )
+    assert other_read.status_code == 404
+
+    # Reviewers may inspect scorecards through the existing review authorization.
+    reviewer_read = client.get(
+        f"/api/scorecards/{scorecard['id']}", headers=auth(reviewer_token)
+    )
+    assert reviewer_read.status_code == 200
+
+
+def test_dimension_explanation_endpoint(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    response = client.get(
+        f"/api/scorecards/{scorecard['id']}/dimensions/test_verification",
+        headers=auth(owner_token),
+    )
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["dimension"]["key"] == "test_verification"
+    assert payload["dimension"]["criteria"]
+    assert payload["snapshot_digest"] == scorecard["snapshot_digest"]
+
+    missing = client.get(
+        f"/api/scorecards/{scorecard['id']}/dimensions/unknown_dimension",
+        headers=auth(owner_token),
+    )
+    assert missing.status_code == 404
+
+
+def test_scorecards_are_append_only(client, monkeypatch):
+    owner_token, _, artifact, _ = build_complete_contribution(client, monkeypatch)
+    generate_scorecard(client, owner_token, artifact["id"])
+    with client.app.state.test_session() as db:
+        rows = db.scalars(select(VerificationScorecard)).all()
+        assert len(rows) == 1
+        assert rows[0].snapshot["subject"]["id"] == artifact["id"]
+
+
+def test_development_passport_scorecard_and_ownership(client):
+    owner_token = create_account(client)
+    outsider_token = create_account(client, "outsider@example.com", "outsider")
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py"),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+        ],
+    )
+    completed = client.post(
+        f"/api/development-sessions/{session['id']}/complete",
+        headers=auth(owner_token),
+    )
+    assert completed.status_code == 200, completed.text
+    passport = client.post(
+        "/api/development-passports",
+        headers=auth(owner_token),
+        json={"title": "Feature work", "session_ids": [session["id"]]},
+    )
+    assert passport.status_code == 201, passport.text
+    passport_id = passport.json()["data"]["id"]
+
+    generated = client.post(
+        f"/api/development-passports/{passport_id}/scorecard", headers=auth(owner_token)
+    )
+    assert generated.status_code == 201, generated.text
+    scorecard = generated.json()["data"]
+    origin = dimension(scorecard, "origin_traceability")
+    assert criterion(origin, "session_linked")["score"] == 5
+    assert criterion(origin, "git_commit_evidence")["score"] == 5
+    assert scorecard["development_passport_id"] == passport_id
+    assert scorecard["artifact_id"] is None
+
+    denied = client.post(
+        f"/api/development-passports/{passport_id}/scorecard",
+        headers=auth(outsider_token),
+    )
+    assert denied.status_code == 404
+    denied_read = client.get(
+        f"/api/development-passports/{passport_id}/scorecard",
+        headers=auth(outsider_token),
+    )
+    assert denied_read.status_code == 404
+
+    history = client.get(
+        f"/api/development-passports/{passport_id}/scorecard/history",
+        headers=auth(owner_token),
+    )
+    assert history.status_code == 200
+    assert history.json()["data"]["total"] == 1

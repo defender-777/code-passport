@@ -55,12 +55,15 @@ jobs:
             raise SystemExit(f"Missing expected API routes: {missing}")
           print("Root agent/crypto imports succeeded; FastAPI app and required routes loaded.")
           PY
-      - name: Run complete pytest suite
+      - name: Run complete pytest suite with coverage
         env:
           PYTHONPATH: backend
         run: |
           mkdir -p test-results
-          python -m pytest -q --junitxml=test-results/junit.xml tests backend/tests
+          python -m pytest -q --junitxml=test-results/junit.xml \
+            --cov=app --cov=agent --cov=crypto \
+            --cov-report=xml:coverage.xml --cov-report=term-missing \
+            tests backend/tests
 
       - name: Upload pytest report
         if: always()
@@ -68,6 +71,15 @@ jobs:
         with:
           name: pytest-report
           path: test-results/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-report
+          path: coverage.xml
           if-no-files-found: ignore
           retention-days: 14
 

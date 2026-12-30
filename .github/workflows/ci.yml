@@ -75,6 +75,10 @@ jobs:
     name: Backend coverage and SonarCloud analysis
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # secrets are not available in step-level `if`, so the presence of the
+    # token is exposed through the job environment instead.
+    env:
+      HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -109,7 +113,7 @@ jobs:
       # coverage. This step activates once a SONAR_TOKEN secret exists and
       # automatic analysis is switched off in the SonarCloud project settings.
       - name: Run SonarScanner
-        if: ${{ secrets.SONAR_TOKEN != '' }}
+        if: env.HAS_SONAR_TOKEN == 'true'
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |

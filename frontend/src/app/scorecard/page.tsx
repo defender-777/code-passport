@@ -32,6 +32,30 @@ type Subject =
   | { kind: "passport"; id: string }
   | { kind: "scorecard"; id: string };
 
+const ATTRIBUTION_LABELS: Record<string, string> = {
+  human_authored: "Human-authored",
+  agent_assisted: "Agent-assisted",
+  ai_generated: "AI-generated",
+  unknown: "Unknown",
+};
+
+function attributionLabel(claim: string): string {
+  return ATTRIBUTION_LABELS[claim] ?? "Unknown";
+}
+
+function attributionExplanation(claim: string): string {
+  if (claim === "ai_generated") {
+    return "A server-recorded generation record owned by the artifact owner is bound to this exact artifact content hash. The model identity remains provider-reported, not independently verified.";
+  }
+  if (claim === "agent_assisted") {
+    return "Agent activity is linked to this artifact's development evidence. Recorded agent activity shows an agent was involved; it does not establish that the artifact was generated entirely by AI.";
+  }
+  if (claim === "human_authored") {
+    return "Development activity is recorded and no agent activity or generation record exists. This reflects recorded evidence only and is not proof of human authorship.";
+  }
+  return "The available evidence does not support a human or AI attribution claim, so no attribution is asserted.";
+}
+
 function statusTone(status: string): string {
   if (status === "satisfied" || status === "evidence_backed") return "text-emerald-200";
   if (status === "partial" || status === "partially_evidenced") return "text-amber-100";
@@ -45,7 +69,7 @@ function classificationTone(classification: string): string {
   return "text-rose-200";
 }
 
-function CriterionRow({ criterion }: { criterion: ScorecardCriterion }) {
+function CriterionRow({ criterion }: { readonly criterion: ScorecardCriterion }) {
   return (
     <li className="rounded-xl border border-white/10 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -80,7 +104,7 @@ function CriterionRow({ criterion }: { criterion: ScorecardCriterion }) {
   );
 }
 
-function DimensionCard({ dimension }: { dimension: ScorecardDimension }) {
+function DimensionCard({ dimension }: { readonly dimension: ScorecardDimension }) {
   return (
     <section className="card">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -218,14 +242,18 @@ function ScorecardContent() {
     setError(null);
     setNotice(null);
     try {
-      const result =
-        subject.kind === "artifact"
-          ? mode === "generate"
+      let result: Scorecard;
+      if (subject.kind === "artifact") {
+        result =
+          mode === "generate"
             ? await generateArtifactScorecard(subject.id)
-            : await recalculateArtifactScorecard(subject.id)
-          : mode === "generate"
+            : await recalculateArtifactScorecard(subject.id);
+      } else {
+        result =
+          mode === "generate"
             ? await generateDevelopmentPassportScorecard(subject.id)
             : await recalculateDevelopmentPassportScorecard(subject.id);
+      }
       setScorecard(result);
       setNotice(
         result.reused
@@ -271,7 +299,7 @@ function ScorecardContent() {
             <AlertCircle aria-hidden="true" className="h-5 w-5 shrink-0" />{error}
           </div>
         )}
-        {notice && <p className="mb-6 rounded-xl border border-cyan-300/20 bg-cyan-300/[.04] p-4 text-sm text-slate-200" role="status">{notice}</p>}
+        {notice && <output className="mb-6 block rounded-xl border border-cyan-300/20 bg-cyan-300/[.04] p-4 text-sm text-slate-200">{notice}</output>}
 
         <section className="card mb-6 grid gap-4 lg:grid-cols-2">
           <div>
@@ -368,9 +396,9 @@ function ScorecardContent() {
               </article>
               <article className="card">
                 <p className="text-xs text-slate-400">Attribution claim</p>
-                <p className="mt-3 text-xl font-bold text-white">{result.attribution.claim.replace(/_/g, " ")}</p>
+                <p className="mt-3 text-xl font-bold text-white">{attributionLabel(result.attribution.claim)}</p>
                 <p className="mt-1 text-xs text-slate-400">
-                  basis {result.attribution.basis.replace(/_/g, " ")} · verified: {result.attribution.verified ? "yes" : "no"}
+                  basis {result.attribution.basis.replace(/_/g, " ")} · independently verified: {result.attribution.verified ? "yes" : "no"}
                 </p>
               </article>
             </section>
@@ -393,6 +421,47 @@ function ScorecardContent() {
                 </div>
               </section>
             )}
+
+            <section className="card mb-6">
+              <h2 className="mb-3 text-lg font-semibold text-white">Attribution evidence</h2>
+              <p className="text-sm leading-6 text-slate-300">
+                {attributionExplanation(result.attribution.claim)}
+              </p>
+              <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <dt className="text-slate-400">Directly observed agent events</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.attribution.agent_activity.direct_events}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">User-confirmed agent events</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.attribution.agent_activity.user_confirmed_events}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Inferred activity events</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.attribution.agent_activity.inferred_events}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Agent events linked to this artifact</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.attribution.agent_activity.linked_events}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Agent events not linked</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.attribution.agent_activity.unlinked_events}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Model identity</dt>
+                  <dd className="mt-1 break-all text-slate-200">{result.attribution.model.known ? result.attribution.model.id : "Unknown"}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">File activity recorded</dt>
+                  <dd className="mt-1 text-slate-200">{result.attribution.file_activity_recorded ? "Yes" : "No"}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Generation record bound to this content</dt>
+                  <dd className="mt-1 text-slate-200">{result.attribution.artifact_linkage.bound_generation_record ? "Yes" : "No"}</dd>
+                </div>
+              </dl>
+            </section>
 
             <section className="card mb-6">
               <h2 className="mb-4 text-lg font-semibold text-white">Evaluation record</h2>

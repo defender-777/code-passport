@@ -499,10 +499,25 @@ export interface ScorecardResult {
   warnings: ScorecardWarning[];
   recommended_actions: ScorecardAction[];
   attribution: {
-    claim: string;
+    claim: "human_authored" | "agent_assisted" | "ai_generated" | "unknown";
     basis: string;
     verified: boolean;
     notes: string[];
+    agent_activity: {
+      total_events: number;
+      linked_events: number;
+      unlinked_events: number;
+      direct_events: number;
+      user_confirmed_events: number;
+      inferred_events: number;
+    };
+    model: { known: boolean; id: string | null; source: string | null };
+    file_activity_recorded: boolean;
+    artifact_linkage: {
+      bound_generation_record: boolean;
+      linked_agent_events: number;
+      artifact_linked_events: number;
+    };
   };
   test_summary: {
     relevant_runs: number;

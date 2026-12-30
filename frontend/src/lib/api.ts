@@ -462,6 +462,12 @@ export interface InvestigationCommit {
   short_sha: string;
   relation: string;
   certainty: "confirmed" | "probable" | "unknown";
+  evidence_status:
+    | "independently_recorded"
+    | "event_referenced"
+    | "parent_reference"
+    | "session_boundary_reference"
+    | "unknown";
   basis: string;
   git_branch: string | null;
   occurred_at: string | null;
@@ -469,6 +475,8 @@ export interface InvestigationCommit {
   changed_paths: Array<{ path: string; change_type: string; previous_path: string | null }>;
   stats: { files_changed: number; insertions: number; deletions: number } | null;
   evidence_event_ids: string[];
+  parent_reference_child_shas: string[];
+  parent_reference_event_ids: string[];
   session_ids: string[];
 }
 
@@ -487,7 +495,9 @@ export interface InvestigationCodeChange {
 export interface InvestigationSessionOrigin {
   session: DevelopmentSessionRead;
   certainty: "confirmed" | "probable";
-  correlation_basis: Array<{ basis: string; description: string; certainty: string; commit_sha: string | null; evidence_event_ids: string[] }>;
+  file_activity_confirmed: boolean;
+  code_introduction_established: false;
+  correlation_basis: Array<{ basis: string; description: string; certainty: string; establishes: "commit_link" | "file_activity" | "keyword_activity" | "ancestry"; commit_sha: string | null; evidence_event_ids: string[] }>;
   related_commits: string[];
   evidence: Array<{ event_id: string; event_type: string; occurred_at: string; summary: string; relative_path: string | null; commit_sha: string | null }>;
   total_events: number;
@@ -537,6 +547,7 @@ export interface InvestigationReviewRecord {
   authorship_type: string;
   approval_status: string;
   link_basis: string[];
+  linked_session_ids: string[];
   review_decisions: Array<{ audit_id: string; decision: string; reviewer_username: string | null; reason: string | null; created_at: string }>;
   reviewer_approval_status: string;
   owner_attestation_status: "attested" | "not_attested";
@@ -552,10 +563,13 @@ export interface InvestigationResult {
     investigation_type: InvestigationType;
     commit_sha: string | null;
     resolved_commit_sha: string | null;
+    commit_resolution_kind: string | null;
     base_commit: string | null;
     resolved_base_commit: string | null;
+    base_resolution_kind: string | null;
     head_commit: string | null;
     resolved_head_commit: string | null;
+    head_resolution_kind: string | null;
     file_path: string | null;
     bug_description: string | null;
     error_message: string | null;
@@ -604,7 +618,7 @@ export interface InvestigationResult {
   };
   graph: {
     nodes: Array<{ node_id: string; kind: string; label: string; certainty: string; attributes: Record<string, unknown>; navigation: Record<string, unknown> }>;
-    edges: Array<{ source: string; target: string; relationship: string; certainty: string; basis: string; evidence_event_ids: string[] }>;
+    edges: Array<{ source: string; target: string; relationship: string; certainty: string; basis: string; establishes: string | null; evidence_event_ids: string[] }>;
     reused_evidence_identifiers: string[];
     notes: string[];
   };

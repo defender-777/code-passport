@@ -948,3 +948,776 @@ def test_offline_or_incomplete_evidence_scenarios(client):
     assert again["investigation_id"] == first["investigation_id"]
     assert first["investigation_id"].startswith("INV-")
     _ = uuid4, UUID, SimpleNamespace
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: file activity vs. code origin (Issue 1)
+# ---------------------------------------------------------------------------
+
+
+def _finding_statements(findings):
+    return " ".join(finding["statement"] for finding in findings)
+
+
+def test_file_activity_is_confirmed_without_establishing_code_origin(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    start = "5" * 40
+    editor = create_session(client, headers, repo="acme/edit", start=start)
+    submit_events(
+        client,
+        headers,
+        editor["id"],
+        [
+            file_event(
+                editor["id"],
+                event_id="evt-edit-0001",
+                path="src/app.py",
+                commit_sha=None,
+            )
+        ],
+    )
+    committer = create_session(client, headers, repo="acme/commit", start=SHA0)
+    submit_events(
+        client,
+        headers,
+        committer["id"],
+        [
+            commit_event(
+                committer["id"],
+                event_id="evt-commit-0001",
+                sha=SHA1,
+                parent=SHA0,
+                changed_paths=[{"path": "src/app.py", "change_type": "modified"}],
+            )
+        ],
+    )
+
+    result = investigate(
+        client, headers, {"investigation_type": "file", "file_path": "src/app.py"}
+    )
+    origins = {
+        item["session"]["id"]: item for item in result["development_origin"]["sessions"]
+    }
+    editor_origin = origins[editor["id"]]
+    committer_origin = origins[committer["id"]]
+    # Confirmed file activity, but only a probable origin candidate.
+    assert editor_origin["file_activity_confirmed"] is True
+    assert editor_origin["certainty"] == "probable"
+    assert editor_origin["code_introduction_established"] is False
+    assert any(
+        basis["basis"] == "file_activity_path_match"
+        and basis["establishes"] == "file_activity"
+        and basis["certainty"] == "confirmed"
+        and basis["evidence_event_ids"] == ["evt-edit-0001"]
+        for basis in editor_origin["correlation_basis"]
+    )
+    assert not any(
+        basis["establishes"] == "commit_link"
+        for basis in editor_origin["correlation_basis"]
+    )
+    # Directly recorded commit-to-session relationship is confirmed.
+    assert committer_origin["certainty"] == "confirmed"
+    assert any(
+        basis["basis"] == "commit_created_event"
+        and basis["establishes"] == "commit_link"
+        and basis["certainty"] == "confirmed"
+        and basis["evidence_event_ids"] == ["evt-commit-0001"]
+        for basis in committer_origin["correlation_basis"]
+    )
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert {"code_introduction_unavailable", "diff_content_unavailable"} <= gap_codes
+
+    confirmed = _finding_statements(result["conclusion"]["confirmed_findings"])
+    probable = _finding_statements(result["conclusion"]["probable_correlations"])
+    editor_short = editor["id"][:8]
+    assert (
+        f"Development session {editor_short} recorded confirmed file activity"
+        in confirmed
+    )
+    assert "does not establish code introduction" in confirmed
+    assert (
+        f"Development session {editor_short} is a probable origin candidate" in probable
+    )
+    assert (
+        f"Development session {editor_short} is linked to relevant commit evidence"
+        not in confirmed
+    )
+    assert "introduced the bug" not in confirmed
+
+    graph = result["graph"]
+    nodes = {node["node_id"]: node for node in graph["nodes"]}
+    assert nodes[f"session:{editor['id']}"]["certainty"] == "probable"
+    assert (
+        nodes[f"session:{editor['id']}"]["attributes"]["file_activity_confirmed"]
+        is True
+    )
+    assert (
+        nodes[f"session:{editor['id']}"]["attributes"]["code_introduction_established"]
+        is False
+    )
+    edges = {
+        (edge["source"], edge["target"], edge["relationship"]): edge
+        for edge in graph["edges"]
+    }
+    assert (
+        f"commit:{SHA1}",
+        f"session:{committer['id']}",
+        "linked_to_session",
+    ) in edges
+    assert (
+        f"commit:{SHA1}",
+        f"session:{editor['id']}",
+        "linked_to_session",
+    ) not in edges
+
+
+def test_direct_commit_session_link_is_confirmed(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = seed_session(client, headers)
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": SHA1}
+    )
+    commit = result["overview"]["relevant_commits"][0]
+    assert commit["certainty"] == "confirmed"
+    assert commit["evidence_status"] == "independently_recorded"
+    origin = result["development_origin"]["sessions"][0]
+    assert origin["session"]["id"] == session["id"]
+    assert origin["certainty"] == "confirmed"
+    assert origin["code_introduction_established"] is False
+    assert any(
+        basis["basis"] == "commit_created_event"
+        and basis["establishes"] == "commit_link"
+        and basis["certainty"] == "confirmed"
+        for basis in origin["correlation_basis"]
+    )
+    assert result["development_origin"]["linkage_status"] == "linked_confirmed"
+
+
+def test_file_activity_only_session_is_probable_origin_not_confirmed(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start="5" * 40)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [file_event(session["id"], event_id="evt-only-file", commit_sha=None)],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "file", "file_path": "src/app.py"}
+    )
+    assert result["development_origin"]["linkage_status"] == "linked_probable"
+    origin = result["development_origin"]["sessions"][0]
+    assert origin["certainty"] == "probable"
+    assert origin["file_activity_confirmed"] is True
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "probable_origin_only" in gap_codes
+    assert "code_introduction_unavailable" in gap_codes
+    assert "missing_commit_evidence_for_file" in gap_codes
+    assert result["overview"]["relevant_commits"] == []
+    confirmed = _finding_statements(result["conclusion"]["confirmed_findings"])
+    probable = _finding_statements(result["conclusion"]["probable_correlations"])
+    assert "recorded confirmed file activity" in confirmed
+    assert "does not establish code introduction" in confirmed
+    assert "probable origin candidate only" in probable
+
+
+def test_shared_file_activity_across_sessions_does_not_select_origin(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    first = create_session(client, headers, repo="acme/one", start="5" * 40)
+    submit_events(
+        client,
+        headers,
+        first["id"],
+        [file_event(first["id"], event_id="evt-one-file", commit_sha=None)],
+    )
+    second = create_session(client, headers, repo="acme/two", start="6" * 40)
+    submit_events(
+        client,
+        headers,
+        second["id"],
+        [file_event(second["id"], event_id="evt-two-file", commit_sha=None)],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "file", "file_path": "src/app.py"}
+    )
+    origins = result["development_origin"]["sessions"]
+    assert {item["session"]["id"] for item in origins} == {first["id"], second["id"]}
+    assert all(item["certainty"] == "probable" for item in origins)
+    assert all(item["file_activity_confirmed"] is True for item in origins)
+    assert result["development_origin"]["linkage_status"] == "linked_probable"
+    confirmed = _finding_statements(result["conclusion"]["confirmed_findings"])
+    assert "is linked to relevant commit evidence" not in confirmed
+    assert "introduced" not in confirmed.replace(
+        "does not establish code introduction", ""
+    )
+
+
+def test_timestamp_proximity_never_establishes_origin(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    seed_session(client, headers, repo="acme/passport")
+    # Same time window as the linked session, but a different file and no
+    # commit or path evidence connecting it to the investigation.
+    bystander = create_session(client, headers, repo="acme/other", start="7" * 40)
+    submit_events(
+        client,
+        headers,
+        bystander["id"],
+        [
+            file_event(
+                bystander["id"],
+                event_id="evt-bystander",
+                path="unrelated/other.py",
+                commit_sha=None,
+                occurred_at="2026-12-29T10:00:00Z",
+            )
+        ],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": SHA1}
+    )
+    session_ids = [
+        item["session"]["id"] for item in result["development_origin"]["sessions"]
+    ]
+    assert bystander["id"] not in session_ids
+    assert len(session_ids) == 1
+
+
+def test_missing_code_introduction_evidence_reported(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    seed_session(client, headers)
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": SHA1}
+    )
+    gaps = {gap["code"]: gap for gap in result["evidence_gaps"]}
+    assert "code_introduction_unavailable" in gaps
+    assert (
+        "line-level code-introduction evidence is unavailable"
+        in gaps["code_introduction_unavailable"]["message"].lower()
+    )
+    assert "diff_content_unavailable" in gaps
+    assert any(
+        "code-introduction evidence is unavailable" in question.lower()
+        for question in result["conclusion"]["unresolved_questions"]
+    )
+    assert (
+        result["development_origin"]["sessions"][0]["code_introduction_established"]
+        is False
+    )
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: explicit file path in bug descriptions (Issue 2)
+# ---------------------------------------------------------------------------
+
+
+def _bug_session(client, headers, *, repo="acme/passport"):
+    session = create_session(client, headers, repo=repo, start=SHA0)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(session["id"], commit_sha=SHA1),
+            commit_event(
+                session["id"],
+                event_id="evt-commit-0001",
+                sha=SHA1,
+                parent=SHA0,
+                changed_paths=[
+                    {"path": "src/app.py", "change_type": "modified"},
+                    {"path": "src/util.py", "change_type": "created"},
+                ],
+            ),
+        ],
+    )
+    return session
+
+
+def test_bug_description_explicit_file_path_matches_and_correlates(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = _bug_session(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Login fails while parsing the session token",
+            "file_path": "src/app.py",
+        },
+    )
+    assert result["input"]["file_path"] == "src/app.py"
+    assert result["input"]["extracted_path_hints"] == []
+    affected = {item["path"]: item for item in result["overview"]["affected_files"]}
+    assert "src/app.py" in affected
+    assert "explicit_file_path" in affected["src/app.py"]["matched_by"]
+    commit = next(
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA1
+    )
+    assert commit["relation"] == "changed_file"
+    assert commit["certainty"] == "confirmed"
+    assert commit["basis"] == "explicit_file_path_changed_path_match"
+    origin = result["development_origin"]["sessions"][0]
+    assert origin["session"]["id"] == session["id"]
+    assert origin["file_activity_confirmed"] is True
+    assert any(
+        basis["basis"] == "path_activity_match"
+        and basis["establishes"] == "file_activity"
+        and basis["certainty"] == "confirmed"
+        for basis in origin["correlation_basis"]
+    )
+    assert any(
+        "explicit file path matches recorded evidence" in question
+        for question in result["conclusion"]["unresolved_questions"]
+    )
+    assert "introduced the bug" not in _finding_statements(
+        result["conclusion"]["confirmed_findings"]
+    )
+
+
+def test_bug_description_explicit_path_outranks_keyword_match(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _bug_session(client, headers, repo="acme/app")
+    keyword_session = create_session(client, headers, repo="acme/widgets", start=SHA0)
+    submit_events(
+        client,
+        headers,
+        keyword_session["id"],
+        [
+            file_event(
+                keyword_session["id"],
+                event_id="evt-widget-file",
+                path="src/widget_parser.py",
+                commit_sha=SHA2,
+            ),
+            commit_event(
+                keyword_session["id"],
+                event_id="evt-widget-commit",
+                sha=SHA2,
+                parent=SHA0,
+                changed_paths=[
+                    {"path": "src/widget_parser.py", "change_type": "modified"}
+                ],
+            ),
+        ],
+    )
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "The widget parser crashes",
+            "file_path": "src/app.py",
+        },
+    )
+    affected_paths = [item["path"] for item in result["overview"]["affected_files"]]
+    assert affected_paths[0] == "src/app.py"
+    affected = {item["path"]: item for item in result["overview"]["affected_files"]}
+    assert affected["src/app.py"]["matched_by"][0] == "explicit_file_path"
+    assert "keyword_token_match" in affected["src/widget_parser.py"]["matched_by"]
+    commits = {
+        item["commit_sha"]: item for item in result["overview"]["relevant_commits"]
+    }
+    assert commits[SHA1]["relation"] == "changed_file"
+    assert commits[SHA1]["certainty"] == "confirmed"
+    assert commits[SHA1]["basis"] == "explicit_file_path_changed_path_match"
+    assert commits[SHA2]["relation"] == "keyword_match"
+    assert commits[SHA2]["certainty"] == "probable"
+    assert commits[SHA2]["basis"] == "keyword_matched_commit_changed_path"
+
+
+def test_bug_description_explicit_path_without_evidence_reports_gap(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    _bug_session(client, headers)
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "bug_description",
+            "bug_description": "Completely unrelated qqqzzz failure",
+            "file_path": "src/does_not_exist.py",
+        },
+    )
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "explicit_file_path_not_found" in gap_codes
+    affected_paths = [item["path"] for item in result["overview"]["affected_files"]]
+    assert "src/does_not_exist.py" not in affected_paths
+    assert result["conclusion"]["confirmed_findings"] == []
+    assert result["conclusion"]["unresolved_questions"]
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: artifact-to-session graph relationships (Issue 3)
+# ---------------------------------------------------------------------------
+
+
+def _submit_passport(client, headers, session_id, title):
+    pause_session(client, headers, session_id)
+    created = client.post(
+        "/api/development-passports",
+        headers=headers,
+        json={"title": title, "session_ids": [session_id]},
+    )
+    assert created.status_code == 201, created.text
+    passport = created.json()["data"]
+    submitted = client.post(
+        f"/api/development-passports/{passport['id']}/submit", headers=headers
+    )
+    assert submitted.status_code == 200, submitted.text
+    return passport, submitted.json()["data"]["artifact_id"]
+
+
+def test_artifact_graph_edges_only_follow_recorded_session_links(client):
+    owner_token = make_user(client, "owner@example.com", "owner")
+    reviewer_token = make_user(client, "reviewer@example.com", "reviewer", "reviewer")
+    headers = auth(owner_token)
+    reviewer_headers = auth(reviewer_token)
+    client.app.state.provenance_service = StubProvenanceService()
+
+    session_a = create_session(client, headers, repo="acme/a", start=SHA0)
+    submit_events(
+        client,
+        headers,
+        session_a["id"],
+        [
+            file_event(session_a["id"], event_id="evt-a-file", commit_sha=SHA1),
+            commit_event(
+                session_a["id"],
+                event_id="evt-a-commit",
+                sha=SHA1,
+                parent=SHA0,
+                changed_paths=[{"path": "src/app.py", "change_type": "modified"}],
+            ),
+        ],
+    )
+    passport_a, artifact_a = _submit_passport(
+        client, headers, session_a["id"], "Passport A"
+    )
+
+    session_b = create_session(client, headers, repo="acme/b", start="8" * 40)
+    submit_events(
+        client,
+        headers,
+        session_b["id"],
+        [
+            file_event(session_b["id"], event_id="evt-b-file", commit_sha=SHA2),
+            commit_event(
+                session_b["id"],
+                event_id="evt-b-commit",
+                sha=SHA2,
+                parent="8" * 40,
+                changed_paths=[{"path": "src/app.py", "change_type": "modified"}],
+            ),
+        ],
+    )
+    passport_b, artifact_b = _submit_passport(
+        client, headers, session_b["id"], "Passport B"
+    )
+
+    assert (
+        client.post(
+            f"/api/artifacts/{artifact_a}/approve",
+            headers=reviewer_headers,
+            json={"reason": "evidence coherent"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/artifacts/{artifact_a}/attest", headers=headers, json={}
+        ).status_code
+        == 201
+    )
+
+    result = investigate(
+        client, headers, {"investigation_type": "file", "file_path": "src/app.py"}
+    )
+    artifacts = {item["artifact_id"]: item for item in result["review"]["artifacts"]}
+    assert set(artifacts) == {artifact_a, artifact_b}
+    assert artifacts[artifact_a]["linked_session_ids"] == [session_a["id"]]
+    assert artifacts[artifact_b]["linked_session_ids"] == [session_b["id"]]
+
+    nodes = {node["node_id"]: node for node in result["graph"]["nodes"]}
+    edges = {
+        (edge["source"], edge["target"], edge["relationship"]): edge
+        for edge in result["graph"]["edges"]
+    }
+    # Each artifact connects only to its own session.
+    assert (
+        f"session:{session_a['id']}",
+        f"artifact:{artifact_a}",
+        "linked_artifact",
+    ) in edges
+    assert (
+        edges[
+            (f"session:{session_a['id']}", f"artifact:{artifact_a}", "linked_artifact")
+        ]["basis"]
+        == "development_passport_session_ids"
+    )
+    assert (
+        f"session:{session_b['id']}",
+        f"artifact:{artifact_b}",
+        "linked_artifact",
+    ) in edges
+    assert (
+        f"session:{session_a['id']}",
+        f"artifact:{artifact_b}",
+        "linked_artifact",
+    ) not in edges
+    assert (
+        f"session:{session_b['id']}",
+        f"artifact:{artifact_a}",
+        "linked_artifact",
+    ) not in edges
+    # Passport, reviewer decision and owner attestation edges remain intact.
+    assert (
+        f"passport:{passport_a['id']}",
+        f"artifact:{artifact_a}",
+        "submitted_as_artifact",
+    ) in edges
+    assert (
+        f"passport:{passport_b['id']}",
+        f"artifact:{artifact_b}",
+        "submitted_as_artifact",
+    ) in edges
+    assert (
+        f"passport:{passport_a['id']}",
+        f"artifact:{artifact_b}",
+        "submitted_as_artifact",
+    ) not in edges
+    artifact_a_node = f"artifact:{artifact_a}"
+    assert any(
+        source == artifact_a_node and relationship == "reviewed_by"
+        for source, _, relationship in edges
+    )
+    assert any(
+        source == artifact_a_node and relationship == "attested_by_owner"
+        for source, _, relationship in edges
+    )
+    record_a = artifacts[artifact_a]
+    assert record_a["reviewer_approval_status"] == "approved"
+    assert record_a["owner_attestation_status"] == "attested"
+    assert f"passport:{passport_a['id']}" in nodes
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: parent-only commit reference resolution (Issue 4)
+# ---------------------------------------------------------------------------
+
+
+def test_parent_only_sha_resolves_as_parent_reference(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start="9" * 40)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            commit_event(
+                session["id"],
+                event_id="evt-commit-child",
+                sha=SHA1,
+                parent=SHA0,
+            )
+        ],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": SHA0}
+    )
+    assert result["input"]["resolved_commit_sha"] == SHA0
+    assert result["input"]["commit_resolution_kind"] == "parent_reference"
+    commit = next(
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA0
+    )
+    assert commit["certainty"] == "probable"
+    assert commit["evidence_status"] == "parent_reference"
+    assert commit["basis"] == "parent_commit_reference_only"
+    assert commit["parent_reference_child_shas"] == [SHA1]
+    assert commit["parent_reference_event_ids"] == ["evt-commit-child"]
+    assert "evt-commit-child" in commit["evidence_event_ids"]
+    assert result["code_changes"] == []
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "parent_only_commit_reference" in gap_codes
+    # It can never become a confirmed originating commit or confirmed origin.
+    assert not any(
+        item["certainty"] == "confirmed" and item["relation"] == "requested"
+        for item in result["overview"]["relevant_commits"]
+    )
+    for origin in result["development_origin"]["sessions"]:
+        assert origin["certainty"] == "probable"
+        assert not any(
+            basis["establishes"] == "commit_link"
+            for basis in origin["correlation_basis"]
+        )
+    assert "is linked to relevant commit evidence" not in _finding_statements(
+        result["conclusion"]["confirmed_findings"]
+    )
+
+
+def test_event_referenced_commit_is_distinguished_from_recorded_commit(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    session = create_session(client, headers, start="9" * 40)
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"],
+                event_id="evt-file-ref",
+                commit_sha=SHA2,
+            )
+        ],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": SHA2}
+    )
+    assert result["input"]["commit_resolution_kind"] == "event_referenced"
+    commit = result["overview"]["relevant_commits"][0]
+    assert commit["certainty"] == "probable"
+    assert commit["evidence_status"] == "event_referenced"
+    assert commit["basis"] == "commit_referenced_by_event_evidence"
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "event_referenced_commit_only" in gap_codes
+    origin = result["development_origin"]["sessions"][0]
+    assert any(
+        basis["basis"] == "event_commit_reference"
+        and basis["establishes"] == "commit_link"
+        and basis["evidence_event_ids"] == ["evt-file-ref"]
+        for basis in origin["correlation_basis"]
+    )
+
+
+def test_ambiguous_commit_prefix_remains_unresolved(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    prefix = "abc1234"
+    sha_one = prefix + "0" * 33
+    sha_two = prefix + "1" * 33
+    first = create_session(client, headers, repo="acme/one", start="9" * 40)
+    submit_events(
+        client,
+        headers,
+        first["id"],
+        [
+            commit_event(
+                first["id"], event_id="evt-ambig-one", sha=sha_one, parent="9" * 40
+            )
+        ],
+    )
+    second = create_session(client, headers, repo="acme/two", start="9" * 40)
+    submit_events(
+        client,
+        headers,
+        second["id"],
+        [
+            commit_event(
+                second["id"], event_id="evt-ambig-two", sha=sha_two, parent="9" * 40
+            )
+        ],
+    )
+    result = investigate(
+        client, headers, {"investigation_type": "commit", "commit_sha": prefix}
+    )
+    assert result["input"]["resolved_commit_sha"] is None
+    assert result["input"]["commit_resolution_kind"] is None
+    assert {gap["code"] for gap in result["evidence_gaps"]} >= {"ambiguous_commit_sha"}
+    assert all(
+        item["certainty"] == "unknown"
+        for item in result["overview"]["relevant_commits"]
+    )
+    assert result["development_origin"]["linkage_status"] == "not_linked"
+    assert result["conclusion"]["confirmed_findings"] == []
+
+
+def test_regression_parent_reference_endpoint_is_not_a_commit_record(client):
+    token = make_user(client, "dev@example.com", "dev")
+    headers = auth(token)
+    start = "9" * 40
+    session_one = create_session(client, headers, start=start)
+    submit_events(
+        client,
+        headers,
+        session_one["id"],
+        [
+            commit_event(
+                session_one["id"], event_id="evt-commit-c1", sha=SHA1, parent=SHA0
+            )
+        ],
+    )
+    pause_session(client, headers, session_one["id"])
+    session_two = create_session(client, headers, start=SHA1)
+    submit_events(
+        client,
+        headers,
+        session_two["id"],
+        [
+            commit_event(
+                session_two["id"], event_id="evt-commit-c2", sha=SHA2, parent=SHA1
+            )
+        ],
+    )
+    # Base SHA0 exists only as a parent reference.
+    result = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "regression",
+            "base_commit": SHA0,
+            "head_commit": SHA2,
+        },
+    )
+    assert result["input"]["resolved_base_commit"] == SHA0
+    assert result["input"]["base_resolution_kind"] == "parent_reference"
+    assert result["input"]["head_resolution_kind"] == "independently_recorded"
+    gap_codes = {gap["code"] for gap in result["evidence_gaps"]}
+    assert "parent_only_commit_reference" in gap_codes
+    range_commits = [
+        item
+        for item in result["overview"]["relevant_commits"]
+        if item["relation"] == "regression_range"
+    ]
+    assert [item["commit_sha"] for item in range_commits] == [SHA1, SHA2]
+    assert all(item["certainty"] == "confirmed" for item in range_commits)
+    assert all(
+        item["evidence_status"] == "independently_recorded" for item in range_commits
+    )
+
+    # A parent-only head cannot establish a regression range.
+    broken = investigate(
+        client,
+        headers,
+        {
+            "investigation_type": "regression",
+            "base_commit": start,
+            "head_commit": SHA0,
+        },
+    )
+    broken_gaps = {gap["code"] for gap in broken["evidence_gaps"]}
+    assert "insufficient_ancestry_evidence" in broken_gaps
+    assert "parent_only_commit_reference" in broken_gaps
+    assert not any(
+        item["relation"] == "regression_range"
+        for item in broken["overview"]["relevant_commits"]
+    )
+    head_record = next(
+        item
+        for item in broken["overview"]["relevant_commits"]
+        if item["commit_sha"] == SHA0
+    )
+    assert head_record["certainty"] == "probable"
+    assert head_record["evidence_status"] == "parent_reference"

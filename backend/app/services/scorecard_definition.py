@@ -37,6 +37,22 @@ class Dimension:
     criteria: tuple[Criterion, ...]
 
 
+# Weight rationale (total 100):
+#
+# - Test verification (25) is the largest weight because executed, relevant and
+#   current tests are the strongest available evidence about the change itself.
+# - Origin traceability (20) is next because every other dimension is only as
+#   meaningful as the link between the artifact and the development activity
+#   that produced it.
+# - Attribution quality, reviewer verification and integrity verification (15
+#   each) are comparable, independent checks: none of them substitutes for
+#   another, so none is allowed to dominate.
+# - Owner attestation (10) is weighted lower because it is a lifecycle
+#   requirement with a binary outcome; it is gated separately and can never be
+#   satisfied by reviewer approval.
+#
+# The weights measure evidence completeness. They are not a measure of code
+# quality, developer productivity or AI contribution volume.
 DIMENSIONS: tuple[Dimension, ...] = (
     Dimension(
         key="origin_traceability",
@@ -325,13 +341,32 @@ AGENT_CLASSIFICATION_PROVENANCE: dict[str, str] = {
     "UNOBSERVED_AGENT_ACTIVITY": "inferred_from_activity",
 }
 
-# Attribution claims the scorecard can report. ``verified`` is always false:
-# no available evidence independently verifies authorship.
+# Attribution claims the scorecard can report. ``verified`` is always false: no
+# available evidence independently verifies authorship.
+#
+# The vocabulary maps onto the existing artifact ``AuthorshipType`` conventions
+# (``human_only`` / ``ai_assisted`` / ``ai_autonomous`` / ``inconclusive``)
+# without duplicating that enum or changing any stored artifact value:
+#
+# - ``human_authored``    ~ ``human_only``     - recorded development activity and
+#                                                no agent or generation evidence.
+# - ``agent_assisted``    ~ ``ai_assisted``    - agent activity linked to this
+#                                                artifact's development evidence.
+# - ``ai_generated``      ~ ``ai_autonomous``  - ONLY when a server-recorded
+#                                                generation record is bound to the
+#                                                artifact owner and to this exact
+#                                                artifact content hash.
+# - ``unknown``           ~ ``inconclusive``   - everything else, including
+#                                                unlinked agent activity and
+#                                                unbound generation records.
+#
+# Recorded agent activity proves an agent was involved; it never establishes
+# that the submitted artifact was generated entirely by AI, and missing file
+# activity is never treated as evidence of AI authorship.
 ATTRIBUTION_CLAIMS: tuple[str, ...] = (
+    "human_authored",
+    "agent_assisted",
     "ai_generated",
-    "human_written",
-    "human_modified",
-    "collaborative",
     "unknown",
 )
 
@@ -349,6 +384,19 @@ EVIDENCE_CHAIN_SCORES: dict[str, int] = {
 }
 
 # Overall classification bands, evaluated from the highest threshold down.
+#
+# Rationale: the bands describe how much of the *verification evidence* is
+# present and consistent, not how good the code is.
+#
+# - ``verified`` (>= 85): every dimension is close to fully evidenced. The
+#   gating requirements below still cap the result when reviewer approval,
+#   owner attestation or signature verification is missing, so a high score
+#   alone can never present a contribution as fully verified.
+# - ``substantially_verified`` (>= 65): most dimensions are evidenced, with
+#   gaps that are usually one missing category.
+# - ``partially_verified`` (>= 40): meaningful evidence exists but several
+#   dimensions are incomplete.
+# - ``unverified`` (< 40): too little evidence to support a verification claim.
 CLASSIFICATION_BANDS: tuple[tuple[str, int], ...] = (
     ("verified", 85),
     ("substantially_verified", 65),

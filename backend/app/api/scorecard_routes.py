@@ -2,9 +2,10 @@
 
 Scorecards are generated from a deterministic evidence snapshot, stored
 append-only, and never presented as current when the underlying evidence has
-changed. Every endpoint reuses the existing artifact and development-passport
-ownership rules; no RBAC, reviewer authorization, owner attestation or signing
-behaviour is changed here.
+changed. Every read rebuilds the current snapshot and compares its canonical
+digest with the stored one. Every endpoint reuses the existing artifact and
+development-passport ownership rules; no RBAC, reviewer authorization, owner
+attestation or signing behaviour is changed here.
 """
 
 from __future__ import annotations
@@ -31,12 +32,21 @@ router = APIRouter(tags=["verification-scorecard"])
 DbSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
+ARTIFACT_NOT_FOUND = "Artifact not found"
+PASSPORT_NOT_FOUND = "Development passport not found"
+SCORECARD_NOT_FOUND = "Scorecard not found"
+NO_SCORECARD_MESSAGE = "No scorecard has been generated for this contribution"
+CONCURRENT_CONFLICT = "Scorecard generation conflicted with a concurrent request; retry"
+
+
+# --- Subject resolution and authorization ----------------------------------
+
 
 def _load_artifact(db: Session, artifact_id: UUID, user: User) -> CodeArtifact:
     artifact = db.get(CodeArtifact, artifact_id)
     if artifact is None or not can_read_artifact(artifact, user):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
+            status_code=status.HTTP_404_NOT_FOUND, detail=ARTIFACT_NOT_FOUND
         )
     return artifact
 
@@ -47,23 +57,21 @@ def _load_passport(db: Session, passport_id: UUID, user: User) -> DevelopmentPas
     )
     if passport is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Development passport not found",
+            status_code=status.HTTP_404_NOT_FOUND, detail=PASSPORT_NOT_FOUND
         )
-    if passport.owner_id != user.id:
-        # Reviewers and admins may inspect a submitted passport only through the
-        # linked artifact's existing review authorization.
-        if passport.artifact_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Development passport not found",
-            )
-        artifact = db.get(CodeArtifact, passport.artifact_id)
-        if artifact is None or not can_read_artifact(artifact, user):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Development passport not found",
-            )
+    if passport.owner_id == user.id:
+        return passport
+    # Reviewers and admins may inspect a submitted passport only through the
+    # linked artifact's existing review authorization.
+    if passport.artifact_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=PASSPORT_NOT_FOUND
+        )
+    artifact = db.get(CodeArtifact, passport.artifact_id)
+    if artifact is None or not can_read_artifact(artifact, user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=PASSPORT_NOT_FOUND
+        )
     return passport
 
 
@@ -73,6 +81,9 @@ def _subject_key(
     if artifact is not None:
         return f"artifact:{artifact.id}"
     return f"development_passport:{passport.id}"  # type: ignore[union-attr]
+
+
+# --- Stored scorecards ------------------------------------------------------
 
 
 def _stored_scorecard(
@@ -100,11 +111,7 @@ def _latest_scorecard(db: Session, subject_key: str) -> VerificationScorecard | 
 
 
 def _read(
-    db: Session,
-    row: VerificationScorecard,
-    *,
-    current_digest: str,
-    reused: bool = False,
+    row: VerificationScorecard, *, current_digest: str, reused: bool = False
 ) -> ScorecardRead:
     payload = ScorecardRead.model_validate(row)
     return payload.model_copy(
@@ -114,6 +121,49 @@ def _read(
             "reused": reused,
         }
     )
+
+
+def _resolve_row_subject(
+    db: Session, row: VerificationScorecard
+) -> tuple[CodeArtifact | None, DevelopmentPassport | None]:
+    """Resolve the subject a stored scorecard refers to.
+
+    A subject that no longer exists is reported as not found rather than as
+    unchanged evidence: silently comparing a stored digest with itself would
+    claim the scorecard is still current.
+    """
+
+    artifact = (
+        db.get(CodeArtifact, row.artifact_id) if row.artifact_id is not None else None
+    )
+    passport = (
+        db.get(DevelopmentPassport, row.development_passport_id)
+        if row.development_passport_id is not None
+        else None
+    )
+    if row.artifact_id is not None and artifact is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The artifact this scorecard was generated for is no longer available",
+        )
+    if row.development_passport_id is not None and passport is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The development passport this scorecard was generated for is no longer available",
+        )
+    if artifact is None and passport is None:  # pragma: no cover - table constraint
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=SCORECARD_NOT_FOUND
+        )
+    return artifact, passport
+
+
+def _current_digest_for_row(db: Session, row: VerificationScorecard) -> str:
+    """Rebuild the current evidence snapshot and return its canonical digest."""
+
+    artifact, passport = _resolve_row_subject(db, row)
+    snapshot = build_snapshot(db, artifact=artifact, development_passport=passport)
+    return snapshot_digest(snapshot)
 
 
 def _generate(
@@ -130,7 +180,7 @@ def _generate(
     if existing is not None:
         # Identical evidence snapshot: the stored result is authoritative and
         # deterministic, so no duplicate row is created.
-        return _read(db, existing, current_digest=digest, reused=True)
+        return _read(existing, current_digest=digest, reused=True)
 
     result = evaluate_scorecard(snapshot, evaluated_at=datetime.now(timezone.utc))
     row = VerificationScorecard(
@@ -156,12 +206,11 @@ def _generate(
         existing = _stored_scorecard(db, subject_key, digest)
         if existing is None:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Scorecard generation conflicted with a concurrent request; retry",
+                status_code=status.HTTP_409_CONFLICT, detail=CONCURRENT_CONFLICT
             ) from None
-        return _read(db, existing, current_digest=digest, reused=True)
+        return _read(existing, current_digest=digest, reused=True)
     db.refresh(row)
-    return _read(db, row, current_digest=digest)
+    return _read(row, current_digest=digest)
 
 
 def _current(
@@ -174,19 +223,13 @@ def _current(
     row = _latest_scorecard(db, subject_key)
     if row is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No scorecard has been generated for this contribution",
+            status_code=status.HTTP_404_NOT_FOUND, detail=NO_SCORECARD_MESSAGE
         )
     snapshot = build_snapshot(db, artifact=artifact, development_passport=passport)
-    return _read(db, row, current_digest=snapshot_digest(snapshot))
+    return _read(row, current_digest=snapshot_digest(snapshot))
 
 
-def _history(
-    db: Session,
-    subject_key: str,
-    limit: int,
-    offset: int,
-) -> ScorecardList:
+def _history(db: Session, subject_key: str, limit: int, offset: int) -> ScorecardList:
     total = (
         db.scalar(
             select(func.count())
@@ -217,7 +260,6 @@ def _history(
 
 @router.post(
     "/api/artifacts/{artifact_id}/scorecard",
-    response_model=ApiResponse[ScorecardRead],
     status_code=status.HTTP_201_CREATED,
 )
 def generate_artifact_scorecard(
@@ -227,10 +269,7 @@ def generate_artifact_scorecard(
     return ApiResponse(data=_generate(db, artifact=artifact, passport=None, user=user))
 
 
-@router.get(
-    "/api/artifacts/{artifact_id}/scorecard",
-    response_model=ApiResponse[ScorecardRead],
-)
+@router.get("/api/artifacts/{artifact_id}/scorecard")
 def get_artifact_scorecard(
     artifact_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ScorecardRead]:
@@ -238,10 +277,7 @@ def get_artifact_scorecard(
     return ApiResponse(data=_current(db, artifact=artifact, passport=None))
 
 
-@router.post(
-    "/api/artifacts/{artifact_id}/scorecard/recalculate",
-    response_model=ApiResponse[ScorecardRead],
-)
+@router.post("/api/artifacts/{artifact_id}/scorecard/recalculate")
 def recalculate_artifact_scorecard(
     artifact_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ScorecardRead]:
@@ -249,10 +285,7 @@ def recalculate_artifact_scorecard(
     return ApiResponse(data=_generate(db, artifact=artifact, passport=None, user=user))
 
 
-@router.get(
-    "/api/artifacts/{artifact_id}/scorecard/history",
-    response_model=ApiResponse[ScorecardList],
-)
+@router.get("/api/artifacts/{artifact_id}/scorecard/history")
 def artifact_scorecard_history(
     artifact_id: UUID,
     db: DbSession,
@@ -269,7 +302,6 @@ def artifact_scorecard_history(
 
 @router.post(
     "/api/development-passports/{passport_id}/scorecard",
-    response_model=ApiResponse[ScorecardRead],
     status_code=status.HTTP_201_CREATED,
 )
 def generate_passport_scorecard(
@@ -279,10 +311,7 @@ def generate_passport_scorecard(
     return ApiResponse(data=_generate(db, artifact=None, passport=passport, user=user))
 
 
-@router.get(
-    "/api/development-passports/{passport_id}/scorecard",
-    response_model=ApiResponse[ScorecardRead],
-)
+@router.get("/api/development-passports/{passport_id}/scorecard")
 def get_passport_scorecard(
     passport_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ScorecardRead]:
@@ -290,10 +319,7 @@ def get_passport_scorecard(
     return ApiResponse(data=_current(db, artifact=None, passport=passport))
 
 
-@router.post(
-    "/api/development-passports/{passport_id}/scorecard/recalculate",
-    response_model=ApiResponse[ScorecardRead],
-)
+@router.post("/api/development-passports/{passport_id}/scorecard/recalculate")
 def recalculate_passport_scorecard(
     passport_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ScorecardRead]:
@@ -301,10 +327,7 @@ def recalculate_passport_scorecard(
     return ApiResponse(data=_generate(db, artifact=None, passport=passport, user=user))
 
 
-@router.get(
-    "/api/development-passports/{passport_id}/scorecard/history",
-    response_model=ApiResponse[ScorecardList],
-)
+@router.get("/api/development-passports/{passport_id}/scorecard/history")
 def passport_scorecard_history(
     passport_id: UUID,
     db: DbSession,
@@ -325,7 +348,7 @@ def _load_scorecard(
     row = db.get(VerificationScorecard, scorecard_id)
     if row is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Scorecard not found"
+            status_code=status.HTTP_404_NOT_FOUND, detail=SCORECARD_NOT_FOUND
         )
     if row.artifact_id is not None:
         _load_artifact(db, row.artifact_id, user)
@@ -333,23 +356,27 @@ def _load_scorecard(
         _load_passport(db, row.development_passport_id, user)
     else:  # pragma: no cover - guarded by the table check constraint
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Scorecard not found"
+            status_code=status.HTTP_404_NOT_FOUND, detail=SCORECARD_NOT_FOUND
         )
     return row
 
 
-@router.get("/api/scorecards/{scorecard_id}", response_model=ApiResponse[ScorecardRead])
+@router.get("/api/scorecards/{scorecard_id}")
 def get_scorecard(
     scorecard_id: UUID, db: DbSession, user: CurrentUser
 ) -> ApiResponse[ScorecardRead]:
+    """Return a stored scorecard with the current evidence-change status.
+
+    The current evidence snapshot is rebuilt from the existing snapshot builder
+    and compared with the stored digest. The stored digest and result are never
+    modified, and no history row is created by this read.
+    """
+
     row = _load_scorecard(db, scorecard_id, user)
-    return ApiResponse(data=_read(db, row, current_digest=row.snapshot_digest))
+    return ApiResponse(data=_read(row, current_digest=_current_digest_for_row(db, row)))
 
 
-@router.get(
-    "/api/scorecards/{scorecard_id}/dimensions/{dimension_key}",
-    response_model=ApiResponse[dict],
-)
+@router.get("/api/scorecards/{scorecard_id}/dimensions/{dimension_key}")
 def get_scorecard_dimension(
     scorecard_id: UUID, dimension_key: str, db: DbSession, user: CurrentUser
 ) -> ApiResponse[dict]:

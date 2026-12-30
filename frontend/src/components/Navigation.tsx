@@ -33,6 +33,7 @@ export default function Navigation() {
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href={dashboardHref}>Dashboard</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/workspace">Workspace</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/verification">Verification</Link>
+            <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/investigate">Investigate</Link>
             {canReview && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/review">Review queue</Link>}
             {role === "admin" && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/admin/dashboard">Admin</Link>}
             <span className="hidden rounded-full border border-white/10 bg-white/[.04] px-3 py-1.5 text-xs text-slate-300 md:inline-flex" title={role ? `Server profile role: ${role}` : "Role profile is not available"}>

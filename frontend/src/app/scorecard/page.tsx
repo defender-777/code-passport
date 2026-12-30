@@ -56,6 +56,16 @@ function attributionExplanation(claim: string): string {
   return "The available evidence does not support a human or AI attribution claim, so no attribution is asserted.";
 }
 
+function runNotice(reused: boolean, mode: "generate" | "recalculate"): string {
+  if (reused) {
+    return "The stored scorecard already matches this evidence snapshot; no duplicate was created.";
+  }
+  if (mode === "generate") {
+    return "Scorecard generated from the current evidence snapshot.";
+  }
+  return "Scorecard recalculated against the current evidence snapshot.";
+}
+
 function statusTone(status: string): string {
   if (status === "satisfied" || status === "evidence_backed") return "text-emerald-200";
   if (status === "partial" || status === "partially_evidenced") return "text-amber-100";
@@ -255,13 +265,7 @@ function ScorecardContent() {
             : await recalculateDevelopmentPassportScorecard(subject.id);
       }
       setScorecard(result);
-      setNotice(
-        result.reused
-          ? "The stored scorecard already matches this evidence snapshot; no duplicate was created."
-          : mode === "generate"
-            ? "Scorecard generated from the current evidence snapshot."
-            : "Scorecard recalculated against the current evidence snapshot.",
-      );
+      setNotice(runNotice(result.reused, mode));
       const page =
         subject.kind === "artifact"
           ? await listArtifactScorecards(subject.id, 20, 0)

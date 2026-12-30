@@ -580,7 +580,7 @@ def _rekor_snapshot(attestation: Attestation | None) -> dict[str, Any]:
         return payload
     import base64
 
-    from crypto.rekor_proof import RekorProofError, verify_rekor_inclusion
+    from crypto.rekor_proof import verify_rekor_inclusion
 
     try:
         verify_rekor_inclusion(
@@ -592,7 +592,7 @@ def _rekor_snapshot(attestation: Attestation | None) -> dict[str, Any]:
             expected_origin=settings.rekor_origin,
         )
         payload["offline_reverification"] = "inclusion_verified"
-    except (RekorProofError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:  # RekorProofError derives from ValueError
         payload["offline_reverification"] = "invalid"
         payload["error"] = str(exc)
     return payload

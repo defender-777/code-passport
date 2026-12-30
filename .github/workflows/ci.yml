@@ -91,7 +91,7 @@ jobs:
       # Coverage tooling is intentionally installed outside the hash lock: it
       # is a reporting tool, not a runtime or test dependency of the project.
       - name: Install coverage tooling
-        run: 'python -m pip install --disable-pip-version-check --only-binary :all: "pytest-cov>=7.0.0,<8"'
+        run: 'python -m pip install --disable-pip-version-check --only-binary :all: "coverage==7.18.1" "pytest-cov==7.1.0"'
       - name: Run complete pytest suite with coverage
         env:
           PYTHONPATH: backend
@@ -113,7 +113,7 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
-          curl -sSLo /tmp/sonar-scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-11.1.0.7347-linux.zip
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --output /tmp/sonar-scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-11.1.0.7347-linux.zip
           unzip -q -o /tmp/sonar-scanner.zip -d /tmp
           /tmp/sonar-scanner-11.1.0.7347-linux/bin/sonar-scanner
 

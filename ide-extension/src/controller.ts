@@ -51,7 +51,7 @@ import {
   parseLineRanges,
 } from "./core/attribution";
 import { MAX_HASH_BYTES } from "./core/hash";
-import { readFile, stat } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { resolve as resolvePath, isAbsolute } from "node:path";
 
 const ACTIVE_SESSION_KEY = "codePassport.activeSession.v1";
@@ -1843,14 +1843,13 @@ export class PassportController implements vscode.Disposable {
           continue;
         }
         try {
-          const info = await stat(candidate);
-          if (info.size > MAX_HASH_BYTES) {
+          content = await this.readBoundedText(candidate);
+          if (content === null) {
             this.logger.warn(
               `Skipping attribution snapshot for ${change.relativePath}: file exceeds hash size limit`,
             );
             continue;
           }
-          content = await readFile(candidate, "utf8");
         } catch (error) {
           this.logger.warn(
             `Could not read ${change.relativePath} for attribution`,
@@ -1883,6 +1882,24 @@ export class PassportController implements vscode.Disposable {
     }
   }
 
+  /**
+   * Reads a small file from one open handle, returning null when it exceeds
+   * the hash size limit. One handle avoids any check-then-read race.
+   */
+  private async readBoundedText(candidate: string): Promise<string | null> {
+    const handle = await open(candidate, "r");
+    try {
+      const buffer = Buffer.alloc(MAX_HASH_BYTES + 1);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead > MAX_HASH_BYTES) {
+        return null;
+      }
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  }
+
   /** Reads the current content of confirmed agent paths for line-level scope. */
   private async readConfirmedFiles(
     root: string,
@@ -1896,11 +1913,10 @@ export class PassportController implements vscode.Disposable {
         continue;
       }
       try {
-        const info = await stat(candidate);
-        if (info.size > MAX_HASH_BYTES) {
-          continue;
+        const content = await this.readBoundedText(candidate);
+        if (content !== null) {
+          files.push({ path, content });
         }
-        files.push({ path, content: await readFile(candidate, "utf8") });
       } catch {
         // A path that does not exist locally simply has no line-level scope.
       }

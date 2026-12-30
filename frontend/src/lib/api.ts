@@ -620,3 +620,212 @@ export interface ScorecardDimensionExplanation {
 export async function getScorecardDimension(scorecardId: string, dimensionKey: string): Promise<ScorecardDimensionExplanation> {
   return request(`/api/scorecards/${encodeURIComponent(scorecardId)}/dimensions/${encodeURIComponent(dimensionKey)}`);
 }
+
+export type InvestigationType = "commit" | "file" | "bug_description" | "regression";
+
+export interface InvestigationRequest {
+  investigation_type: InvestigationType;
+  commit_sha?: string;
+  base_commit?: string;
+  head_commit?: string;
+  file_path?: string;
+  bug_description?: string;
+  error_message?: string;
+  stack_trace?: string;
+  repository_identifier?: string;
+}
+
+export interface InvestigationEvidenceRef {
+  kind: string;
+  id: string;
+  detail?: string | null;
+}
+
+export interface InvestigationAffectedFile {
+  path: string;
+  change_types: string[];
+  commit_shas: string[];
+  evidence_event_ids: string[];
+  matched_by: string[];
+}
+
+export interface InvestigationCommit {
+  commit_sha: string;
+  short_sha: string;
+  relation:
+    | "requested"
+    | "ancestor"
+    | "regression_range"
+    | "changed_file"
+    | "file_activity_reference"
+    | "shared_file"
+    | "keyword_match"
+    | "base_commit";
+  certainty: "confirmed" | "probable" | "unknown";
+  evidence_status:
+    | "independently_recorded"
+    | "event_referenced"
+    | "parent_reference"
+    | "session_boundary_reference"
+    | "unknown";
+  basis: string;
+  git_branch: string | null;
+  occurred_at: string | null;
+  parent_shas: string[];
+  changed_paths: Array<{ path: string; change_type: string; previous_path: string | null }>;
+  stats: { files_changed: number; insertions: number; deletions: number } | null;
+  evidence_event_ids: string[];
+  parent_reference_child_shas: string[];
+  parent_reference_event_ids: string[];
+  session_ids: string[];
+}
+
+export interface InvestigationCodeChange {
+  commit_sha: string;
+  path: string;
+  previous_path: string | null;
+  change_type: string;
+  description: string;
+  certainty: "confirmed" | "probable";
+  basis: string;
+  diff_available: boolean;
+  evidence_event_ids: string[];
+}
+
+export interface InvestigationSessionOrigin {
+  session: DevelopmentSessionRead;
+  certainty: "confirmed" | "probable";
+  file_activity_confirmed: boolean;
+  code_introduction_established: false;
+  correlation_basis: Array<{ basis: string; description: string; certainty: string; establishes: "commit_link" | "file_activity" | "keyword_activity" | "ancestry"; commit_sha: string | null; evidence_event_ids: string[] }>;
+  related_commits: string[];
+  evidence: Array<{ event_id: string; event_type: string; occurred_at: string; summary: string; relative_path: string | null; commit_sha: string | null }>;
+  total_events: number;
+  integrity_status: string;
+}
+
+export interface InvestigationAgentEntry {
+  evidence_event_id: string;
+  session_id: string;
+  agent_name: string;
+  agent_version: string | null;
+  event_kind: string;
+  classification: string;
+  classification_basis: string;
+  directly_observed: boolean;
+  user_confirmed: boolean;
+  model_id: string | null;
+  model_identification_provenance: string;
+  affected_paths: string[];
+  overlapping_changed_paths: string[];
+  occurred_at: string;
+  link_basis: string;
+  link_certainty: "confirmed" | "probable";
+}
+
+export interface InvestigationTestExecution {
+  evidence_event_id: string;
+  session_id: string;
+  command_label: string | null;
+  task_id: string | null;
+  occurred_at: string;
+  exit_status: number | null;
+  success: boolean;
+  commit_sha: string | null;
+  git_branch: string | null;
+  association: "same_commit" | "linked_session";
+  association_certainty: "confirmed" | "probable";
+  subsequent_to_target_commit: boolean | null;
+  coverage_certainty: "unknown";
+}
+
+export interface InvestigationReviewRecord {
+  artifact_id: string;
+  passport_id: string;
+  language: string | null;
+  content_hash: string;
+  authorship_type: string;
+  approval_status: string;
+  link_basis: string[];
+  linked_session_ids: string[];
+  review_decisions: Array<{ audit_id: string; decision: string; reviewer_username: string | null; reason: string | null; created_at: string }>;
+  reviewer_approval_status: string;
+  owner_attestation_status: "attested" | "not_attested";
+  attestations: Array<{ attestation_id: string; created_at: string; rekor_status: string; rekor_verified: boolean }>;
+  artifact_verification_status: string;
+  separation_note: string;
+}
+
+export interface InvestigationResult {
+  investigation_id: string;
+  generated_at: string;
+  input: {
+    investigation_type: InvestigationType;
+    commit_sha: string | null;
+    resolved_commit_sha: string | null;
+    commit_resolution_kind: string | null;
+    base_commit: string | null;
+    resolved_base_commit: string | null;
+    base_resolution_kind: string | null;
+    head_commit: string | null;
+    resolved_head_commit: string | null;
+    head_resolution_kind: string | null;
+    file_path: string | null;
+    bug_description: string | null;
+    error_message: string | null;
+    stack_trace: string | null;
+    repository_identifier: string | null;
+    extracted_path_hints: string[];
+    extracted_keywords: string[];
+  };
+  overview: {
+    input_summary: string;
+    repository_identifiers: string[];
+    affected_files: InvestigationAffectedFile[];
+    relevant_commits: InvestigationCommit[];
+    regression_range_complete: boolean | null;
+    regression_incomplete_reasons: string[];
+  };
+  code_changes: InvestigationCodeChange[];
+  code_change_limitations: string[];
+  development_origin: {
+    linkage_status: "linked_confirmed" | "linked_probable" | "not_linked";
+    sessions: InvestigationSessionOrigin[];
+    limitations: string[];
+  };
+  ai_contribution: {
+    entries: InvestigationAgentEntry[];
+    agent_identities: string[];
+    model_evidence: Array<{ model_id: string; identification_provenance: string; agent_names: string[]; evidence_event_ids: string[] }>;
+    entries_without_model: number;
+    human_ai_attribution: string;
+    attribution_note: string;
+    limitations: string[];
+  };
+  tests: {
+    executions: InvestigationTestExecution[];
+    missing_test_evidence: boolean;
+    notes: string[];
+  };
+  review: {
+    artifacts: InvestigationReviewRecord[];
+    development_passports: Array<{ development_passport_id: string; passport_id: string; title: string; submitted_at: string | null; artifact_id: string | null; session_ids: string[] }>;
+    limitations: string[];
+  };
+  evidence_gaps: Array<{ code: string; message: string; severity: string; related: InvestigationEvidenceRef[] }>;
+  conclusion: {
+    confirmed_findings: Array<{ statement: string; certainty: "confirmed"; basis: string; evidence_refs: InvestigationEvidenceRef[] }>;
+    probable_correlations: Array<{ statement: string; certainty: "probable"; basis: string; evidence_refs: InvestigationEvidenceRef[] }>;
+    unresolved_questions: string[];
+  };
+  graph: {
+    nodes: Array<{ node_id: string; kind: string; label: string; certainty: string; attributes: Record<string, unknown>; navigation: Record<string, unknown> }>;
+    edges: Array<{ source: string; target: string; relationship: string; certainty: string; basis: string; establishes: string | null; evidence_event_ids: string[] }>;
+    reused_evidence_identifiers: string[];
+    notes: string[];
+  };
+}
+
+export async function investigateBugOrigin(input: InvestigationRequest): Promise<InvestigationResult> {
+  return request("/api/investigations", { method: "POST", body: JSON.stringify(input) });
+}

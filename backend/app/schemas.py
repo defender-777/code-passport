@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from typing import Generic, Literal, TypeVar
 from uuid import UUID
@@ -284,6 +285,7 @@ class ProvenanceAnalyzeResult(BaseModel):
 
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 _COMMIT_SHA_PATTERN = r"^[a-f0-9]{40}([a-f0-9]{24})?$"
+_COMMIT_SHA_FULL_PATTERN = re.compile(r"^[a-f0-9]{40}([a-f0-9]{24})?$")
 _EVENT_ID_PATTERN = r"^[A-Za-z0-9_.:-]+$"
 _SOURCE_PATTERN = r"^[A-Za-z0-9_.:-]+$"
 _SESSION_PATH_EVENT_TYPES = {
@@ -396,6 +398,19 @@ class CommitDetails(BaseModel):
     changed_paths_truncated: bool = False
     stats: CommitStats
     is_merge: bool = False
+    parent_shas: list[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("parent_shas")
+    @classmethod
+    def validate_parent_shas(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for sha in value:
+            candidate = sha.strip().lower()
+            if not _COMMIT_SHA_FULL_PATTERN.fullmatch(candidate):
+                raise ValueError("parent_shas must contain 40 or 64 character SHAs")
+            if candidate not in normalized:
+                normalized.append(candidate)
+        return normalized
 
 
 class OperationDetails(BaseModel):
@@ -1017,3 +1032,436 @@ class ScorecardList(BaseModel):
     total: int
     limit: int
     offset: int
+# ---------------------------------------------------------------------------
+# Bug-to-origin investigation
+# ---------------------------------------------------------------------------
+
+_INVESTIGATION_COMMIT_PATTERN = r"^[0-9a-fA-F]{7,64}$"
+
+
+def _normalize_investigation_path(value: str) -> str:
+    normalized = value.strip()
+    if normalized.startswith("./"):
+        normalized = normalized[2:]
+    return _validate_relative_path(normalized, allow_root=False)
+
+
+class InvestigationCreate(BaseModel):
+    """Investigation request. Only the fields relevant to the chosen input type
+    are required; every other field is optional supporting context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_type: Literal["commit", "file", "bug_description", "regression"]
+    commit_sha: str | None = Field(default=None, pattern=_INVESTIGATION_COMMIT_PATTERN)
+    base_commit: str | None = Field(default=None, pattern=_INVESTIGATION_COMMIT_PATTERN)
+    head_commit: str | None = Field(default=None, pattern=_INVESTIGATION_COMMIT_PATTERN)
+    file_path: str | None = Field(default=None, max_length=1024)
+    bug_description: str | None = Field(default=None, min_length=3, max_length=4000)
+    error_message: str | None = Field(default=None, max_length=4000)
+    stack_trace: str | None = Field(default=None, max_length=8000)
+    repository_identifier: str | None = Field(default=None, max_length=255)
+
+    @field_validator(
+        "commit_sha",
+        "base_commit",
+        "head_commit",
+        mode="before",
+    )
+    @classmethod
+    def normalize_commit_fields(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("file_path")
+    @classmethod
+    def validate_file_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_investigation_path(value)
+
+    @field_validator("repository_identifier")
+    @classmethod
+    def validate_repository_identifier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _reject_blank_text(value, "repository_identifier")
+
+    @field_validator("bug_description", "error_message", "stack_trace")
+    @classmethod
+    def reject_blank_text_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def validate_investigation_shape(self) -> InvestigationCreate:
+        if self.investigation_type == "commit" and self.commit_sha is None:
+            raise ValueError("commit_sha is required for a commit investigation")
+        if self.investigation_type == "file" and self.file_path is None:
+            raise ValueError("file_path is required for a file investigation")
+        if (
+            self.investigation_type == "bug_description"
+            and self.bug_description is None
+            and self.error_message is None
+            and self.stack_trace is None
+        ):
+            raise ValueError(
+                "bug_description, error_message or stack_trace is required for a "
+                "bug description investigation"
+            )
+        if self.investigation_type == "regression":
+            if self.base_commit is None or self.head_commit is None:
+                raise ValueError(
+                    "base_commit and head_commit are required for a regression "
+                    "investigation"
+                )
+            if self.base_commit == self.head_commit:
+                raise ValueError("base_commit and head_commit must differ")
+        return self
+
+
+class InvestigationInputEcho(BaseModel):
+    investigation_type: Literal["commit", "file", "bug_description", "regression"]
+    commit_sha: str | None = None
+    resolved_commit_sha: str | None = None
+    commit_resolution_kind: str | None = None
+    base_commit: str | None = None
+    resolved_base_commit: str | None = None
+    base_resolution_kind: str | None = None
+    head_commit: str | None = None
+    resolved_head_commit: str | None = None
+    head_resolution_kind: str | None = None
+    file_path: str | None = None
+    bug_description: str | None = None
+    error_message: str | None = None
+    stack_trace: str | None = None
+    repository_identifier: str | None = None
+    extracted_path_hints: list[str] = Field(default_factory=list)
+    extracted_keywords: list[str] = Field(default_factory=list)
+
+
+class EvidenceRef(BaseModel):
+    kind: Literal[
+        "evidence_event",
+        "development_session",
+        "git_commit",
+        "artifact",
+        "development_passport",
+        "review_decision",
+        "attestation",
+        "file",
+    ]
+    id: str
+    detail: str | None = None
+
+
+class AffectedFile(BaseModel):
+    path: str
+    change_types: list[str] = Field(default_factory=list)
+    commit_shas: list[str] = Field(default_factory=list)
+    evidence_event_ids: list[str] = Field(default_factory=list)
+    matched_by: list[str] = Field(default_factory=list)
+
+
+class RelevantCommit(BaseModel):
+    commit_sha: str
+    short_sha: str
+    relation: Literal[
+        "requested",
+        "ancestor",
+        "regression_range",
+        "changed_file",
+        "file_activity_reference",
+        "shared_file",
+        "keyword_match",
+        "base_commit",
+    ]
+    certainty: Literal["confirmed", "probable", "unknown"]
+    evidence_status: Literal[
+        "independently_recorded",
+        "event_referenced",
+        "parent_reference",
+        "session_boundary_reference",
+        "unknown",
+    ] = "unknown"
+    basis: str
+    repository_identifiers: list[str] = Field(default_factory=list)
+    git_branch: str | None = None
+    parent_shas: list[str] = Field(default_factory=list)
+    occurred_at: datetime | None = None
+    changed_paths: list[CommitChangedPath] = Field(default_factory=list)
+    changed_paths_truncated: bool = False
+    stats: CommitStats | None = None
+    is_merge: bool = False
+    evidence_event_ids: list[str] = Field(default_factory=list)
+    parent_reference_child_shas: list[str] = Field(default_factory=list)
+    parent_reference_event_ids: list[str] = Field(default_factory=list)
+    session_ids: list[str] = Field(default_factory=list)
+
+
+class InvestigationOverview(BaseModel):
+    input_summary: str
+    repository_identifiers: list[str] = Field(default_factory=list)
+    affected_files: list[AffectedFile] = Field(default_factory=list)
+    relevant_commits: list[RelevantCommit] = Field(default_factory=list)
+    regression_range_complete: bool | None = None
+    regression_incomplete_reasons: list[str] = Field(default_factory=list)
+
+
+class CodeChangeRegion(BaseModel):
+    commit_sha: str
+    path: str
+    previous_path: str | None = None
+    change_type: str
+    description: str
+    certainty: Literal["confirmed", "probable"] = "confirmed"
+    basis: str
+    diff_available: bool = False
+    evidence_event_ids: list[str] = Field(default_factory=list)
+
+
+class SessionEvidenceRef(BaseModel):
+    event_id: str
+    event_type: str
+    occurred_at: datetime
+    summary: str
+    relative_path: str | None = None
+    commit_sha: str | None = None
+
+
+class CorrelationBasisItem(BaseModel):
+    basis: str
+    description: str
+    certainty: Literal["confirmed", "probable"]
+    establishes: Literal[
+        "commit_link",
+        "file_activity",
+        "keyword_activity",
+        "ancestry",
+    ] = "commit_link"
+    commit_sha: str | None = None
+    evidence_event_ids: list[str] = Field(default_factory=list)
+
+
+class SessionOrigin(BaseModel):
+    """Session origin assessment.
+
+    ``certainty`` describes the origin relationship only: "confirmed" requires
+    a direct recorded commit-to-session relationship; a session linked through
+    file activity alone stays a "probable" origin candidate. ``certainty``
+    never asserts that a session introduced a bug or specific code.
+    """
+
+    session: DevelopmentSessionRead
+    certainty: Literal["confirmed", "probable"]
+    file_activity_confirmed: bool = False
+    code_introduction_established: Literal[False] = False
+    correlation_basis: list[CorrelationBasisItem] = Field(default_factory=list)
+    related_commits: list[str] = Field(default_factory=list)
+    evidence: list[SessionEvidenceRef] = Field(default_factory=list)
+    total_events: int = 0
+    integrity_status: str = "empty"
+    integrity_issues: list[ValidationIssue] = Field(default_factory=list)
+
+
+class DevelopmentOrigin(BaseModel):
+    linkage_status: Literal["linked_confirmed", "linked_probable", "not_linked"]
+    sessions: list[SessionOrigin] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class AIContributionEntry(BaseModel):
+    evidence_event_id: str
+    session_id: UUID
+    agent_name: str
+    agent_version: str | None = None
+    agent_session_id: str | None = None
+    event_kind: str
+    classification: str
+    classification_basis: str
+    directly_observed: bool = False
+    user_confirmed: bool = False
+    model_id: str | None = None
+    model_identification_provenance: Literal["reported_in_agent_event", "unknown"] = (
+        "unknown"
+    )
+    affected_paths: list[str] = Field(default_factory=list)
+    overlapping_changed_paths: list[str] = Field(default_factory=list)
+    occurred_at: datetime
+    link_basis: str
+    link_certainty: Literal["confirmed", "probable"]
+
+
+class ModelEvidence(BaseModel):
+    model_id: str
+    identification_provenance: str = "reported_in_agent_event"
+    agent_names: list[str] = Field(default_factory=list)
+    evidence_event_ids: list[str] = Field(default_factory=list)
+
+
+class AIContribution(BaseModel):
+    entries: list[AIContributionEntry] = Field(default_factory=list)
+    agent_identities: list[str] = Field(default_factory=list)
+    model_evidence: list[ModelEvidence] = Field(default_factory=list)
+    entries_without_model: int = 0
+    human_ai_attribution: Literal["inconclusive"] = "inconclusive"
+    attribution_note: str
+    limitations: list[str] = Field(default_factory=list)
+
+
+class TestExecution(BaseModel):
+    evidence_event_id: str
+    session_id: UUID
+    command_label: str | None = None
+    task_id: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    occurred_at: datetime
+    exit_status: int | None = None
+    success: bool
+    commit_sha: str | None = None
+    git_branch: str | None = None
+    source: str | None = None
+    association: Literal["same_commit", "linked_session"]
+    association_certainty: Literal["confirmed", "probable"]
+    subsequent_to_target_commit: bool | None = None
+    coverage_certainty: Literal["unknown"] = "unknown"
+
+
+class TestEvidence(BaseModel):
+    executions: list[TestExecution] = Field(default_factory=list)
+    missing_test_evidence: bool = True
+    notes: list[str] = Field(default_factory=list)
+
+
+class ReviewDecisionRecord(BaseModel):
+    audit_id: UUID
+    decision: str
+    reviewer_id: UUID
+    reviewer_username: str | None = None
+    reason: str | None = None
+    created_at: datetime
+
+
+class AttestationRecord(BaseModel):
+    attestation_id: UUID
+    created_at: datetime
+    rekor_status: str
+    rekor_verified: bool
+    rekor_uuid: str | None = None
+
+
+class ArtifactReviewRecord(BaseModel):
+    artifact_id: UUID
+    passport_id: str
+    language: str | None = None
+    content_hash: str
+    authorship_type: str
+    approval_status: str
+    link_basis: list[str] = Field(default_factory=list)
+    linked_session_ids: list[str] = Field(default_factory=list)
+    review_decisions: list[ReviewDecisionRecord] = Field(default_factory=list)
+    reviewer_approval_status: Literal[
+        "approved", "rejected", "pending", "not_required", "none"
+    ] = "none"
+    owner_attestation_status: Literal["attested", "not_attested"] = "not_attested"
+    attestations: list[AttestationRecord] = Field(default_factory=list)
+    artifact_verification_status: str = "not_attested"
+    separation_note: str = (
+        "Reviewer approval is an independent review decision; owner attestation "
+        "is issued by the artifact owner and does not replace reviewer approval."
+    )
+
+
+class DevelopmentPassportRef(BaseModel):
+    development_passport_id: UUID
+    passport_id: str
+    title: str
+    submitted_at: datetime | None = None
+    artifact_id: UUID | None = None
+    session_ids: list[str] = Field(default_factory=list)
+
+
+class ReviewAndVerification(BaseModel):
+    artifacts: list[ArtifactReviewRecord] = Field(default_factory=list)
+    development_passports: list[DevelopmentPassportRef] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class EvidenceGap(BaseModel):
+    code: str
+    message: str
+    severity: Literal["info", "warning"] = "warning"
+    related: list[EvidenceRef] = Field(default_factory=list)
+
+
+class Finding(BaseModel):
+    statement: str
+    certainty: Literal["confirmed", "probable"]
+    basis: str
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
+
+
+class InvestigationConclusion(BaseModel):
+    confirmed_findings: list[Finding] = Field(default_factory=list)
+    probable_correlations: list[Finding] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
+
+
+class GraphNode(BaseModel):
+    node_id: str
+    kind: Literal[
+        "investigation",
+        "git_commit",
+        "changed_file",
+        "code_artifact",
+        "development_session",
+        "development_passport",
+        "agent_identity",
+        "model_metadata",
+        "evidence_event",
+        "test_execution",
+        "reviewer_decision",
+        "owner_attestation",
+    ]
+    label: str
+    certainty: Literal["confirmed", "probable", "unknown"] = "confirmed"
+    attributes: dict = Field(default_factory=dict)
+    navigation: dict = Field(default_factory=dict)
+
+
+class GraphEdge(BaseModel):
+    source: str
+    target: str
+    relationship: str
+    certainty: Literal["confirmed", "probable", "unknown"]
+    basis: str
+    establishes: str | None = None
+    evidence_event_ids: list[str] = Field(default_factory=list)
+
+
+class InvestigationGraph(BaseModel):
+    nodes: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+    reused_evidence_identifiers: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class InvestigationResult(BaseModel):
+    investigation_id: str
+    generated_at: datetime
+    input: InvestigationInputEcho
+    overview: InvestigationOverview
+    code_changes: list[CodeChangeRegion] = Field(default_factory=list)
+    code_change_limitations: list[str] = Field(default_factory=list)
+    development_origin: DevelopmentOrigin
+    ai_contribution: AIContribution
+    tests: TestEvidence
+    review: ReviewAndVerification
+    evidence_gaps: list[EvidenceGap] = Field(default_factory=list)
+    conclusion: InvestigationConclusion
+    graph: InvestigationGraph

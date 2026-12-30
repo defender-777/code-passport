@@ -16,6 +16,6 @@ dist/
 # Example / local outputs
 out/
 
-# Coverage artifacts
+# Test coverage reports
 .coverage
 coverage.xml

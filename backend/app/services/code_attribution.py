@@ -11,9 +11,10 @@ Rules enforced here:
   a client-supplied provenance is never trusted, so ``user_confirmed`` or
   ``inferred`` evidence can never become ``verified``;
 * combining evidence takes the *weakest* provenance (never promotes);
-* a file save event proves activity only — it never establishes authorship of
-  a whole file or of untouched lines; it attributes only the lines a mapped
-  diff shows were added or replaced by that edit;
+* a file modification event proves activity only — it never establishes
+  authorship: a filesystem change may come from a person, an agent, a
+  formatter or a build process, so changed lines without explicit line-scoped
+  confirmation stay ``unknown``;
 * line-scoped claims carry validated 1-based positions, so two identical lines
   are never conflated: a claim for one occurrence never covers another;
 * lines that no recorded evidence accounts for stay ``unknown`` — a commit
@@ -68,10 +69,8 @@ AGENT_CLAIM_CLASSIFICATIONS = frozenset(
     {"DIRECT_AGENT_EVENT", "USER_CONFIRMED_AGENT_ACTIVITY"}
 )
 
-# A save/modify event proves an edit happened. It attributes only the lines the
-# mapped diff shows the edit introduced — never untouched lines and never a
-# newly created file.
-HUMAN_EDIT_EVENT_TYPES = frozenset({"file_modified"})
+# Only explicitly confirmed authorship produces claims. File activity events
+# (created/modified/renamed/deleted) and commits never establish authorship.
 CONFIRMED_AUTHORSHIP_EVENT = "authorship_confirmed"
 
 
@@ -154,12 +153,15 @@ class AttributionResult:
 
 @dataclass
 class ClaimSet:
-    """Claims derived from recorded evidence for one revision."""
+    """Claims derived from recorded evidence for one revision.
+
+    Recording that a file changed is not evidence of who changed it: file
+    activity events never produce a claim here.
+    """
 
     claims: list[EvidenceClaim] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
     unscoped_events: list[str] = field(default_factory=list)
-    human_edit_observed: bool = False
 
 
 def region_hash(line_hashes: Sequence[str]) -> str:
@@ -418,11 +420,11 @@ def claims_from_evidence(
       produce an agent claim — exact (validated) line positions when the event
       carries line scopes, or file-scoped only when it names this exact content;
     * ``authorship_confirmed`` events produce a developer-confirmed claim for
-      the validated line positions they name;
-    * ``file_modified`` events do not produce authorship claims at all; a
-      matching event only marks that an observed human edit happened, which the
-      mapper applies to lines the diff shows the edit introduced;
-    * ``file_created`` and ``commit_created`` events establish no authorship.
+      the validated line positions they name — human or AI agent;
+    * ``file_modified``, ``file_created`` and ``commit_created`` events
+      establish no authorship: a filesystem change may come from a person, an
+      agent, a formatter or a build process, so changed lines without explicit
+      line-scoped evidence stay ``unknown``.
     """
     paths = {relative_path}
     if previous_relative_path:
@@ -450,11 +452,6 @@ def claims_from_evidence(
                 file_digest=file_digest,
                 claim_set=claim_set,
             )
-        elif (
-            event_type in HUMAN_EDIT_EVENT_TYPES
-            and event.get("content_sha256") == file_digest
-        ):
-            claim_set.human_edit_observed = True
     return claim_set
 
 
@@ -481,9 +478,7 @@ def claims_from_generation_record(
     ]
 
 
-def evidence_signature(
-    claims: Iterable[EvidenceClaim], *, human_edit_observed: bool
-) -> str:
+def evidence_signature(claims: Iterable[EvidenceClaim]) -> str:
     """Deterministic digest of the evidence snapshot behind a revision."""
     parts = [
         "|".join(
@@ -501,7 +496,6 @@ def evidence_signature(
         for claim in claims
     ]
     parts.sort()
-    parts.append(f"human_edit_observed={human_edit_observed}")
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -597,12 +591,8 @@ def _claims_at(
     return agent_claims, human_claims
 
 
-def _classify_new_line(
-    index: int,
-    claims: Sequence[EvidenceClaim],
-    *,
-    human_edit_observed: bool,
-) -> _LineDisposition:
+def _classify_new_line(index: int, claims: Sequence[EvidenceClaim]) -> _LineDisposition:
+    """Classify an added line from explicit line-scoped evidence only."""
     agent_claims, human_claims = _claims_at(claims, index)
     if agent_claims and human_claims:
         return _unknown_disposition("conflicting_evidence", lineage="new")
@@ -614,15 +604,6 @@ def _classify_new_line(
         disposition = _merge_claims(human_claims)
         disposition.lineage = "new"
         return disposition
-    if human_edit_observed:
-        return _LineDisposition(
-            contribution_type="human_written",
-            contributor_type="human",
-            provenance="observed",
-            basis="observed_human_edit_inserted_lines",
-            confidence=CONFIDENCE_BY_PROVENANCE["observed"],
-            lineage="new",
-        )
     return _unknown_disposition("no_recorded_evidence_for_lines", lineage="new")
 
 
@@ -677,10 +658,14 @@ def _derived_from_region(
     region: AttributionRegion,
     index: int,
     claims: Sequence[EvidenceClaim],
-    *,
-    human_edit_observed: bool,
 ) -> _LineDisposition:
-    """Classify a line that replaces a previously attributed region."""
+    """Classify a line that replaces a previously attributed region.
+
+    Only explicit line-scoped evidence can establish who wrote the replacing
+    lines. A filesystem modification alone is not evidence of human
+    authorship, so without a claim the line stays unknown; the lineage link to
+    the replaced region is kept so history is never lost.
+    """
     agent_claims, human_claims = _claims_at(claims, index)
     if agent_claims and human_claims:
         return _unknown_disposition(
@@ -702,15 +687,6 @@ def _derived_from_region(
             evidence_event_ids=merged.evidence_event_ids,
             session_id=merged.session_id,
         )
-    if human_edit_observed:
-        return _human_with_lineage(
-            region,
-            None,
-            provenance="observed",
-            basis="observed_human_modification_of_attributed_region",
-        )
-    # No recorded edit event accounts for the change: never credit the commit
-    # author. The lineage link is kept, the classification stays unknown.
     return _unknown_disposition(
         "unaccounted_modification", source=_previous_region_id(region)
     )
@@ -1042,28 +1018,19 @@ def _map_parent(
             )
 
 
-def _classify_unmapped(
-    state: _MappingState,
-    claims: Sequence[EvidenceClaim],
-    *,
-    human_edit_observed: bool,
-) -> None:
+def _classify_unmapped(state: _MappingState, claims: Sequence[EvidenceClaim]) -> None:
     for index in range(state.count):
         if state.dispositions[index] is not None or index in state.conflicts:
             continue
         origin = state.replaced_from[index]
         region = _dominant_region(origin or [])
         if region is not None:
-            disposition = _derived_from_region(
-                region, index, claims, human_edit_observed=human_edit_observed
-            )
+            disposition = _derived_from_region(region, index, claims)
             disposition.source_attribution_id = _previous_region_id(region)
             state.dispositions[index] = disposition
             state.lineage[index] = disposition.lineage
             continue
-        state.dispositions[index] = _classify_new_line(
-            index, claims, human_edit_observed=human_edit_observed
-        )
+        state.dispositions[index] = _classify_new_line(index, claims)
         state.lineage[index] = "new"
 
 
@@ -1153,7 +1120,6 @@ def compute_revision_attribution(
     *,
     new_line_hashes: Sequence[str],
     claims: Sequence[EvidenceClaim],
-    human_edit_observed: bool = False,
     previous: Sequence[PreviousRevision] = (),
     renamed_from: str | None = None,
 ) -> AttributionResult:
@@ -1163,7 +1129,7 @@ def compute_revision_attribution(
     for parent in previous:
         if parent is not None:
             _map_parent(state, parent, new_hashes)
-    _classify_unmapped(state, claims, human_edit_observed=human_edit_observed)
+    _classify_unmapped(state, claims)
     regions = _group_regions(state, new_hashes)
     events = _history_events(state, regions, renamed_from)
     classification, file_provenance, coverage = summarize_regions(regions)

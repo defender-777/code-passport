@@ -65,7 +65,23 @@ def test_scenario_a_ai_file_with_one_human_edit(client):
         client,
         headers,
         session["id"],
-        [file_event(session["id"], "evt-file-a002", "src/big.py", file_digest(edited))],
+        [
+            confirmation_event(
+                session["id"],
+                "evt-confirm-a002",
+                "src/big.py",
+                [],
+                digest=file_digest(edited),
+                scopes=[
+                    {
+                        "start_line": line_number,
+                        "end_line": line_number,
+                        "line_hashes": [file_hashes([edited[line_number - 1]])[0]],
+                    }
+                    for line_number in (11, 43, 100)
+                ],
+            )
+        ],
     )
     second = capture(
         client,
@@ -93,7 +109,7 @@ def test_scenario_a_ai_file_with_one_human_edit(client):
     assert region_for_line(data, 1)["contribution_type"] == "ai_generated"
     assert region_for_line(data, 1)["provenance"] == "user_confirmed"
     assert region_for_line(data, 11)["contribution_type"] == "human_modified"
-    assert region_for_line(data, 11)["provenance"] == "observed"
+    assert region_for_line(data, 11)["provenance"] == "user_confirmed"
     assert region_for_line(data, 43)["contribution_type"] == "human_modified"
     assert region_for_line(data, 100)["contribution_type"] == "human_modified"
     assert data["summary"]["contribution_lines"]["human_written"] == 0
@@ -255,8 +271,20 @@ def test_scenario_e_mixed_authorship_regions_stay_independent(client):
         headers,
         session["id"],
         [
-            file_event(
-                session["id"], "evt-file-e002", "src/mixed.py", file_digest(mixed)
+            confirmation_event(
+                session["id"],
+                "evt-confirm-e002",
+                "src/mixed.py",
+                [],
+                digest=file_digest(mixed),
+                scopes=[
+                    {
+                        "start_line": line_number,
+                        "end_line": line_number,
+                        "line_hashes": [file_hashes([mixed[line_number - 1]])[0]],
+                    }
+                    for line_number in (2, 5)
+                ],
             )
         ],
     )
@@ -276,7 +304,7 @@ def test_scenario_e_mixed_authorship_regions_stay_independent(client):
     assert region_for_line(data, 3)["contribution_type"] == "ai_generated"
     assert region_for_line(data, 4)["contribution_type"] == "ai_generated"
     assert region_for_line(data, 5)["contribution_type"] == "human_written"
-    assert region_for_line(data, 5)["provenance"] == "observed"
+    assert region_for_line(data, 5)["provenance"] == "user_confirmed"
 
 
 # --- Priority 2: occurrence-aware line scopes -------------------------------
@@ -1099,3 +1127,405 @@ def test_attribution_capture_rejects_foreign_session(client):
         ]
         == 0
     )
+
+
+# --- Issue 1 regression: file activity never establishes authorship --------
+
+
+def test_file_modification_without_confirmation_is_not_human(client):
+    register(client, "auto1@example.com", "auto1user")
+    headers = auth(client, "auto1@example.com")
+    session = create_session(client, headers)
+    lines = ["alpha = 1", "beta = 2", "gamma = 3"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"], "evt-file-auto1", "src/auto.py", file_digest(lines)
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/auto.py",
+        lines,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+    assert region_types(first.json()["data"]) == ["unknown"]
+
+    # Several lines change and only a file_modified event is recorded.
+    changed = ["alpha = 1", "beta = 200", "gamma = 3", "delta = 4"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"], "evt-file-auto2", "src/auto.py", file_digest(changed)
+            )
+        ],
+    )
+    second = capture(
+        client,
+        headers,
+        session["id"],
+        "src/auto.py",
+        changed,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+    )
+    assert second.status_code == 201, second.text
+    data = second.json()["data"]
+    for line_number in (1, 2, 3, 4):
+        region = region_for_line(data, line_number)
+        assert region["contribution_type"] == "unknown"
+        assert region["contributor_type"] == "unknown"
+    assert data["summary"]["contribution_lines"]["human_written"] == 0
+    assert data["summary"]["contribution_lines"]["human_modified"] == 0
+
+
+def test_ai_generated_then_automatic_modification_stays_unknown(client):
+    register(client, "auto2@example.com", "auto2user")
+    headers = auth(client, "auto2@example.com")
+    session = create_session(client, headers)
+    generated = [
+        "def run():",
+        "    first = compute(1)",
+        "    second = compute(2)",
+        "    third = compute(3)",
+        "    fourth = compute(4)",
+        "    fifth = compute(5)",
+        "    sixth = compute(6)",
+        "    return fifth",
+    ]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-auto2",
+                "src/generated.py",
+                scopes=line_scopes("src/generated.py", generated),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/generated.py",
+        generated,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+    assert (
+        region_for_line(first.json()["data"], 1)["contribution_type"] == "ai_generated"
+    )
+
+    # An automated process rewrites two lines; only a file event is recorded.
+    auto_modified = list(generated)
+    auto_modified[1] = "    first = compute(10)"
+    auto_modified[7] = "    return sixth"
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"],
+                "evt-file-auto3",
+                "src/generated.py",
+                file_digest(auto_modified),
+            )
+        ],
+    )
+    second = capture(
+        client,
+        headers,
+        session["id"],
+        "src/generated.py",
+        auto_modified,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+    )
+    assert second.status_code == 201, second.text
+    data = second.json()["data"]
+    # Untouched lines keep AI attribution; the auto-modified lines are unknown,
+    # never reclassified as human_modified / human_written.
+    for line_number in (1, 3, 4, 5, 6, 7):
+        assert region_for_line(data, line_number)["contribution_type"] == "ai_generated"
+    for line_number in (2, 8):
+        region = region_for_line(data, line_number)
+        assert region["contribution_type"] == "unknown"
+        assert region["basis"] == "unaccounted_modification"
+        assert region["contributor_type"] != "human"
+    assert data["summary"]["contribution_lines"]["human_modified"] == 0
+    assert data["summary"]["contribution_lines"]["human_written"] == 0
+
+
+def test_ai_generated_then_confirmed_human_edit_only_confirmed_lines(client):
+    register(client, "auto3@example.com", "auto3user")
+    headers = auth(client, "auto3@example.com")
+    session = create_session(client, headers)
+    generated = ["def calc(a, b):", "    total = a + b", "    return total"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-auto3",
+                "src/calc.py",
+                scopes=line_scopes("src/calc.py", generated),
+            )
+        ],
+    )
+    assert (
+        capture(
+            client,
+            headers,
+            session["id"],
+            "src/calc.py",
+            generated,
+            commit_sha=COMMIT_1,
+            change_kind="created",
+        ).status_code
+        == 201
+    )
+    edited = ["def calc(a, b):", "    total = a + b  # reviewed", "    return total"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            confirmation_event(
+                session["id"],
+                "evt-confirm-auto3",
+                "src/calc.py",
+                [edited[1]],
+                start_line=2,
+                digest=file_digest(edited),
+            )
+        ],
+    )
+    second = capture(
+        client,
+        headers,
+        session["id"],
+        "src/calc.py",
+        edited,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+    )
+    assert second.status_code == 201, second.text
+    data = second.json()["data"]
+    assert region_for_line(data, 1)["contribution_type"] == "ai_generated"
+    modified = region_for_line(data, 2)
+    assert modified["contribution_type"] == "human_modified"
+    assert modified["provenance"] == "user_confirmed"
+    assert region_for_line(data, 3)["contribution_type"] == "ai_generated"
+
+
+def test_formatter_style_modification_is_not_human_authorship(client):
+    register(client, "auto4@example.com", "auto4user")
+    headers = auth(client, "auto4@example.com")
+    session = create_session(client, headers)
+    raw = [
+        "if (x) {",
+        "log(1)",
+        "log(2)",
+        "log(3)",
+        "log(4)",
+        "log(5)",
+        "}",
+    ]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-auto4",
+                "src/fmt.ts",
+                scopes=line_scopes("src/fmt.ts", raw),
+            )
+        ],
+    )
+    assert (
+        capture(
+            client,
+            headers,
+            session["id"],
+            "src/fmt.ts",
+            raw,
+            commit_sha=COMMIT_1,
+            change_kind="created",
+        ).status_code
+        == 201
+    )
+    # A formatter re-indents and re-wraps one line; only a file event exists.
+    formatted = list(raw)
+    formatted[1] = "  log(1);"
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"], "evt-file-auto5", "src/fmt.ts", file_digest(formatted)
+            )
+        ],
+    )
+    second = capture(
+        client,
+        headers,
+        session["id"],
+        "src/fmt.ts",
+        formatted,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+    )
+    assert second.status_code == 201, second.text
+    data = second.json()["data"]
+    for line_number in (1, 3, 4, 5, 6, 7):
+        assert region_for_line(data, line_number)["contribution_type"] == "ai_generated"
+    region = region_for_line(data, 2)
+    assert region["contribution_type"] == "unknown"
+    assert region["contributor_type"] != "human"
+
+
+def test_noop_save_event_changes_nothing(client):
+    register(client, "auto5@example.com", "auto5user")
+    headers = auth(client, "auto5@example.com")
+    session = create_session(client, headers)
+    lines = ["stable_one = 1", "stable_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [confirmation_event(session["id"], "evt-confirm-auto5", "src/noop.py", lines)],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/noop.py",
+        lines,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+    before = first.json()["data"]
+    # A second save event for the identical content: no attribution change.
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            file_event(
+                session["id"], "evt-file-auto6", "src/noop.py", file_digest(lines)
+            )
+        ],
+    )
+    second = capture(
+        client,
+        headers,
+        session["id"],
+        "src/noop.py",
+        lines,
+        commit_sha=COMMIT_1,
+        git_branch=None,
+        revision_label="noop-save",
+    )
+    assert second.status_code == 201, second.text
+    after = second.json()["data"]
+    assert [
+        (r["start_line"], r["end_line"], r["contribution_type"], r["provenance"])
+        for r in after["regions"]
+    ] == [
+        (r["start_line"], r["end_line"], r["contribution_type"], r["provenance"])
+        for r in before["regions"]
+    ]
+
+
+def test_invalid_human_confirmation_scopes_produce_no_human_attribution(client):
+    register(client, "auto6@example.com", "auto6user")
+    headers = auth(client, "auto6@example.com")
+    session = create_session(client, headers)
+    lines = ["real_a = 1", "real_b = 2"]
+    # 1. Out-of-range position.
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            confirmation_event(
+                session["id"],
+                "evt-confirm-auto7",
+                "src/bad.py",
+                ["ghost = 1"],
+                start_line=9,
+                digest=file_digest(lines),
+            )
+        ],
+    )
+    # 2. Position inside range but mismatched content digest.
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            confirmation_event(
+                session["id"],
+                "evt-confirm-auto8",
+                "src/bad.py",
+                ["different = 1"],
+                start_line=1,
+                digest=file_digest(lines),
+            )
+        ],
+    )
+    # 3. Valid scope but for different content (stale digest).
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            confirmation_event(
+                session["id"],
+                "evt-confirm-auto9",
+                "src/bad.py",
+                [lines[0]],
+                start_line=1,
+                digest=file_digest(["stale"]),
+            )
+        ],
+    )
+    response = capture(
+        client,
+        headers,
+        session["id"],
+        "src/bad.py",
+        lines,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert region_types(data) == ["unknown"]
+    assert data["rejected_claims"]
+    reasons = {item.get("reason") for item in data["rejected_claims"]}
+    assert "out_of_range" in reasons
+    assert "line_hash_mismatch" in reasons
+    assert "content_digest_mismatch" in reasons

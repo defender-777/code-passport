@@ -158,17 +158,19 @@ def confirmation_event(
     model_id=None,
     start_line=1,
     digest=None,
+    scopes=None,
 ):
-    """Developer-confirmed authorship for a specific line range."""
+    """Developer-confirmed authorship for specific line range(s)."""
+    line_scopes = scopes or [
+        {
+            "start_line": start_line,
+            "end_line": start_line + len(lines) - 1,
+            "line_hashes": file_hashes(lines),
+        }
+    ]
     details = {
         "attribution": attribution,
-        "line_scopes": [
-            {
-                "start_line": start_line,
-                "end_line": start_line + len(lines) - 1,
-                "line_hashes": file_hashes(lines),
-            }
-        ],
+        "line_scopes": line_scopes,
         "content_sha256": digest or file_digest(lines),
     }
     if agent_name:
@@ -302,12 +304,11 @@ def test_human_written_contribution(client):
     headers = auth(client, "human@example.com")
     session = create_session(client, headers)
     lines = ["def double(x):", "    return x * 2"]
-    digest = file_digest(lines)
     submit_events(
         client,
         headers,
         session["id"],
-        [file_event(session["id"], "evt-file-0001", "src/util.py", digest)],
+        [confirmation_event(session["id"], "evt-confirm-0001", "src/util.py", lines)],
     )
     response = capture(client, headers, session["id"], "src/util.py", lines)
     assert response.status_code == 201, response.text
@@ -315,7 +316,7 @@ def test_human_written_contribution(client):
     region = data["regions"][0]
     assert region["contribution_type"] == "human_written"
     assert region["contributor_type"] == "human"
-    assert region["provenance"] == "observed"
+    assert region["provenance"] == "user_confirmed"
     assert data["summary"]["classification"] == "human_written"
 
 
@@ -356,12 +357,13 @@ def test_human_modification_of_ai_generated_code(client):
         headers,
         session["id"],
         [
-            file_event(
+            confirmation_event(
                 session["id"],
-                "evt-file-0011",
+                "evt-confirm-0011",
                 "src/greet.py",
-                file_digest(edited),
-                event_type="file_modified",
+                [edited[1]],
+                start_line=2,
+                digest=file_digest(edited),
             )
         ],
     )
@@ -376,16 +378,14 @@ def test_human_modification_of_ai_generated_code(client):
     )
     assert second.status_code == 201, second.text
     data = second.json()["data"]
-    # Untouched lines keep their AI attribution; the edited line is
+    # Untouched lines keep their AI attribution; the confirmed line is
     # human-modified and keeps the earlier contribution history.
     assert region_for_line(data, 1)["contribution_type"] == "ai_generated"
     assert region_for_line(data, 1)["provenance"] == "user_confirmed"
     modified = region_for_line(data, 2)
     assert modified["contribution_type"] == "human_modified"
     assert modified["contributor_type"] == "human"
-    # Underlying evidence for the modified line is observed; the prior AI
-    # evidence was user-confirmed, so the weakest provenance is kept.
-    assert modified["provenance"] == "observed"
+    assert modified["provenance"] == "user_confirmed"
     assert modified["source_attribution_id"] is not None
     assert region_for_line(data, 3)["contribution_type"] == "ai_generated"
     # The original AI region id is preserved as the lineage anchor.
@@ -693,19 +693,21 @@ def test_deleted_and_replaced_code(client):
     assert deleted[0]["detail"]["start_line"] == 3
     assert len(data["regions"]) == 1
 
-    # Replacing code: a human rewrite of the kept lines is human-modified and
-    # records the replacement in history.
+    # Replacing code: a confirmed human rewrite of the kept line is
+    # human-modified and records the replacement in history.
     replaced = ["def keep():", "    return 100"]
     submit_events(
         client,
         headers,
         session["id"],
         [
-            file_event(
+            confirmation_event(
                 session["id"],
-                "evt-file-0502",
+                "evt-confirm-0502",
                 "src/drop.py",
-                file_digest(replaced),
+                [replaced[1]],
+                start_line=2,
+                digest=file_digest(replaced),
             )
         ],
     )
@@ -962,10 +964,20 @@ def test_service_mapping_is_deterministic():
         )
     ]
     new_lines = ["a", "b", "c", "d"]
+    human_claim = EvidenceClaim(
+        kind="human",
+        contribution_type="human_written",
+        contributor_type="human",
+        provenance="user_confirmed",
+        basis="user_confirmed_human_authorship",
+        confidence=0.8,
+        scope="positions",
+        line_positions=frozenset({3}),
+        evidence_event_id="evt-confirm-1",
+    )
     first = compute_revision_attribution(
         new_line_hashes=file_hashes(new_lines),
-        claims=[],
-        human_edit_observed=True,
+        claims=[human_claim],
         previous=[
             PreviousRevision(
                 revision_id="rev-1",
@@ -977,8 +989,7 @@ def test_service_mapping_is_deterministic():
     )
     second = compute_revision_attribution(
         new_line_hashes=file_hashes(new_lines),
-        claims=[],
-        human_edit_observed=True,
+        claims=[human_claim],
         previous=[
             PreviousRevision(
                 revision_id="rev-1",
@@ -995,7 +1006,7 @@ def test_service_mapping_is_deterministic():
         (r.start_line, r.end_line, r.contribution_type, r.provenance)
         for r in second.regions
     ]
-    # The appended line is human-written per the recorded edit event; the
+    # The appended line is human-written per the confirmed line scope; the
     # original three lines keep their AI attribution.
     assert first.regions[0].contribution_type == "ai_generated"
     assert first.regions[-1].contribution_type == "human_written"

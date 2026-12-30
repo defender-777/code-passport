@@ -13,6 +13,7 @@ from tests.test_code_attribution import (
     agent_event,
     auth,
     capture,
+    confirmation_event,
     create_session,
     file_digest,
     file_event,
@@ -75,7 +76,15 @@ def test_ai_generated_then_human_modified_end_to_end_with_passport(client):
                 "evt-file-e2e-0003",
                 "src/summary.py",
                 file_digest(edited),
-            )
+            ),
+            confirmation_event(
+                session["id"],
+                "evt-confirm-e2e-0004",
+                "src/summary.py",
+                [edited[2]],
+                start_line=3,
+                digest=file_digest(edited),
+            ),
         ],
     )
     second = capture(

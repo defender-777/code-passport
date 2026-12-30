@@ -72,7 +72,7 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 NOTED_LIMITATIONS = [
     "Attribution covers only code that recorded evidence accounts for; all other lines stay unknown.",
     "A Git commit records who committed code, not who or what wrote it; commits alone never establish authorship.",
-    "A file save proves an edit happened; it attributes only the lines that edit introduced, never the whole file.",
+    "A file save proves only that a file changed; it never establishes who authored the changed lines.",
     "A model identifier is stored only when the supporting evidence carried one.",
     "Verified attribution requires a server-recorded generation whose content hash equals the file's digest.",
     "Line mapping uses a deterministic line-digest diff; after a major rewrite only exact preserved regions stay attributed.",
@@ -734,9 +734,7 @@ def capture_attribution_revision(
         ) from None
 
     claim_set = _collect_claims(db, user, payload, session, line_hashes)
-    signature = evidence_signature(
-        claim_set.claims, human_edit_observed=claim_set.human_edit_observed
-    )
+    signature = evidence_signature(claim_set.claims)
     previous_rows, lineage_status, lineage_notes = _resolve_lineage(
         db, user.id, payload
     )
@@ -786,7 +784,6 @@ def capture_attribution_revision(
     result = compute_revision_attribution(
         new_line_hashes=line_hashes,
         claims=claim_set.claims,
-        human_edit_observed=claim_set.human_edit_observed,
         previous=_previous_revisions(db, previous_rows),
         renamed_from=(
             payload.previous_relative_path

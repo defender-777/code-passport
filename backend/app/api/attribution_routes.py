@@ -156,7 +156,9 @@ def _resolve_previous_revisions(
     * otherwise each declared parent commit is looked up (merge commits have
       two parents);
     * otherwise a rename is followed to ``previous_relative_path``;
-    * otherwise the latest revision of the same file is used.
+    * otherwise the latest revision of the same file is used — except for a
+      newly created file, which starts a fresh history rather than inheriting
+      an earlier file that happened to have the same path.
     """
     found: list[CodeFileRevision] = []
     paths = [payload.relative_path]
@@ -187,6 +189,8 @@ def _resolve_previous_revisions(
                 found.append(row)
     if found:
         return found
+    if payload.change_kind == "created" and not payload.previous_relative_path:
+        return []
     for path in paths:
         row = _latest_revision(db, owner_id, payload.repository_identifier, path)
         if row is not None:

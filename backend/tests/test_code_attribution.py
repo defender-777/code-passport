@@ -1052,3 +1052,331 @@ def test_attribution_history_persists_across_revisions(client):
     types = [event["event_type"] for event in detail_data["history"]]
     assert "modified" in types
     assert json.dumps(detail_data["file"]["summary"]["coverage"])
+
+
+# --- Ambiguity, merges and branch switches --------------------------------
+
+
+def test_duplicate_lines_with_conflicting_history_stay_unknown():
+    from app.services.code_attribution import (
+        AttributionRegion,
+        PreviousRevision,
+        compute_revision_attribution,
+    )
+
+    def hashes(lines):
+        return [line_hash(line) for line in lines]
+
+    previous_lines = ["alpha", "pass", "beta", "gamma", "pass", "delta"]
+    regions = [
+        AttributionRegion(
+            start_line=1,
+            end_line=3,
+            line_hashes=hashes(previous_lines[:3]),
+            contribution_type="ai_generated",
+            contributor_type="ai_agent",
+            provenance="user_confirmed",
+            confidence=0.8,
+            basis="user_confirmed_agent_activity",
+            agent_identity="github-copilot",
+        ),
+        AttributionRegion(
+            start_line=4,
+            end_line=6,
+            line_hashes=hashes(previous_lines[3:]),
+            contribution_type="human_written",
+            contributor_type="human",
+            provenance="observed",
+            confidence=0.7,
+            basis="observed_editor_file_activity",
+        ),
+    ]
+    result = compute_revision_attribution(
+        new_line_hashes=hashes(["alpha", "pass", "beta", "gamma", "delta"]),
+        claims=[],
+        previous=[
+            PreviousRevision(
+                revision_id="rev-1",
+                line_hashes=hashes(previous_lines),
+                regions=regions,
+                relative_path="src/dup.py",
+            )
+        ],
+    )
+    by_line = {}
+    for region in result.regions:
+        for line in range(region.start_line, region.end_line + 1):
+            by_line[line] = region
+
+    # "pass" exists twice with different attribution history: after one copy
+    # is removed, the surviving line may not inherit either origin.
+    assert by_line[2].contribution_type == "unknown"
+    assert by_line[2].basis == "ambiguous_duplicate_line"
+    assert by_line[2].provenance == "unknown"
+    # Unambiguous lines keep their attribution.
+    assert by_line[1].contribution_type == "ai_generated"
+    assert by_line[3].contribution_type == "ai_generated"
+    assert by_line[4].contribution_type == "human_written"
+    assert by_line[5].contribution_type == "human_written"
+
+
+def _created_revision(client, headers, session_id, path, lines, sha, **overrides):
+    """Capture a revision of a newly created file that ignores prior history."""
+    payload = {
+        "repository_identifier": "repo-attribution",
+        "relative_path": path,
+        "session_id": session_id,
+        "file_digest": file_digest(lines),
+        "line_hashes": file_hashes(lines),
+        "commit_sha": sha,
+        "change_kind": "created",
+    }
+    payload.update(overrides)
+    return client.post("/api/attribution/revisions", headers=headers, json=payload)
+
+
+def test_merge_with_conflicting_parents_stays_unknown(client):
+    register(client, "merge@example.com", "mergeuser")
+    headers = auth(client, "merge@example.com")
+    session = create_session(client, headers)
+    lines = ["x = 1", "y = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-2000",
+                "src/merged.py",
+                lines,
+                line_hashes=file_hashes(lines),
+            )
+        ],
+    )
+    # Parent A (branch main): confirmed AI activity.
+    parent_a = _created_revision(
+        client, headers, session["id"], "src/merged.py", lines, COMMIT_1
+    )
+    assert parent_a.status_code == 201, parent_a.text
+    assert region_for_line(parent_a.json()["data"], 1)["contribution_type"] == "ai_generated"
+
+    # Parent B (branch feat): same content, human-observed edit only, recorded
+    # in a separate session so no agent evidence applies to it.
+    completed = client.post(
+        f"/api/development-sessions/{session['id']}/complete", headers=headers
+    )
+    assert completed.status_code == 200, completed.text
+    other_session = create_session(client, headers)
+    submit_events(
+        client,
+        headers,
+        other_session["id"],
+        [
+            file_event(
+                other_session["id"],
+                "evt-file-2001",
+                "src/merged.py",
+                file_digest(lines),
+                event_type="file_created",
+            )
+        ],
+    )
+    parent_b = _created_revision(
+        client,
+        headers,
+        other_session["id"],
+        "src/merged.py",
+        lines,
+        COMMIT_2,
+        git_branch="feat/branch",
+    )
+    assert parent_b.status_code == 201, parent_b.text
+    # The recreated file did not inherit the AI history of the earlier file.
+    assert region_for_line(parent_b.json()["data"], 1)["contribution_type"] == "human_written"
+
+    merged = capture(
+        client,
+        headers,
+        other_session["id"],
+        "src/merged.py",
+        lines + ["z = 3"],
+        commit_sha=COMMIT_3,
+        parent_commit_shas=[COMMIT_1, COMMIT_2],
+    )
+    assert merged.status_code == 201, merged.text
+    data = merged.json()["data"]
+    # The two parents disagree about the same lines: no history is inherited.
+    assert region_for_line(data, 1)["contribution_type"] == "unknown"
+    assert region_for_line(data, 1)["basis"] == "conflicting_parent_attributions"
+    assert region_for_line(data, 2)["contribution_type"] == "unknown"
+    assert region_for_line(data, 3)["contribution_type"] == "unknown"
+    assert any(event["event_type"] == "conflict" for event in data["history_events"])
+
+
+def test_merge_with_agreeing_parents_preserves_attribution(client):
+    register(client, "mergeok@example.com", "mergeokuser")
+    headers = auth(client, "mergeok@example.com")
+    session = create_session(client, headers)
+    lines = ["x = 1", "y = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-2100",
+                "src/agree.py",
+                lines,
+                line_hashes=file_hashes(lines),
+            )
+        ],
+    )
+    first = _created_revision(
+        client, headers, session["id"], "src/agree.py", lines, COMMIT_1
+    )
+    assert first.status_code == 201, first.text
+    second = _created_revision(
+        client, headers, session["id"], "src/agree.py", lines, COMMIT_2
+    )
+    assert second.status_code == 201, second.text
+
+    merged = capture(
+        client,
+        headers,
+        session["id"],
+        "src/agree.py",
+        lines,
+        commit_sha=COMMIT_3,
+        parent_commit_shas=[COMMIT_1, COMMIT_2],
+    )
+    assert merged.status_code == 201, merged.text
+    data = merged.json()["data"]
+    region = region_for_line(data, 1)
+    assert region["contribution_type"] == "ai_generated"
+    assert region["provenance"] == "user_confirmed"
+    assert region["basis"] == "preserved_across_merge"
+
+
+def test_branch_switch_reports_uncertain_instead_of_guessing(client):
+    register(client, "branch@example.com", "branchuser")
+    headers = auth(client, "branch@example.com")
+    session = create_session(client, headers)
+    main_lines = ["def main_a():", "    return 1", "def main_b():", "    return 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-2200",
+                "src/branchy.py",
+                main_lines,
+                line_hashes=file_hashes(main_lines),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/branchy.py",
+        main_lines,
+        commit_sha=COMMIT_1,
+        git_branch="main",
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+
+    # Switching to another branch with a largely different file version: the
+    # similarity is below the rewrite threshold, so no prior history is mapped
+    # across. The two lines still present keep attribution only because the
+    # hash-exact agent evidence still covers them — not because history was
+    # inherited (no lineage link); every other line stays unknown.
+    feature_lines = [
+        "def main_a():",
+        "    return 1",
+        "import os",
+        "import sys",
+        "VALUE = 3",
+        "OTHER = 4",
+        "THIRD = 5",
+    ]
+    switched = capture(
+        client,
+        headers,
+        session["id"],
+        "src/branchy.py",
+        feature_lines,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+        git_branch="feature/branchy",
+    )
+    assert switched.status_code == 201, switched.text
+    data = switched.json()["data"]
+    assert data["uncertain_regions"] >= 1
+    assert any(event["event_type"] == "uncertain" for event in data["history_events"])
+    assert region_for_line(data, 1)["contribution_type"] == "ai_generated"
+    assert region_for_line(data, 1)["source_attribution_id"] is None
+    for line_number in (3, 4, 5, 6, 7):
+        unknown = region_for_line(data, line_number)
+        assert unknown["contribution_type"] == "unknown"
+        assert unknown["basis"] == "no_recorded_evidence_for_lines"
+
+    # A branch switch that keeps the file content intact keeps attribution.
+    same = capture(
+        client,
+        headers,
+        session["id"],
+        "src/branchy.py",
+        feature_lines,
+        commit_sha=COMMIT_3,
+        parent_commit_sha=COMMIT_2,
+        git_branch="feature/other",
+    )
+    assert same.status_code == 201, same.text
+    # Unknown lines stay unknown across the branch switch as well.
+    assert region_for_line(same.json()["data"], 3)["contribution_type"] == "unknown"
+    assert region_for_line(same.json()["data"], 7)["contribution_type"] == "unknown"
+
+
+def test_created_file_does_not_inherit_prior_history(client):
+    register(client, "recreate@example.com", "recreateuser")
+    headers = auth(client, "recreate@example.com")
+    session = create_session(client, headers)
+    first_lines = ["old = 1", "old_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-2300",
+                "src/replaced.py",
+                first_lines,
+                line_hashes=file_hashes(first_lines),
+            )
+        ],
+    )
+    first = capture(
+        client, headers, session["id"], "src/replaced.py", first_lines, commit_sha=COMMIT_1
+    )
+    assert first.status_code == 201, first.text
+
+    # The file is deleted and a new file is created at the same path with no
+    # evidence: it starts a fresh history and stays unknown.
+    recreated = _created_revision(
+        client,
+        headers,
+        session["id"],
+        "src/replaced.py",
+        ["new = 1", "new_two = 2"],
+        COMMIT_2,
+    )
+    assert recreated.status_code == 201, recreated.text
+    data = recreated.json()["data"]
+    assert region_types(data) == ["unknown"]
+    assert region_for_line(data, 1)["source_attribution_id"] is None

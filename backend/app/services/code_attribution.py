@@ -521,6 +521,27 @@ def _find_contiguous(
     ]
 
 
+def _ambiguous_hashes(regions: Sequence[AttributionRegion]) -> set[str]:
+    """Line digests whose duplicate occurrences carry different attributions.
+
+    When the same line content appears twice in a file but one copy is AI code
+    and the other is human code, a diff cannot tell which copy survived an edit.
+    Such lines are never mapped onto either history.
+    """
+    seen: dict[str, set[tuple]] = {}
+    for region in regions:
+        key = (
+            region.contribution_type,
+            region.contributor_type,
+            region.provenance,
+            region.agent_identity,
+            region.model_identifier,
+        )
+        for line in region.line_hashes:
+            seen.setdefault(line, set()).add(key)
+    return {line for line, keys in seen.items() if len(keys) > 1}
+
+
 def _region_index(regions: Sequence[AttributionRegion]) -> dict[int, AttributionRegion]:
     index: dict[int, AttributionRegion] = {}
     for region in regions:
@@ -554,6 +575,7 @@ def compute_revision_attribution(
     conflicts: set[int] = set()
     for parent in previous_parents:
         prev_index = _region_index(parent.regions)
+        ambiguous = _ambiguous_hashes(parent.regions)
         matcher = SequenceMatcher(None, parent.line_hashes, new_hashes, autojunk=False)
         similarity = matcher.ratio()
         if similarity < MAJOR_REWRITE_SIMILARITY:
@@ -607,6 +629,17 @@ def compute_revision_attribution(
                     new_line = j1 + offset
                     region = prev_index.get(prev_line)
                     if region is None:
+                        continue
+                    if parent.line_hashes[prev_line] in ambiguous:
+                        # Duplicate content with conflicting history: keep the
+                        # line unknown instead of inheriting a guessed origin.
+                        dispositions[new_line] = _unknown_disposition(
+                            "ambiguous_duplicate_line",
+                            source=_previous_region_id(region),
+                            lineage="modified",
+                        )
+                        lineage[new_line] = "modified"
+                        conflicts.discard(new_line)
                         continue
                     disp = _preserved_disposition(region)
                     existing = dispositions[new_line]

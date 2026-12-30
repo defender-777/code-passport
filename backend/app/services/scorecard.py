@@ -553,6 +553,20 @@ def _model_evidence(snapshot: dict[str, Any], linked_events: list[dict[str, Any]
     return None, None
 
 
+def _declared_human_authorship(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    """A human-authorship declaration explicitly recorded in the signed statement."""
+
+    attestation = snapshot.get("attestation")
+    if not attestation:
+        return None
+    authorship = attestation.get("statement_authorship")
+    if not isinstance(authorship, dict):
+        return None
+    if authorship.get("type") == "HUMAN_ONLY" and authorship.get("declared") is True:
+        return authorship
+    return None
+
+
 def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Classify attribution without ever overstating agent activity.
 
@@ -560,9 +574,14 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
     to the authenticated owner and to this exact artifact content hash. Agent
     activity alone never establishes that the submitted artifact was generated
     by AI, and missing file activity is never treated as proof of AI authorship.
+    ``human_authored`` requires an explicit human-authorship declaration in the
+    signed statement: recorded file or commit activity without AI evidence is
+    never treated as proof of human authorship. Conflicting human and AI
+    evidence stays unknown.
     """
 
     generation = _bound_generation(snapshot)
+    declared_human = _declared_human_authorship(snapshot)
     activity = _agent_activity_summary(snapshot)
     linked = activity["linked"]
     unlinked = activity["unlinked"]
@@ -570,10 +589,19 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
         session["observed_file_path_count"] > 0 for session in snapshot["sessions"]
     )
     commit_evidence = bool(_commit_shas(snapshot))
+    ai_evidence = generation is not None or bool(linked)
     notes: list[str] = []
     basis = "unknown"
 
-    if generation is not None:
+    if declared_human is not None and ai_evidence:
+        claim = "unknown"
+        basis = "conflicting_human_and_ai_evidence"
+        notes.append(
+            "The signed statement declares human authorship while AI generation or "
+            "linked agent-activity evidence also exists for this contribution. "
+            "Conflicting evidence leaves authorship unknown."
+        )
+    elif generation is not None:
         claim = "ai_generated"
         basis = "server_recorded_generation"
         notes.append(
@@ -589,6 +617,15 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "Recorded agent activity shows an agent was involved; it does not "
             "establish that the submitted artifact was generated entirely by AI."
         )
+    elif declared_human is not None:
+        claim = "human_authored"
+        basis = "declared_human_authorship_statement"
+        notes.append(
+            "Human authorship is declared in the signed in-toto statement "
+            "(HUMAN_ONLY). The declaration is recorded by the submission workflow "
+            "and is not independently verified; it is not inferred from the "
+            "absence of AI evidence."
+        )
     elif unlinked:
         claim = "unknown"
         basis = "unlinked_agent_activity"
@@ -597,12 +634,13 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "development evidence, so no attribution claim is made."
         )
     elif file_activity or commit_evidence:
-        claim = "human_authored"
+        claim = "unknown"
         basis = "recorded_development_activity_without_ai_evidence"
         notes.append(
-            "Development activity is recorded and no agent activity or generation "
-            "record exists. This reflects recorded evidence only; the absence of "
-            "agent evidence is not proof of human authorship."
+            "Development activity is recorded but no explicit authorship evidence "
+            "exists (no bound generation record, linked agent activity or declared "
+            "human-authorship statement). Missing AI evidence is not proof of human "
+            "authorship, so authorship remains unknown."
         )
     else:
         claim = "unknown"
@@ -635,6 +673,7 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "source": model_source,
         },
         "file_activity_recorded": file_activity,
+        "human_authorship_declared": declared_human is not None,
         "artifact_linkage": {
             "bound_generation_record": generation is not None,
             "linked_agent_events": len(linked),
@@ -701,8 +740,9 @@ def _attribution_evidence_outcome(snapshot: dict[str, Any]) -> _Outcome:
                 )
             ],
         )
+    declared_human = _declared_human_authorship(snapshot)
     if linked:
-        return _Outcome(
+        outcome = _Outcome(
             _criterion(
                 definition,
                 score=3,
@@ -722,6 +762,46 @@ def _attribution_evidence_outcome(snapshot: dict[str, Any]) -> _Outcome:
                 ],
                 missing=["A server-recorded generation record bound to this artifact"],
             )
+        )
+        if declared_human is not None:
+            outcome.warnings.append(
+                _warning(
+                    "conflicting_attribution_evidence",
+                    "warning",
+                    "The signed statement declares human authorship while linked "
+                    "agent activity is also recorded for this contribution.",
+                )
+            )
+        return outcome
+    if declared_human is not None:
+        return _Outcome(
+            _criterion(
+                definition,
+                score=2,
+                status="partial",
+                reason=(
+                    "The signed statement declares human authorship for this "
+                    "contribution. The declaration is recorded by the submission "
+                    "workflow and is not independently verified evidence."
+                ),
+                evidence=[
+                    _evidence(
+                        "statement_authorship",
+                        (snapshot.get("attestation") or {}).get("id") or "attestation",
+                        f"declared authorship type {declared_human.get('type')} · "
+                        f"basis {declared_human.get('basis') or 'declared'}",
+                    )
+                ],
+                missing=["Independently verified attribution evidence"],
+            ),
+            warnings=[
+                _warning(
+                    "declared_attribution_not_verified",
+                    "warning",
+                    "Human authorship is declared in the signed statement; it is not "
+                    "independently verified.",
+                )
+            ],
         )
     if unlinked:
         return _Outcome(
@@ -794,6 +874,10 @@ _PROVENANCE_REASONS = {
     "inferred_from_activity": (
         "Attribution is inferred from observed activity and remains inferred."
     ),
+    "declared_human_authorship": (
+        "Attribution rests on human authorship declared in the signed statement. "
+        "A declared scenario is recorded but not independently verified."
+    ),
     "unknown": "No attribution provenance is available.",
 }
 
@@ -803,8 +887,11 @@ def _attribution_provenance_outcome(snapshot: dict[str, Any]) -> _Outcome:
         "attribution_quality", "attribution_provenance_strength"
     )
     activity = _agent_activity_summary(snapshot)
+    declared_human = _declared_human_authorship(snapshot)
     if _bound_generation(snapshot) is not None:
         strongest = "server_recorded_generation"
+    elif declared_human is not None and not activity["linked"]:
+        strongest = "declared_human_authorship"
     else:
         tiers = [
             AGENT_CLASSIFICATION_PROVENANCE.get(
@@ -838,7 +925,11 @@ def _attribution_provenance_outcome(snapshot: dict[str, Any]) -> _Outcome:
             ),
         )
     )
-    if strongest in {"user_confirmed_agent_activity", "inferred_from_activity"}:
+    if strongest in {
+        "user_confirmed_agent_activity",
+        "inferred_from_activity",
+        "declared_human_authorship",
+    }:
         outcome.warnings.append(
             _warning(
                 "unverified_attribution",
@@ -1000,47 +1091,282 @@ def _evaluate_attribution(snapshot: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _test_runs(
-    snapshot: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    commit_shas = set(_commit_shas(snapshot))
-    runs = _all(snapshot, "test_runs")
-    relevant = sorted(
-        (run for run in runs if run.get("commit_sha") in commit_shas), key=_run_sort_key
-    )
-    unrelated = sorted(
-        (run for run in runs if run.get("commit_sha") not in commit_shas),
-        key=_run_sort_key,
-    )
-    return relevant, unrelated
+_TRUSTED_TEST_VALIDATION_STATUSES = frozenset({"valid", "warning"})
+_UNTRUSTED_TEST_VALIDATION_STATUSES = frozenset({"invalid", "unverifiable"})
 
 
-def _tests_exist_outcome(
-    relevant: list[dict[str, Any]], unrelated: list[dict[str, Any]]
-) -> _Outcome:
+@dataclass
+class _ContributionTestScope:
+    """Recorded relationship between the contribution and its commits/paths.
+
+    ``basis`` names how the relationship was established:
+
+    - ``development_passport_recorded_sessions``: the contribution is a
+      development passport (or an artifact created from one), so the commits
+      recorded in the passport's own sessions define the contribution.
+    - ``artifact_recorded_evidence``: the contribution is an artifact whose
+      artifact-linked file activity and artifact-linked commits define the
+      paths and commits that belong to it.
+    """
+
+    commit_shas: set[str]
+    paths: set[str]
+    artifact_id: str | None
+    basis: str
+    session_commit_shas: set[str]
+
+
+@dataclass
+class _TestEvidence:
+    validated: list[dict[str, Any]]
+    untrusted: list[dict[str, Any]]
+    unrelated: list[dict[str, Any]]
+    scope: _ContributionTestScope
+
+
+def _passport_bound_to_contribution(snapshot: dict[str, Any]) -> bool:
+    """Whether the linked development passport defines this contribution."""
+
+    passport = snapshot.get("development_passport")
+    if passport is None:
+        return False
+    artifact = snapshot.get("artifact")
+    if artifact is None:
+        return True
+    return passport.get("artifact_id") == artifact.get("id")
+
+
+def _contribution_test_scope(snapshot: dict[str, Any]) -> _ContributionTestScope:
+    artifact = snapshot.get("artifact")
+    artifact_id = artifact.get("id") if artifact else None
+    session_commit_shas = {
+        commit["commit_sha"]
+        for session in snapshot["sessions"]
+        for commit in session["commits"]
+        if commit.get("commit_sha")
+    }
+    if _passport_bound_to_contribution(snapshot):
+        return _ContributionTestScope(
+            commit_shas=set(session_commit_shas),
+            paths=_contribution_paths(snapshot),
+            artifact_id=artifact_id,
+            basis="development_passport_recorded_sessions",
+            session_commit_shas=session_commit_shas,
+        )
+    paths: set[str] = set()
+    commits: set[str] = set()
+    for session in snapshot["sessions"]:
+        paths.update(session.get("artifact_linked_paths") or [])
+        for commit in session["commits"]:
+            if commit.get("artifact_linked") and commit.get("commit_sha"):
+                commits.add(commit["commit_sha"])
+                paths.update(commit.get("changed_paths") or [])
+    for session in snapshot["sessions"]:
+        for commit in session["commits"]:
+            sha = commit.get("commit_sha")
+            if not sha or sha in commits:
+                continue
+            if set(commit.get("changed_paths") or []) & paths:
+                commits.add(sha)
+    return _ContributionTestScope(
+        commit_shas=commits,
+        paths=paths,
+        artifact_id=artifact_id,
+        basis="artifact_recorded_evidence",
+        session_commit_shas=session_commit_shas,
+    )
+
+
+def _test_run_relation(
+    run: dict[str, Any], scope: _ContributionTestScope
+) -> tuple[str, str]:
+    """Whether a test run is related to this contribution by recorded evidence."""
+
+    run_artifact = run.get("artifact_id")
+    if scope.artifact_id and run_artifact and run_artifact != scope.artifact_id:
+        return "unrelated", "linked_to_different_artifact"
+    if scope.artifact_id and run_artifact == scope.artifact_id:
+        return "contribution", "artifact_linked_test_event"
+    commit_sha = run.get("commit_sha")
+    if commit_sha and commit_sha in scope.commit_shas:
+        return "contribution", "contribution_commit"
+    if not commit_sha:
+        return "unrelated", "no_recorded_commit_relationship"
+    if commit_sha in scope.session_commit_shas:
+        return "unrelated", "session_only_commit_not_part_of_contribution"
+    return "unrelated", "commit_not_recorded_for_contribution"
+
+
+def _test_run_trust(run: dict[str, Any]) -> tuple[str, str]:
+    """Whether a test run's recorded evidence may earn verification credit."""
+
+    status = run.get("validation_status")
+    if status in _TRUSTED_TEST_VALIDATION_STATUSES:
+        return "trusted", str(status)
+    if status in _UNTRUSTED_TEST_VALIDATION_STATUSES:
+        return "untrusted", str(status)
+    return "untrusted", "unknown_validation_status"
+
+
+def _test_evidence(snapshot: dict[str, Any]) -> _TestEvidence:
+    """Classify every test run into validated, untrusted and unrelated evidence.
+
+    Untrusted and unrelated runs are never deleted: they stay in the evidence
+    snapshot and in the scorecard output with the reason they were not credited.
+    """
+
+    scope = _contribution_test_scope(snapshot)
+    validated: list[dict[str, Any]] = []
+    untrusted: list[dict[str, Any]] = []
+    unrelated: list[dict[str, Any]] = []
+    for run in _all(snapshot, "test_runs"):
+        relation, relevance_basis = _test_run_relation(run, scope)
+        trust, validation_label = _test_run_trust(run)
+        record = {
+            **run,
+            "relevance": relation,
+            "relevance_basis": relevance_basis,
+            "trust": trust,
+            "validation_label": validation_label,
+        }
+        if relation != "contribution":
+            unrelated.append(record)
+        elif trust == "trusted":
+            validated.append(record)
+        else:
+            untrusted.append(record)
+    return _TestEvidence(
+        validated=sorted(validated, key=_run_sort_key),
+        untrusted=sorted(untrusted, key=_run_sort_key),
+        unrelated=sorted(unrelated, key=_run_sort_key),
+        scope=scope,
+    )
+
+
+def _newer_untrusted(
+    evidence: _TestEvidence, reference: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Untrusted contribution runs recorded after a validated reference run.
+
+    Filtering untrusted runs out must never make an older passing run look
+    current: a newer untrusted run blocks the current-state claims instead.
+    """
+
+    if reference is None:
+        return list(evidence.untrusted)
+    cutoff = _run_sort_key(reference)
+    return [run for run in evidence.untrusted if _run_sort_key(run) > cutoff]
+
+
+def _untrusted_details(run: dict[str, Any], note: str) -> str:
+    return (
+        f"{run['validation_label']} test evidence · commit {run.get('commit_sha')} · "
+        f"{run.get('command_label') or 'unknown command'} · {note}"
+    )
+
+
+def _untrusted_evidence_entries(
+    runs: list[dict[str, Any]], note: str
+) -> list[dict[str, str]]:
+    return [
+        _evidence("untrusted_test_run", run["event_id"], _untrusted_details(run, note))
+        for run in runs
+    ]
+
+
+def _unrelated_evidence_entries(runs: list[dict[str, Any]]) -> list[dict[str, str]]:
+    details = {
+        "linked_to_different_artifact": "test evidence is linked to a different artifact",
+        "no_recorded_commit_relationship": "no recorded commit relationship to this contribution",
+        "session_only_commit_not_part_of_contribution": "commit is recorded in the session but does not belong to this contribution",
+        "commit_not_recorded_for_contribution": "commit is not recorded for this contribution",
+    }
+    return [
+        _evidence(
+            "unrelated_test_run",
+            run["event_id"],
+            f"commit {run.get('commit_sha')} · "
+            f"{details.get(run.get('relevance_basis') or '', 'not part of this contribution')}",
+        )
+        for run in runs
+    ]
+
+
+def _untrusted_warning(
+    runs: list[dict[str, Any]],
+) -> dict[str, str] | None:
+    if not runs:
+        return None
+    return _warning(
+        "untrusted_test_evidence_not_credited",
+        "warning",
+        f"{len(runs)} test run(s) for this contribution have invalid or "
+        "unverifiable evidence and are not credited.",
+    )
+
+
+def _newer_untrusted_warning(runs: list[dict[str, Any]]) -> dict[str, str]:
+    return _warning(
+        "untrusted_test_evidence_newer",
+        "warning",
+        f"{len(runs)} test run(s) recorded after the latest validated run have "
+        "invalid or unverifiable evidence, so the latest validated result is not "
+        "assumed to be current.",
+    )
+
+
+def _tests_exist_outcome(evidence: _TestEvidence) -> _Outcome:
     definition = _criterion_by_key("test_verification", "relevant_tests_exist")
-    if relevant:
-        return _Outcome(
+    validated = evidence.validated
+    untrusted = evidence.untrusted
+    unrelated = evidence.unrelated
+    evidence_entries = [
+        _evidence(
+            "test_run",
+            run["event_id"],
+            f"validated · commit {run.get('commit_sha')} · "
+            f"{run.get('command_label') or 'unknown command'} · "
+            f"success={run['success']} · linked by {run['relevance_basis']}",
+        )
+        for run in validated
+    ] + _untrusted_evidence_entries(untrusted, "not credited")
+    if validated:
+        untrusted_note = (
+            f" {len(untrusted)} untrusted test execution(s) are not credited."
+            if untrusted
+            else ""
+        )
+        outcome = _Outcome(
             _criterion(
                 definition,
                 score=8,
                 status="satisfied",
                 reason=(
-                    f"{len(relevant)} test execution(s) are linked to commits that "
-                    "belong to this contribution."
+                    f"{len(validated)} validated test execution(s) are linked to "
+                    "this contribution's recorded evidence." + untrusted_note
                 ),
-                evidence=[
-                    _evidence(
-                        "test_run",
-                        run["event_id"],
-                        f"commit {run.get('commit_sha')} · "
-                        f"{run.get('command_label') or 'unknown command'} · "
-                        f"success={run['success']}",
-                    )
-                    for run in relevant
-                ],
+                evidence=evidence_entries,
             )
         )
+        warning = _untrusted_warning(untrusted)
+        if warning:
+            outcome.warnings.append(warning)
+        if unrelated:
+            outcome.warnings.append(
+                _warning(
+                    "unrelated_tests_not_credited",
+                    "warning",
+                    f"{len(unrelated)} test run(s) do not belong to this contribution "
+                    "and are not credited.",
+                )
+            )
+        return outcome
+    untrusted_note = (
+        f" {len(untrusted)} test run(s) for this contribution have invalid or "
+        "unverifiable evidence and are not credited."
+        if untrusted
+        else ""
+    )
     unrelated_note = (
         f" {len(unrelated)} unrelated test execution(s) were recorded and are not credited."
         if unrelated
@@ -1050,15 +1376,34 @@ def _tests_exist_outcome(
         _warning(
             "missing_tests",
             "warning",
-            "No relevant test evidence is linked to this contribution.",
+            "No validated test evidence is linked to this contribution.",
         )
     ]
+    untrusted_warning = _untrusted_warning(untrusted)
+    if untrusted_warning:
+        warnings.append(untrusted_warning)
     if unrelated:
         warnings.append(
             _warning(
                 "unrelated_tests_not_credited",
                 "warning",
-                f"{len(unrelated)} test run(s) belong to other commits and are not credited.",
+                f"{len(unrelated)} test run(s) do not belong to this contribution and "
+                "are not credited.",
+            )
+        )
+    actions = [
+        _action(
+            "run_relevant_tests",
+            "Run the relevant test suite against this contribution and record the execution as validated test evidence.",
+            "No validated test execution is linked to this contribution.",
+        )
+    ]
+    if untrusted:
+        actions.append(
+            _action(
+                "resolve_untrusted_test_evidence",
+                "Re-record the contribution's test execution with an intact evidence chain and valid execution metadata.",
+                "Recorded test evidence for this contribution failed validation and cannot be credited.",
             )
         )
     return _Outcome(
@@ -1067,42 +1412,75 @@ def _tests_exist_outcome(
             score=0,
             status="missing",
             reason=(
-                "No test execution is linked to a commit of this contribution."
-                + unrelated_note
+                "No validated test execution is linked to this contribution's "
+                "recorded evidence." + untrusted_note + unrelated_note
             ),
-            evidence=[
-                _evidence(
-                    "unrelated_test_run",
-                    run["event_id"],
-                    f"commit {run.get('commit_sha')} is not part of this contribution",
-                )
-                for run in unrelated
-            ],
-            missing=["Test executions linked to this contribution's commits"],
+            evidence=evidence_entries + _unrelated_evidence_entries(unrelated),
+            missing=["Validated test executions linked to this contribution"],
         ),
         warnings=warnings,
-        actions=[
-            _action(
-                "run_relevant_tests",
-                "Run the relevant test suite against this contribution's commits and record the execution as test evidence.",
-                "No test execution is linked to a commit of this contribution.",
-            )
-        ],
+        actions=actions,
     )
 
 
-def _latest_run_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
+def _latest_run_outcome(evidence: _TestEvidence) -> _Outcome:
     definition = _criterion_by_key("test_verification", "latest_relevant_run_passed")
-    latest = relevant[-1] if relevant else None
+    latest = evidence.validated[-1] if evidence.validated else None
     if latest is None:
+        reason = "No validated relevant test execution exists to evaluate."
+        status = "missing"
+        if evidence.untrusted:
+            status = "unknown"
+            reason = (
+                f"No validated relevant test execution exists: {len(evidence.untrusted)} "
+                "test run(s) for this contribution have invalid or unverifiable evidence."
+            )
+        outcome = _Outcome(
+            _criterion(
+                definition,
+                score=0,
+                status=status,
+                reason=reason,
+                evidence=_untrusted_evidence_entries(
+                    evidence.untrusted, "not credited"
+                ),
+                missing=["A validated passing relevant test execution"],
+            )
+        )
+        warning = _untrusted_warning(evidence.untrusted)
+        if warning:
+            outcome.warnings.append(warning)
+        return outcome
+    newer = _newer_untrusted(evidence, latest)
+    if newer:
         return _Outcome(
             _criterion(
                 definition,
                 score=0,
-                status="missing",
-                reason="No relevant test execution exists to evaluate.",
-                missing=["A passing relevant test execution"],
-            )
+                status="unknown",
+                reason=(
+                    f"The latest validated test execution is followed by {len(newer)} "
+                    "test run(s) whose evidence is invalid or unverifiable, so a passing "
+                    "result cannot be claimed for the current state of this contribution."
+                ),
+                evidence=_untrusted_evidence_entries(newer, "newer untrusted evidence")
+                + [
+                    _evidence(
+                        "test_run",
+                        latest["event_id"],
+                        f"last validated run · exit status {latest.get('exit_status')}",
+                    )
+                ],
+                missing=["A validated latest relevant test execution"],
+            ),
+            warnings=[_newer_untrusted_warning(newer)],
+            actions=[
+                _action(
+                    "rerun_tests_with_valid_evidence",
+                    "Re-run the relevant tests and record validated test evidence for this contribution.",
+                    "The newest test evidence for this contribution is invalid or unverifiable.",
+                )
+            ],
         )
     if latest["success"] and latest.get("exit_status") == 0:
         return _Outcome(
@@ -1110,7 +1488,7 @@ def _latest_run_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
                 definition,
                 score=9,
                 status="satisfied",
-                reason="The most recent relevant test execution succeeded.",
+                reason="The most recent validated relevant test execution succeeded.",
                 evidence=[
                     _evidence(
                         "test_run",
@@ -1126,7 +1504,7 @@ def _latest_run_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
             definition,
             score=0,
             status="missing",
-            reason="The most recent relevant test execution did not pass.",
+            reason="The most recent validated relevant test execution did not pass.",
             evidence=[
                 _evidence(
                     "test_run",
@@ -1140,47 +1518,85 @@ def _latest_run_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
             _warning(
                 "failed_tests",
                 "error",
-                "The most recent relevant test execution failed.",
+                "The most recent validated relevant test execution failed.",
             )
         ],
         actions=[
             _action(
                 "resolve_failed_tests",
-                "Resolve the failing tests and record a passing relevant test execution.",
-                "The latest relevant test execution did not pass.",
+                "Resolve the failing tests and record a passing validated test execution.",
+                "The latest validated relevant test execution did not pass.",
             )
         ],
     )
 
 
-def _failures_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
+def _failures_outcome(evidence: _TestEvidence) -> _Outcome:
     definition = _criterion_by_key("test_verification", "failures_resolved")
-    if not relevant:
+    validated = evidence.validated
+    if not validated:
+        reason = "No validated relevant test evidence exists, so failure resolution cannot be evaluated."
+        status = "missing"
+        if evidence.untrusted:
+            status = "unknown"
+            reason = (
+                "No validated relevant test evidence exists, so failure resolution "
+                f"cannot be evaluated; {len(evidence.untrusted)} test run(s) have "
+                "invalid or unverifiable evidence."
+            )
+        outcome = _Outcome(
+            _criterion(
+                definition,
+                score=0,
+                status=status,
+                reason=reason,
+                evidence=_untrusted_evidence_entries(
+                    evidence.untrusted, "not credited"
+                ),
+                missing=["Validated relevant test evidence"],
+            )
+        )
+        warning = _untrusted_warning(evidence.untrusted)
+        if warning:
+            outcome.warnings.append(warning)
+        return outcome
+    latest = validated[-1]
+    newer = _newer_untrusted(evidence, latest)
+    failures = [run for run in validated if not run["success"]]
+    if newer:
         return _Outcome(
             _criterion(
                 definition,
                 score=0,
-                status="missing",
-                reason="No relevant test evidence exists, so failure resolution cannot be evaluated.",
-                missing=["Relevant test evidence"],
-            )
+                status="unknown",
+                reason=(
+                    f"The latest validated run is followed by {len(newer)} test run(s) "
+                    "with invalid or unverifiable evidence, so failure resolution "
+                    "cannot be confirmed."
+                ),
+                evidence=[
+                    _evidence("test_run", run["event_id"], "validated failed run")
+                    for run in failures
+                ]
+                + _untrusted_evidence_entries(newer, "newer untrusted evidence"),
+                missing=["A validated test run after the last recorded failure"],
+            ),
+            warnings=[_newer_untrusted_warning(newer)],
         )
-    failures = [run for run in relevant if not run["success"]]
-    latest = relevant[-1]
     if not failures:
         return _Outcome(
             _criterion(
                 definition,
                 score=4,
                 status="satisfied",
-                reason="No relevant test failures were recorded.",
+                reason="No validated relevant test failures were recorded.",
                 evidence=[
                     _evidence(
                         "test_run",
                         run["event_id"],
-                        "relevant run recorded as successful",
+                        "validated relevant run recorded as successful",
                     )
-                    for run in relevant
+                    for run in validated
                 ],
             )
         )
@@ -1192,15 +1608,17 @@ def _failures_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
                 score=4,
                 status="satisfied",
                 reason=(
-                    f"{len(failures)} earlier relevant failure(s) were followed by a "
-                    "passing relevant run."
+                    f"{len(failures)} earlier validated failure(s) were followed by a "
+                    "passing validated run."
                 ),
                 evidence=[
                     _evidence(
-                        "test_run", failures[-1]["event_id"], "earlier relevant failure"
+                        "test_run",
+                        failures[-1]["event_id"],
+                        "earlier validated failure",
                     ),
                     _evidence(
-                        "test_run", latest["event_id"], "later passing relevant run"
+                        "test_run", latest["event_id"], "later passing validated run"
                     ),
                 ],
             )
@@ -1210,51 +1628,76 @@ def _failures_outcome(relevant: list[dict[str, Any]]) -> _Outcome:
             definition,
             score=0,
             status="missing",
-            reason=f"{len(failures)} relevant test failure(s) remain unresolved.",
+            reason=f"{len(failures)} validated test failure(s) remain unresolved.",
             evidence=[
-                _evidence("test_run", run["event_id"], "relevant failure")
+                _evidence("test_run", run["event_id"], "validated failure")
                 for run in failures
             ],
-            missing=["Resolution of the recorded relevant test failures"],
+            missing=["Resolution of the recorded validated test failures"],
         )
     )
 
 
 def _test_currency_outcome(
-    snapshot: dict[str, Any], relevant: list[dict[str, Any]]
+    snapshot: dict[str, Any], evidence: _TestEvidence
 ) -> _Outcome:
     definition = _criterion_by_key("test_verification", "test_evidence_current")
-    if not relevant:
-        return _Outcome(
+    validated = evidence.validated
+    if not validated:
+        outcome = _Outcome(
             _criterion(
                 definition,
                 score=0,
                 status="missing",
-                reason="No relevant test evidence exists to evaluate recency or validity.",
+                reason="No validated relevant test evidence exists to evaluate recency or validity.",
+                evidence=_untrusted_evidence_entries(
+                    evidence.untrusted, "not credited"
+                ),
                 missing=["Current, validated relevant test evidence"],
             )
         )
-    latest = relevant[-1]
-    commits = _all(snapshot, "commits")
+        warning = _untrusted_warning(evidence.untrusted)
+        if warning:
+            outcome.warnings.append(warning)
+        return outcome
+    latest = validated[-1]
+    commits = [
+        commit
+        for session in snapshot["sessions"]
+        for commit in session["commits"]
+        if commit.get("commit_sha") in evidence.scope.commit_shas
+    ]
     last_commit_at = max(
         (commit.get("occurred_at") or "" for commit in commits), default=""
     )
     latest_at = latest.get("completed_at") or latest.get("occurred_at") or ""
-    current_score = 2 if latest_at >= last_commit_at else 0
-    validation_statuses = {run.get("validation_status") for run in relevant}
-    if validation_statuses == {"valid"}:
-        validation_score = 2
-        validation_reason = "All relevant test evidence records validated."
-        validation_missing: list[str] = []
-    elif validation_statuses & {"invalid", "unverifiable"}:
-        validation_score = 0
-        validation_reason = (
-            "Some relevant test evidence records are invalid or unverifiable."
+    newer = _newer_untrusted(evidence, latest)
+    if newer:
+        current_score = 0
+        current_missing = ["A validated test run covering the final commit"]
+    else:
+        current_score = 2 if latest_at >= last_commit_at else 0
+        current_missing = (
+            [] if current_score else ["A test run covering the final commit"]
         )
+    related = validated + evidence.untrusted
+    validation_statuses = {run.get("validation_status") for run in related}
+    if any(
+        status not in _TRUSTED_TEST_VALIDATION_STATUSES
+        for status in validation_statuses
+    ):
+        validation_score = 0
+        validation_reason = "Some contribution-relevant test evidence records are invalid or unverifiable."
         validation_missing = ["Valid, verifiable test evidence records"]
+    elif validation_statuses == {"valid"}:
+        validation_score = 2
+        validation_reason = "All contribution-relevant test evidence records validated."
+        validation_missing = []
     else:
         validation_score = 1
-        validation_reason = "Relevant test evidence validated with warnings."
+        validation_reason = (
+            "Contribution-relevant test evidence validated with warnings."
+        )
         validation_missing = ["Warning-free test evidence records"]
     total = current_score + validation_score
     outcome = _Outcome(
@@ -1263,8 +1706,9 @@ def _test_currency_outcome(
             score=total,
             status=_status_for(total, definition.max_score),
             reason=(
-                f"Latest relevant run at {latest_at or 'unknown time'} versus last "
-                f"commit at {last_commit_at or 'unknown time'}. {validation_reason}"
+                f"Latest validated run at {latest_at or 'unknown time'} versus last "
+                f"contribution commit at {last_commit_at or 'unknown time'}. "
+                f"{validation_reason}"
             ),
             evidence=[
                 _evidence(
@@ -1272,19 +1716,17 @@ def _test_currency_outcome(
                     latest["event_id"],
                     f"validation {latest.get('validation_status')}",
                 )
-            ],
-            missing=(
-                ([] if current_score else ["A test run covering the final commit"])
-                + validation_missing
-            ),
+            ]
+            + _untrusted_evidence_entries(evidence.untrusted, "not credited"),
+            missing=current_missing + validation_missing,
         )
     )
-    if current_score == 0:
+    if current_score == 0 and not newer:
         outcome.warnings.append(
             _warning(
                 "stale_test_evidence",
                 "warning",
-                "The latest relevant test run predates the final commit of this contribution.",
+                "The latest validated relevant test run predates the final commit of this contribution.",
             )
         )
         outcome.actions.append(
@@ -1294,29 +1736,66 @@ def _test_currency_outcome(
                 "Test evidence predates the last recorded commit.",
             )
         )
+    if newer:
+        outcome.warnings.append(_newer_untrusted_warning(newer))
+        outcome.actions.append(
+            _action(
+                "rerun_tests_with_valid_evidence",
+                "Re-run the relevant tests and record validated test evidence for this contribution.",
+                "The newest test evidence for this contribution is invalid or unverifiable.",
+            )
+        )
+    untrusted_warning = _untrusted_warning(evidence.untrusted)
+    if untrusted_warning:
+        outcome.warnings.append(untrusted_warning)
     return outcome
+
+
+def _count_by(items: list[dict[str, Any]], key: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        value = str(item.get(key) or "unknown")
+        counts[value] = counts.get(value, 0) + 1
+    return counts
 
 
 def _evaluate_tests(snapshot: dict[str, Any]) -> dict[str, Any]:
     definition = next(item for item in DIMENSIONS if item.key == "test_verification")
-    relevant, unrelated = _test_runs(snapshot)
+    evidence = _test_evidence(snapshot)
     outcomes = [
-        _tests_exist_outcome(relevant, unrelated),
-        _latest_run_outcome(relevant),
-        _failures_outcome(relevant),
-        _test_currency_outcome(snapshot, relevant),
+        _tests_exist_outcome(evidence),
+        _latest_run_outcome(evidence),
+        _failures_outcome(evidence),
+        _test_currency_outcome(snapshot, evidence),
     ]
     result = _collect(
         definition,
         outcomes,
-        "Test verification is evaluated only from test executions linked to this "
-        "contribution's commits. Unrelated passing tests are never credited, and "
-        "passing tests are never treated as proof of correctness.",
+        "Test verification is evaluated only from validated test executions "
+        "related to this contribution by recorded evidence (a contribution commit "
+        "or an explicit artifact link). Unrelated, invalid and unverifiable test "
+        "evidence is preserved and reported but never credited, and passing tests "
+        "are never treated as proof of correctness.",
     )
     result["test_summary"] = {
-        "relevant_runs": len(relevant),
-        "unrelated_runs": len(unrelated),
-        "failed_relevant_runs": sum(1 for run in relevant if not run["success"]),
+        "relevant_runs": len(evidence.validated),
+        "unrelated_runs": len(evidence.unrelated),
+        "failed_relevant_runs": sum(
+            1 for run in evidence.validated if not run["success"]
+        ),
+        "untrusted_runs": len(evidence.untrusted),
+        "invalid_runs": sum(
+            1 for run in evidence.untrusted if run.get("validation_status") == "invalid"
+        ),
+        "unverifiable_runs": sum(
+            1
+            for run in evidence.untrusted
+            if run.get("validation_status") == "unverifiable"
+        ),
+        "untrusted_event_ids": [run["event_id"] for run in evidence.untrusted],
+        "unrelated_reasons": _count_by(evidence.unrelated, "relevance_basis"),
+        "contribution_basis": evidence.scope.basis,
+        "contribution_commit_shas": sorted(evidence.scope.commit_shas),
     }
     return result
 
@@ -2286,6 +2765,7 @@ def _limitations() -> list[str]:
         "Reviewer approval and owner attestation are separate requirements.",
         "Attribution claims keep their provenance and are never promoted to verified.",
         "Recorded agent activity shows an agent was involved; it never establishes that the artifact was generated entirely by AI.",
+        "Recorded file or commit activity without explicit authorship evidence is never treated as proof of human authorship.",
         "Unknown information remains unknown; missing evidence earns no credit.",
     ]
 

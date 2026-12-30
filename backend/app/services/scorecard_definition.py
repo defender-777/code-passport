@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 SCORECARD_SCHEMA_VERSION = "code-passport.verification-scorecard.v1"
-SCORING_DEFINITION_VERSION = "1.0.0"
+SCORING_DEFINITION_VERSION = "1.1.0"
 
 
 @dataclass(frozen=True)
@@ -119,8 +119,9 @@ DIMENSIONS: tuple[Dimension, ...] = (
                 title="Attribution evidence present",
                 max_score=5,
                 description=(
-                    "A server-recorded generation record or classified agent "
-                    "activity evidence exists for this contribution."
+                    "A server-recorded generation record, classified agent "
+                    "activity evidence, or a declared human-authorship statement "
+                    "exists for this contribution."
                 ),
             ),
             Criterion(
@@ -328,6 +329,7 @@ ATTRIBUTION_PROVENANCE_SCORES: dict[str, int] = {
     "server_recorded_generation": 5,
     "integration_reported_agent_event": 3,
     "user_confirmed_agent_activity": 2,
+    "declared_human_authorship": 2,
     "inferred_from_activity": 1,
     "unknown": 0,
 }
@@ -348,8 +350,12 @@ AGENT_CLASSIFICATION_PROVENANCE: dict[str, str] = {
 # (``human_only`` / ``ai_assisted`` / ``ai_autonomous`` / ``inconclusive``)
 # without duplicating that enum or changing any stored artifact value:
 #
-# - ``human_authored``    ~ ``human_only``     - recorded development activity and
-#                                                no agent or generation evidence.
+# - ``human_authored``    ~ ``human_only``     - ONLY when the signed in-toto
+#                                                statement explicitly declares
+#                                                human authorship (HUMAN_ONLY).
+#                                                Recorded file or commit
+#                                                activity alone never proves
+#                                                human authorship.
 # - ``agent_assisted``    ~ ``ai_assisted``    - agent activity linked to this
 #                                                artifact's development evidence.
 # - ``ai_generated``      ~ ``ai_autonomous``  - ONLY when a server-recorded
@@ -357,12 +363,17 @@ AGENT_CLASSIFICATION_PROVENANCE: dict[str, str] = {
 #                                                artifact owner and to this exact
 #                                                artifact content hash.
 # - ``unknown``           ~ ``inconclusive``   - everything else, including
-#                                                unlinked agent activity and
-#                                                unbound generation records.
+#                                                recorded development activity
+#                                                without explicit authorship
+#                                                evidence, unlinked agent
+#                                                activity and unbound generation
+#                                                records.
 #
 # Recorded agent activity proves an agent was involved; it never establishes
-# that the submitted artifact was generated entirely by AI, and missing file
-# activity is never treated as evidence of AI authorship.
+# that the submitted artifact was generated entirely by AI. Missing AI evidence
+# is never treated as proof of human authorship, and missing file activity is
+# never treated as evidence of AI authorship. Conflicting human and AI evidence
+# stays unknown.
 ATTRIBUTION_CLAIMS: tuple[str, ...] = (
     "human_authored",
     "agent_assisted",

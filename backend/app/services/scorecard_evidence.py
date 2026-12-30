@@ -37,7 +37,7 @@ from app.models import (
 from app.services.evidence_correlation import analyze_session, event_validation_for
 from app.services.provenance_verification import build_verification_report
 
-SNAPSHOT_SCHEMA_VERSION = "code-passport.scorecard-evidence-snapshot.v2"
+SNAPSHOT_SCHEMA_VERSION = "code-passport.scorecard-evidence-snapshot.v3"
 
 NO_ATTESTATION_REASON = "No attestation is present."
 NO_ENVELOPE_REASON = "The stored attestation has no DSSE envelope."
@@ -157,7 +157,9 @@ def _passport_for_artifact(
 # ---------------------------------------------------------------------------
 
 
-def _commit_record(event: EvidenceEvent, validation_status: str) -> dict[str, Any]:
+def _commit_record(
+    event: EvidenceEvent, validation_status: str, artifact_id: str | None
+) -> dict[str, Any]:
     details = event.details or {}
     changed_paths = [
         item.get("path")
@@ -167,6 +169,12 @@ def _commit_record(event: EvidenceEvent, validation_status: str) -> dict[str, An
     return {
         "event_id": event.event_id,
         "session_id": str(event.session_id),
+        "artifact_id": str(event.artifact_id) if event.artifact_id else None,
+        "artifact_linked": bool(
+            artifact_id is not None
+            and event.artifact_id is not None
+            and str(event.artifact_id) == artifact_id
+        ),
         "commit_sha": event.commit_sha,
         "parent_sha": event.parent_sha,
         "git_branch": event.git_branch,
@@ -180,11 +188,19 @@ def _commit_record(event: EvidenceEvent, validation_status: str) -> dict[str, An
     }
 
 
-def _operation_record(event: EvidenceEvent, validation_status: str) -> dict[str, Any]:
+def _operation_record(
+    event: EvidenceEvent, validation_status: str, artifact_id: str | None
+) -> dict[str, Any]:
     details = event.details or {}
     return {
         "event_id": event.event_id,
         "session_id": str(event.session_id),
+        "artifact_id": str(event.artifact_id) if event.artifact_id else None,
+        "artifact_linked": bool(
+            artifact_id is not None
+            and event.artifact_id is not None
+            and str(event.artifact_id) == artifact_id
+        ),
         "operation_type": details.get("operation_type"),
         "command_label": details.get("command_label"),
         "task_id": details.get("task_id"),
@@ -228,15 +244,20 @@ def _event_file_paths(event: EvidenceEvent) -> list[str]:
 
 
 def _append_event_record(
-    buckets: dict[str, Any], event: EvidenceEvent, validation_status: str
+    buckets: dict[str, Any],
+    event: EvidenceEvent,
+    validation_status: str,
+    artifact_id: str | None,
 ) -> None:
     """Route one evidence event into the bucket its event type belongs to."""
 
     if event.event_type in _FILE_EVENT_TYPES:
         buckets["file_paths"].update(_event_file_paths(event))
+        if artifact_id is not None and str(event.artifact_id) == artifact_id:
+            buckets["artifact_linked_paths"].update(_event_file_paths(event))
         return
     if event.event_type == EvidenceEventType.COMMIT_CREATED.value:
-        buckets["commits"].append(_commit_record(event, validation_status))
+        buckets["commits"].append(_commit_record(event, validation_status, artifact_id))
         return
     if event.event_type in _OPERATION_EVENT_TYPES:
         target = (
@@ -244,14 +265,14 @@ def _append_event_record(
             if event.event_type == EvidenceEventType.TEST_RUN.value
             else "build_runs"
         )
-        buckets[target].append(_operation_record(event, validation_status))
+        buckets[target].append(_operation_record(event, validation_status, artifact_id))
         return
     if event.event_type == EvidenceEventType.AGENT_ACTIVITY.value:
         buckets["agent_events"].append(_agent_record(event, validation_status))
 
 
 def _collect_session_events(
-    events: list[EvidenceEvent], analysis: Any
+    events: list[EvidenceEvent], analysis: Any, artifact_id: str | None
 ) -> dict[str, Any]:
     buckets: dict[str, Any] = {
         "commits": [],
@@ -259,13 +280,17 @@ def _collect_session_events(
         "build_runs": [],
         "agent_events": [],
         "file_paths": set(),
+        "artifact_linked_paths": set(),
         "artifact_linked_event_ids": [],
     }
     for event in events:
         if event.artifact_id is not None:
             buckets["artifact_linked_event_ids"].append(event.event_id)
         _append_event_record(
-            buckets, event, event_validation_for(analysis, event).status
+            buckets,
+            event,
+            event_validation_for(analysis, event).status,
+            artifact_id,
         )
     return buckets
 
@@ -306,7 +331,9 @@ def _correlation_payload(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _session_snapshot(db: Session, session: DevelopmentSession) -> dict[str, Any]:
+def _session_snapshot(
+    db: Session, session: DevelopmentSession, artifact_id: str | None = None
+) -> dict[str, Any]:
     events = _sorted_events(
         list(
             db.scalars(
@@ -316,7 +343,7 @@ def _session_snapshot(db: Session, session: DevelopmentSession) -> dict[str, Any
     )
     analysis = analyze_session(session, events)
     report = build_verification_report(session, events)
-    buckets = _collect_session_events(events, analysis)
+    buckets = _collect_session_events(events, analysis, artifact_id)
     file_paths = sorted(buckets["file_paths"])
     return {
         "session_id": str(session.id),
@@ -331,6 +358,9 @@ def _session_snapshot(db: Session, session: DevelopmentSession) -> dict[str, Any
         "artifact_linked_event_ids": sorted(buckets["artifact_linked_event_ids"]),
         "observed_file_paths": file_paths[:_MAX_PATH_EXAMPLES],
         "observed_file_path_count": len(file_paths),
+        "artifact_linked_paths": sorted(buckets["artifact_linked_paths"])[
+            :_MAX_PATH_EXAMPLES
+        ],
         **_integrity_payload(analysis),
         "verification_status": report.get("verification_status"),
         "findings": [
@@ -717,13 +747,16 @@ def build_snapshot(
 
     sessions = _linked_sessions(db, artifact, development_passport)
     attestation, attestation_row = _attestation_snapshot(db, artifact)
+    artifact_id = str(artifact.id) if artifact is not None else None
 
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "subject": _subject_payload(artifact, development_passport),
         "artifact": _artifact_payload(artifact),
         "development_passport": _passport_payload(development_passport),
-        "sessions": [_session_snapshot(db, session) for session in sessions],
+        "sessions": [
+            _session_snapshot(db, session, artifact_id) for session in sessions
+        ],
         "generation_record": _generation_snapshot(db, artifact),
         "review": _review_snapshot(db, artifact),
         "attestation": attestation,

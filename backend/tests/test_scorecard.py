@@ -8,6 +8,7 @@ recalculation after evidence changes, authorization and historical consistency.
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -151,12 +152,13 @@ def commit_event(
     event_id="evt-commit-0001",
     paths=("src/app.py", "src/util.py"),
     occurred_at="2026-12-29T10:05:00Z",
+    commit=COMMIT,
 ):
     return {
         "event_id": event_id,
         "event_type": "commit_created",
         "relative_path": ".",
-        "commit_sha": COMMIT,
+        "commit_sha": commit,
         "parent_sha": PARENT,
         "git_branch": "main",
         "occurred_at": occurred_at,
@@ -176,8 +178,9 @@ def run_event(
     exit_status=0,
     started_at="2026-12-29T10:06:00Z",
     completed_at="2026-12-29T10:07:00Z",
+    artifact_id=None,
 ):
-    return {
+    payload = {
         "event_id": event_id,
         "event_type": "test_run",
         "relative_path": ".",
@@ -194,6 +197,9 @@ def run_event(
             "source": "manual-command",
         },
     }
+    if artifact_id:
+        payload["artifact_id"] = artifact_id
+    return payload
 
 
 def agent_event(
@@ -1450,3 +1456,675 @@ def test_scenario_g_historical_scorecard_with_changed_evidence(client):
         f"/api/artifacts/{artifact['id']}/scorecard/history", headers=auth(owner_token)
     ).json()["data"]
     assert history["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Issue 1 - test evidence trust
+# ---------------------------------------------------------------------------
+
+
+def tamper_test_event(client, event_id, **changes):
+    """Modify a stored evidence event so its recorded hash no longer matches."""
+
+    with client.app.state.test_session() as db:
+        event = db.scalar(
+            select(EvidenceEvent).where(EvidenceEvent.event_id == event_id)
+        )
+        assert event is not None
+        for name, value in changes.items():
+            setattr(event, name, value)
+        db.commit()
+
+
+def insert_legacy_test_event(
+    client,
+    token,
+    session_id,
+    *,
+    event_id="evt-legacy-test-0001",
+    commit=COMMIT,
+    success=True,
+    exit_status=0,
+    occurred_at="2026-12-29T10:06:00Z",
+):
+    """Insert a legacy (unchained) test event that is preserved as unverifiable."""
+
+    me = client.get("/api/auth/me", headers=auth(token)).json()["data"]
+    with client.app.state.test_session() as db:
+        db.add(
+            EvidenceEvent(
+                event_id=event_id,
+                session_id=UUID(session_id),
+                owner_id=UUID(me["id"]),
+                event_type="test_run",
+                relative_path=".",
+                commit_sha=commit,
+                git_branch="main",
+                occurred_at=datetime.fromisoformat(occurred_at),
+                evidence_source="vscode-extension",
+                details={
+                    "operation_type": "test",
+                    "command_label": "pytest",
+                    "started_at": "2026-12-29T10:05:30+00:00",
+                    "completed_at": "2026-12-29T10:06:00+00:00",
+                    "exit_status": exit_status,
+                    "success": success,
+                    "source": "manual-command",
+                },
+            )
+        )
+        db.commit()
+
+
+def contribution_session(client, token, artifact, events):
+    session = create_session(client, token)
+    submit_events(
+        client,
+        token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            *events,
+        ],
+    )
+    return session
+
+
+def test_validated_passing_test_receives_credit(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(client, owner_token, artifact, [run_event()])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert criterion(tests, "failures_resolved")["score"] == 4
+    assert criterion(tests, "test_evidence_current")["score"] == 4
+    summary = scorecard["result"]["test_summary"]
+    assert summary["relevant_runs"] == 1
+    assert summary["untrusted_runs"] == 0
+
+
+def test_successful_but_invalid_test_receives_no_passing_credit(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(client, owner_token, artifact, [run_event()])
+    # The stored execution metadata is altered after recording, breaking the
+    # evidence hash so the successful event becomes invalid.
+    tamper_test_event(
+        client,
+        "evt-test-0001",
+        details={
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": "2026-12-29T10:06:00+00:00",
+            "completed_at": "2026-12-29T10:07:00+00:00",
+            "exit_status": 3,
+            "success": True,
+            "source": "manual-command",
+        },
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+    summary = scorecard["result"]["test_summary"]
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert criterion(tests, "failures_resolved")["score"] == 0
+    assert criterion(tests, "test_evidence_current")["score"] == 0
+    assert summary["relevant_runs"] == 0
+    assert summary["untrusted_runs"] == 1
+    assert summary["invalid_runs"] == 1
+    assert scorecard["result"]["attribution"] is not None
+    assert "untrusted_test_evidence_not_credited" in warning_codes(scorecard)
+    assert "resolve_untrusted_test_evidence" in action_codes(scorecard)
+
+
+def test_successful_but_unverifiable_test_receives_no_passing_credit(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = contribution_session(client, owner_token, artifact, [])
+    insert_legacy_test_event(client, owner_token, session["id"], success=True)
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+    summary = scorecard["result"]["test_summary"]
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert criterion(tests, "failures_resolved")["score"] == 0
+    assert criterion(tests, "test_evidence_current")["score"] == 0
+    assert summary["untrusted_runs"] == 1
+    assert summary["unverifiable_runs"] == 1
+    assert "untrusted_test_evidence_not_credited" in warning_codes(scorecard)
+    evidence = criterion(tests, "relevant_tests_exist")["evidence"]
+    assert any(
+        item["kind"] == "untrusted_test_run"
+        and item["reference"] == "evt-legacy-test-0001"
+        and "unverifiable" in item["detail"]
+        for item in evidence
+    )
+
+
+def test_invalid_successful_event_cannot_improve_failure_resolution(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(
+        client,
+        owner_token,
+        artifact,
+        [
+            run_event(
+                event_id="evt-test-fail-0001",
+                success=False,
+                exit_status=1,
+                started_at="2026-12-29T10:06:00Z",
+                completed_at="2026-12-29T10:07:00Z",
+            ),
+            run_event(
+                event_id="evt-test-pass-0001",
+                success=True,
+                started_at="2026-12-29T10:08:00Z",
+                completed_at="2026-12-29T10:09:00Z",
+            ),
+        ],
+    )
+    tamper_test_event(
+        client,
+        "evt-test-pass-0001",
+        details={
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": "2026-12-29T10:08:00+00:00",
+            "completed_at": "2026-12-29T10:09:00+00:00",
+            "exit_status": 2,
+            "success": True,
+            "source": "manual-command",
+        },
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    # The validated failure stays unresolved; the untrusted passing claim cannot clear it.
+    assert criterion(tests, "failures_resolved")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["status"] == "unknown"
+    assert "untrusted_test_evidence_newer" in warning_codes(scorecard)
+
+
+def test_newer_untrusted_failing_run_blocks_older_passing_run(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(
+        client,
+        owner_token,
+        artifact,
+        [
+            run_event(
+                event_id="evt-test-pass-0001",
+                success=True,
+                started_at="2026-12-29T10:06:00Z",
+                completed_at="2026-12-29T10:07:00Z",
+            ),
+            run_event(
+                event_id="evt-test-fail-0001",
+                success=False,
+                exit_status=1,
+                started_at="2026-12-29T10:08:00Z",
+                completed_at="2026-12-29T10:09:00Z",
+            ),
+        ],
+    )
+    tamper_test_event(
+        client,
+        "evt-test-fail-0001",
+        details={
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": "2026-12-29T10:08:00+00:00",
+            "completed_at": "2026-12-29T10:09:00+00:00",
+            "exit_status": 0,
+            "success": False,
+            "source": "manual-command",
+        },
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    # A newer invalid run means the earlier validated pass is not assumed current.
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["status"] == "unknown"
+    assert criterion(tests, "failures_resolved")["score"] == 0
+    assert criterion(tests, "test_evidence_current")["score"] == 0
+    assert "untrusted_test_evidence_newer" in warning_codes(scorecard)
+
+
+def test_untrusted_test_evidence_remains_visible_in_snapshot(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(client, owner_token, artifact, [run_event()])
+    tamper_test_event(
+        client,
+        "evt-test-0001",
+        details={
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": "2026-12-29T10:06:00+00:00",
+            "completed_at": "2026-12-29T10:07:00+00:00",
+            "exit_status": 3,
+            "success": True,
+            "source": "manual-command",
+        },
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    assert "evt-test-0001" in scorecard["result"]["navigation"]["test_event_ids"]
+
+    with client.app.state.test_session() as db:
+        artifact_row = db.get(CodeArtifact, UUID(artifact["id"]))
+        snapshot = build_snapshot(db, artifact=artifact_row)
+    runs = [run for session in snapshot["sessions"] for run in session["test_runs"]]
+    assert [run["event_id"] for run in runs] == ["evt-test-0001"]
+    assert runs[0]["validation_status"] == "invalid"
+    assert runs[0]["success"] is True
+
+    evidence = criterion(
+        dimension(scorecard, "test_verification"), "relevant_tests_exist"
+    )["evidence"]
+    assert any(
+        item["kind"] == "untrusted_test_run"
+        and item["reference"] == "evt-test-0001"
+        and "invalid" in item["detail"]
+        for item in evidence
+    )
+
+
+def test_mixture_of_validated_and_invalid_tests_credits_only_validated(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(
+        client,
+        owner_token,
+        artifact,
+        [
+            run_event(
+                event_id="evt-test-invalid-0001",
+                success=True,
+                started_at="2026-12-29T10:06:00Z",
+                completed_at="2026-12-29T10:07:00Z",
+            ),
+            run_event(
+                event_id="evt-test-valid-0001",
+                success=True,
+                started_at="2026-12-29T10:08:00Z",
+                completed_at="2026-12-29T10:09:00Z",
+            ),
+        ],
+    )
+    tamper_test_event(
+        client,
+        "evt-test-invalid-0001",
+        details={
+            "operation_type": "test",
+            "command_label": "pytest",
+            "started_at": "2026-12-29T10:06:00+00:00",
+            "completed_at": "2026-12-29T10:07:00+00:00",
+            "exit_status": 4,
+            "success": True,
+            "source": "manual-command",
+        },
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+    summary = scorecard["result"]["test_summary"]
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert criterion(tests, "failures_resolved")["score"] == 4
+    # Validation component stays 0 because an invalid record remains on file.
+    assert criterion(tests, "test_evidence_current")["score"] == 2
+    assert summary["relevant_runs"] == 1
+    assert summary["untrusted_runs"] == 1
+    assert summary["failed_relevant_runs"] == 0
+    assert "untrusted_test_evidence_not_credited" in warning_codes(scorecard)
+
+
+def test_missing_test_evidence_remains_insufficient(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(client, owner_token, artifact, [])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert tests["score"] == 0
+    assert criterion(tests, "relevant_tests_exist")["status"] == "missing"
+    assert "missing_tests" in warning_codes(scorecard)
+    assert scorecard["result"]["test_summary"]["relevant_runs"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Issue 2 - absence of AI evidence is not human authorship
+# ---------------------------------------------------------------------------
+
+
+def test_file_activity_without_ai_evidence_returns_unknown_authorship(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(client, owner_token, artifact, [])
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "unknown"
+    assert attribution["claim"] != "human_authored"
+    assert attribution["basis"] == "recorded_development_activity_without_ai_evidence"
+    assert attribution["file_activity_recorded"] is True
+    assert attribution["verified"] is False
+    assert any("not proof of human authorship" in note for note in attribution["notes"])
+
+
+def test_commit_activity_without_authorship_evidence_returns_unknown(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            session_bound_event(artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "unknown"
+    assert attribution["basis"] == "recorded_development_activity_without_ai_evidence"
+
+
+def _artifact_with_declared_human_authorship(client, monkeypatch, *, with_agent=False):
+    owner_token = create_account(client)
+    reviewer_token = create_account(
+        client, "reviewer@example.com", "reviewer", role="reviewer"
+    )
+    install_real_signer(client, monkeypatch)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    with client.app.state.test_session() as db:
+        row = db.get(CodeArtifact, UUID(artifact["id"]))
+        row.authorship_type = "human_only"
+        db.commit()
+    session = create_session(client, owner_token)
+    events = [
+        file_event("evt-file-0001", "src/app.py", artifact["id"]),
+        commit_event(paths=("src/app.py",)),
+    ]
+    if with_agent:
+        events.append(agent_event())
+    submit_events(client, owner_token, session["id"], events)
+    approve(client, reviewer_token, artifact["id"])
+    attest(client, owner_token, artifact["id"])
+    return owner_token, artifact
+
+
+def test_explicit_human_authorship_declaration_is_recognized(client, monkeypatch):
+    owner_token, artifact = _artifact_with_declared_human_authorship(
+        client, monkeypatch
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+    dimension_payload = dimension(scorecard, "attribution_quality")
+
+    assert attribution["claim"] == "human_authored"
+    assert attribution["basis"] == "declared_human_authorship_statement"
+    assert attribution["human_authorship_declared"] is True
+    assert attribution["verified"] is False
+    assert criterion(dimension_payload, "attribution_evidence_present")["score"] == 2
+    assert criterion(dimension_payload, "attribution_provenance_strength")["score"] == 2
+    assert "declared_attribution_not_verified" in warning_codes(scorecard)
+
+
+def test_direct_agent_activity_remains_agent_assisted(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(
+        client,
+        owner_token,
+        artifact,
+        [agent_event(classification="DIRECT_AGENT_EVENT")],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+    provenance = criterion(
+        dimension(scorecard, "attribution_quality"),
+        "attribution_provenance_strength",
+    )
+
+    assert attribution["claim"] == "agent_assisted"
+    assert provenance["score"] == 3
+
+
+def test_conflicting_human_and_ai_evidence_stays_unknown(client, monkeypatch):
+    owner_token, artifact = _artifact_with_declared_human_authorship(
+        client, monkeypatch, with_agent=True
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    attribution = scorecard["result"]["attribution"]
+
+    assert attribution["claim"] == "unknown"
+    assert attribution["basis"] == "conflicting_human_and_ai_evidence"
+    assert attribution["human_authorship_declared"] is True
+    assert "conflicting_attribution_evidence" in warning_codes(scorecard)
+
+
+# ---------------------------------------------------------------------------
+# Issue 3 - test evidence must be relevant to the contribution
+# ---------------------------------------------------------------------------
+
+
+def test_test_run_on_unrelated_commit_in_same_session_is_not_credited(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            commit_event(
+                event_id="evt-commit-0002",
+                paths=("src/unrelated_feature.py",),
+                commit=OTHER_COMMIT,
+                occurred_at="2026-12-29T10:06:00Z",
+            ),
+            run_event(
+                event_id="evt-test-unrelated-0001",
+                commit=OTHER_COMMIT,
+                completed_at="2026-12-29T10:08:00Z",
+                started_at="2026-12-29T10:07:00Z",
+            ),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+    summary = scorecard["result"]["test_summary"]
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 0
+    assert summary["relevant_runs"] == 0
+    assert summary["unrelated_runs"] == 1
+    assert summary["unrelated_reasons"] == {
+        "session_only_commit_not_part_of_contribution": 1
+    }
+    assert "missing_tests" in warning_codes(scorecard)
+    evidence = criterion(tests, "relevant_tests_exist")["evidence"]
+    assert any(
+        item["kind"] == "unrelated_test_run"
+        and item["reference"] == "evt-test-unrelated-0001"
+        and "does not belong to this contribution" in item["detail"]
+        for item in evidence
+    )
+
+
+def test_test_run_linked_to_another_artifact_receives_no_credit(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    other = create_generated_artifact(client, owner_token, with_generation=False)
+    contribution_session(
+        client,
+        owner_token,
+        artifact,
+        [run_event(event_id="evt-test-other-0001", artifact_id=other["id"])],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert scorecard["result"]["test_summary"]["unrelated_reasons"] == {
+        "linked_to_different_artifact": 1
+    }
+
+
+def test_session_only_test_association_does_not_establish_relevance(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            session_bound_event(artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    # No artifact-linked file activity or artifact-linked commit exists, so the
+    # test is associated with the session only and receives no credit.
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert scorecard["result"]["test_summary"]["relevant_runs"] == 0
+    assert scorecard["result"]["test_summary"]["unrelated_reasons"] == {
+        "session_only_commit_not_part_of_contribution": 1
+    }
+    assert "missing_tests" in warning_codes(scorecard)
+
+
+def test_missing_commit_relationship_produces_insufficient_test_evidence(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            run_event(commit=OTHER_COMMIT),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 0
+    assert scorecard["result"]["test_summary"]["unrelated_reasons"] == {
+        "commit_not_recorded_for_contribution": 1
+    }
+    assert "missing_tests" in warning_codes(scorecard)
+
+
+def test_development_passport_contribution_credits_its_session_tests(client):
+    owner_token = create_account(client)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py"),
+            commit_event(paths=("src/app.py",)),
+            run_event(),
+        ],
+    )
+    completed = client.post(
+        f"/api/development-sessions/{session['id']}/complete",
+        headers=auth(owner_token),
+    )
+    assert completed.status_code == 200
+    passport = client.post(
+        "/api/development-passports",
+        headers=auth(owner_token),
+        json={"title": "Feature work", "session_ids": [session["id"]]},
+    )
+    passport_id = passport.json()["data"]["id"]
+    generated = client.post(
+        f"/api/development-passports/{passport_id}/scorecard", headers=auth(owner_token)
+    )
+    scorecard = generated.json()["data"]
+    tests = dimension(scorecard, "test_verification")
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert scorecard["result"]["test_summary"]["contribution_basis"] == (
+        "development_passport_recorded_sessions"
+    )
+
+
+def test_multiple_relevant_and_unrelated_test_runs_are_handled(client):
+    owner_token = create_account(client)
+    artifact = create_generated_artifact(client, owner_token, with_generation=False)
+    session = create_session(client, owner_token)
+    submit_events(
+        client,
+        owner_token,
+        session["id"],
+        [
+            file_event("evt-file-0001", "src/app.py", artifact["id"]),
+            commit_event(paths=("src/app.py",)),
+            commit_event(
+                event_id="evt-commit-0002",
+                paths=("src/other.py",),
+                commit=OTHER_COMMIT,
+                occurred_at="2026-12-29T10:05:30Z",
+            ),
+            run_event(
+                event_id="evt-test-fail-0001",
+                success=False,
+                exit_status=1,
+                started_at="2026-12-29T10:06:00Z",
+                completed_at="2026-12-29T10:07:00Z",
+            ),
+            run_event(
+                event_id="evt-test-pass-0001",
+                success=True,
+                started_at="2026-12-29T10:08:00Z",
+                completed_at="2026-12-29T10:09:00Z",
+            ),
+            run_event(
+                event_id="evt-test-other-0001",
+                commit=OTHER_COMMIT,
+                success=True,
+                started_at="2026-12-29T10:08:00Z",
+                completed_at="2026-12-29T10:09:00Z",
+            ),
+        ],
+    )
+    scorecard = generate_scorecard(client, owner_token, artifact["id"])
+    tests = dimension(scorecard, "test_verification")
+    summary = scorecard["result"]["test_summary"]
+
+    assert criterion(tests, "relevant_tests_exist")["score"] == 8
+    assert criterion(tests, "latest_relevant_run_passed")["score"] == 9
+    assert criterion(tests, "failures_resolved")["score"] == 4
+    assert summary["relevant_runs"] == 2
+    assert summary["unrelated_runs"] == 1
+    assert summary["failed_relevant_runs"] == 1
+    evidence_refs = {
+        item["reference"]
+        for item in criterion(tests, "relevant_tests_exist")["evidence"]
+    }
+    assert "evt-test-pass-0001" in evidence_refs
+    assert "evt-test-other-0001" not in evidence_refs

@@ -513,6 +513,7 @@ export interface ScorecardResult {
     };
     model: { known: boolean; id: string | null; source: string | null };
     file_activity_recorded: boolean;
+    human_authorship_declared: boolean;
     artifact_linkage: {
       bound_generation_record: boolean;
       linked_agent_events: number;
@@ -523,6 +524,13 @@ export interface ScorecardResult {
     relevant_runs: number;
     unrelated_runs: number;
     failed_relevant_runs: number;
+    untrusted_runs: number;
+    invalid_runs: number;
+    unverifiable_runs: number;
+    untrusted_event_ids: string[];
+    unrelated_reasons: Record<string, number>;
+    contribution_basis: string;
+    contribution_commit_shas: string[];
   };
   navigation: {
     artifact_id: string | null;

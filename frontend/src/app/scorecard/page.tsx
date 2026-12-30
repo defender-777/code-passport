@@ -51,9 +51,9 @@ function attributionExplanation(claim: string): string {
     return "Agent activity is linked to this artifact's development evidence. Recorded agent activity shows an agent was involved; it does not establish that the artifact was generated entirely by AI.";
   }
   if (claim === "human_authored") {
-    return "Development activity is recorded and no agent activity or generation record exists. This reflects recorded evidence only and is not proof of human authorship.";
+    return "Human authorship is declared in the signed in-toto statement for this contribution. The declaration is recorded by the submission workflow and is not independently verified; it is not inferred from the absence of AI evidence.";
   }
-  return "The available evidence does not support a human or AI attribution claim, so no attribution is asserted.";
+  return "The available evidence does not support a human or AI attribution claim, so no attribution is asserted. Recorded file or commit activity without explicit authorship evidence leaves authorship unknown.";
 }
 
 function runNotice(reused: boolean, mode: "generate" | "recalculate"): string {
@@ -464,7 +464,50 @@ function ScorecardContent() {
                   <dt className="text-slate-400">Generation record bound to this content</dt>
                   <dd className="mt-1 text-slate-200">{result.attribution.artifact_linkage.bound_generation_record ? "Yes" : "No"}</dd>
                 </div>
+                <div>
+                  <dt className="text-slate-400">Human authorship declared in signed statement</dt>
+                  <dd className="mt-1 text-slate-200">{result.attribution.human_authorship_declared ? "Yes" : "No"}</dd>
+                </div>
               </dl>
+            </section>
+
+            <section className="card mb-6">
+              <h2 className="mb-3 text-lg font-semibold text-white">Test evidence summary</h2>
+              <p className="text-sm leading-6 text-slate-300">
+                Only validated test executions related to this contribution by a recorded contribution commit or an explicit artifact link earn credit. Invalid, unverifiable and unrelated runs stay visible here and in the evidence references, but they are never credited.
+              </p>
+              <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <dt className="text-slate-400">Validated relevant runs</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.test_summary.relevant_runs}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Invalid test evidence</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.test_summary.invalid_runs}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Unverifiable test evidence</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.test_summary.unverifiable_runs}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">Unrelated runs (not credited)</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{result.test_summary.unrelated_runs}</dd>
+                </div>
+              </dl>
+              {result.test_summary.untrusted_runs > 0 && (
+                <p className="mt-4 text-xs leading-5 text-amber-100">
+                  {result.test_summary.untrusted_runs} contribution test run(s) have invalid or unverifiable evidence and were not credited. A newer untrusted run also prevents claiming that the latest validated result is current.
+                </p>
+              )}
+              {Object.keys(result.test_summary.unrelated_reasons).length > 0 && (
+                <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-slate-300">
+                  {Object.entries(result.test_summary.unrelated_reasons).map(([reason, count]) => (
+                    <li key={reason}>
+                      {count} run(s) not credited: {reason.replace(/_/g, " ")}.
+                    </li>
+                  ))}
+                </ul>
+              )}
             </section>
 
             <section className="card mb-6">

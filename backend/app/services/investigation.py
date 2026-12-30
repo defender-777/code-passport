@@ -675,22 +675,33 @@ def _match_bug_paths(
     return merged, bool(explicit_matches)
 
 
+def _changed_path_item_tokens(item: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    for key in ("path", "previous_path"):
+        value = item.get(key)
+        if isinstance(value, str):
+            tokens |= _path_tokens(value)
+    return tokens
+
+
+def _detail_path_tokens(details: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    for path in details.get("affected_paths", []) or []:
+        if isinstance(path, str):
+            tokens |= _path_tokens(path)
+    for item in details.get("changed_paths", []) or []:
+        if isinstance(item, dict):
+            tokens |= _changed_path_item_tokens(item)
+    return tokens
+
+
 def _event_tokens(event: EvidenceEvent) -> set[str]:
     tokens: set[str] = set()
     for path in (event.relative_path, event.previous_relative_path):
         if path and path != ".":
             tokens |= _path_tokens(path)
     details = event.details or {}
-    for path in details.get("affected_paths", []) or []:
-        if isinstance(path, str):
-            tokens |= _path_tokens(path)
-    for item in details.get("changed_paths", []) or []:
-        if not isinstance(item, dict):
-            continue
-        for key in ("path", "previous_path"):
-            value = item.get(key)
-            if isinstance(value, str):
-                tokens |= _path_tokens(value)
+    tokens |= _detail_path_tokens(details)
     for key in ("command_label", "notes"):
         value = details.get(key)
         if isinstance(value, str):
@@ -829,6 +840,30 @@ def _commit_session_ids(universe: _Universe, sha: str) -> list[str]:
     return sorted(session_ids)
 
 
+def _merge_event_ids(base: list[str], extra: list[str]) -> list[str]:
+    ids = list(base)
+    for event_id in extra:
+        if event_id not in ids:
+            ids.append(event_id)
+    return ids
+
+
+def _commit_occurrence(
+    universe: _Universe, sha: str, meta: _CommitMeta
+) -> tuple[datetime | None, str | None, list[str]]:
+    occurred_at = meta.occurred_at
+    git_branch = meta.git_branch
+    repositories = list(meta.repository_identifiers)
+    referenced = universe.events_by_commit.get(sha, [])
+    if occurred_at is None and referenced:
+        occurred_at = ensure_utc(referenced[0].occurred_at)
+        git_branch = git_branch or referenced[0].git_branch
+        repository = referenced[0].repository_identifier
+        if repository and repository not in repositories:
+            repositories.append(repository)
+    return occurred_at, git_branch, repositories
+
+
 def _commit_record(
     universe: _Universe,
     sha: str,
@@ -840,26 +875,14 @@ def _commit_record(
 ) -> RelevantCommit:
     commit_events = universe.commit_events.get(sha, [])
     meta = _commit_meta(commit_events)
-    event_ids = [event.event_id for event in commit_events]
-    for event_id in extra_event_ids or []:
-        if event_id not in event_ids:
-            event_ids.append(event_id)
     status = _commit_evidence_status(universe, sha)
     child_shas, parent_event_ids = _parent_reference_info(universe, sha)
+    event_ids = _merge_event_ids(
+        [event.event_id for event in commit_events], extra_event_ids or []
+    )
     if status == "parent_reference":
-        for event_id in parent_event_ids:
-            if event_id not in event_ids:
-                event_ids.append(event_id)
-    occurred_at = meta.occurred_at
-    git_branch = meta.git_branch
-    repositories = list(meta.repository_identifiers)
-    referenced = universe.events_by_commit.get(sha, [])
-    if occurred_at is None and referenced:
-        occurred_at = ensure_utc(referenced[0].occurred_at)
-        git_branch = git_branch or referenced[0].git_branch
-        repository = referenced[0].repository_identifier
-        if repository and repository not in repositories:
-            repositories.append(repository)
+        event_ids = _merge_event_ids(event_ids, parent_event_ids)
+    occurred_at, git_branch, repositories = _commit_occurrence(universe, sha, meta)
     return RelevantCommit(
         commit_sha=sha,
         short_sha=_short(sha),
@@ -1216,6 +1239,51 @@ def _add_file_commit(
     _compute_commit_links(res, universe, sha)
 
 
+def _handle_file_commit_event(
+    res: _Resolution,
+    event: EvidenceEvent,
+    aliases: set[str],
+    linked_commits: set[str],
+) -> None:
+    hits = [
+        item
+        for item in _commit_changed_paths(event)
+        if item.path in aliases or item.previous_path in aliases
+    ]
+    if not (hits and event.commit_sha):
+        return
+    sha = event.commit_sha.lower()
+    linked_commits.add(sha)
+    for item in hits:
+        res.add_affected(
+            item.path,
+            "commit_changed_path_path_match",
+            commit_sha=sha,
+            event_id=event.event_id,
+            change_type=item.change_type,
+        )
+
+
+def _handle_file_activity_event(
+    res: _Resolution,
+    event: EvidenceEvent,
+    aliases: set[str],
+    linked_commits: set[str],
+) -> None:
+    matched_aliases = sorted(
+        {event.relative_path, event.previous_relative_path} & aliases
+    )
+    if not matched_aliases:
+        return
+    for alias in matched_aliases:
+        res.add_affected(alias, "file_activity_path_match", event_id=event.event_id)
+    _link_file_activity(res, event, aliases)
+    if event.commit_sha:
+        sha = event.commit_sha.lower()
+        linked_commits.add(sha)
+        res.session_commits.setdefault(str(event.session_id), set()).add(sha)
+
+
 def _handle_file_input(res: _Resolution, universe: _Universe, file_path: str) -> None:
     aliases = _path_aliases(universe, file_path)
     for alias in sorted(aliases):
@@ -1223,35 +1291,9 @@ def _handle_file_input(res: _Resolution, universe: _Universe, file_path: str) ->
     linked_commits: set[str] = set()
     for event in universe.events:
         if event.event_type == EvidenceEventType.COMMIT_CREATED.value:
-            hits = [
-                item
-                for item in _commit_changed_paths(event)
-                if item.path in aliases or item.previous_path in aliases
-            ]
-            if hits and event.commit_sha:
-                sha = event.commit_sha.lower()
-                linked_commits.add(sha)
-                for item in hits:
-                    res.add_affected(
-                        item.path,
-                        "commit_changed_path_path_match",
-                        commit_sha=sha,
-                        event_id=event.event_id,
-                        change_type=item.change_type,
-                    )
-            continue
-        matched_aliases = sorted(
-            {event.relative_path, event.previous_relative_path} & aliases
-        )
-        if not matched_aliases:
-            continue
-        for alias in matched_aliases:
-            res.add_affected(alias, "file_activity_path_match", event_id=event.event_id)
-        _link_file_activity(res, event, aliases)
-        if event.commit_sha:
-            sha = event.commit_sha.lower()
-            linked_commits.add(sha)
-            res.session_commits.setdefault(str(event.session_id), set()).add(sha)
+            _handle_file_commit_event(res, event, aliases, linked_commits)
+        else:
+            _handle_file_activity_event(res, event, aliases, linked_commits)
     for sha in sorted(linked_commits):
         _add_file_commit(res, universe, sha, aliases)
     if not linked_commits:
@@ -1428,6 +1470,27 @@ def _handle_bug_input(
         )
 
 
+def _report_regression_endpoint(
+    res: _Resolution,
+    raw: str | None,
+    resolved: str | None,
+    status: str,
+    label: str,
+) -> None:
+    if resolved is None:
+        res.gaps.append(
+            EvidenceGap(
+                code="commit_not_found_in_evidence",
+                message=(
+                    f"{label} {raw} was not found in recorded evidence for this account"
+                ),
+                related=[EvidenceRef(kind="git_commit", id=raw or "")],
+            )
+        )
+    elif status != "independently_recorded":
+        _add_status_gap(res, resolved, status, label.capitalize())
+
+
 def _handle_regression_input(
     res: _Resolution,
     universe: _Universe,
@@ -1439,23 +1502,12 @@ def _handle_regression_input(
     head_status = _commit_evidence_status(universe, head) if head else "unknown"
     res.echo.base_resolution_kind = base_status if base else None
     res.echo.head_resolution_kind = head_status if head else None
-    for raw, resolved, status, label in (
-        (payload.base_commit, base, base_status, "base_commit"),
-        (payload.head_commit, head, head_status, "head_commit"),
-    ):
-        if resolved is None:
-            res.gaps.append(
-                EvidenceGap(
-                    code="commit_not_found_in_evidence",
-                    message=(
-                        f"{label} {raw} was not found in recorded evidence for this "
-                        "account"
-                    ),
-                    related=[EvidenceRef(kind="git_commit", id=raw or "")],
-                )
-            )
-        elif status != "independently_recorded":
-            _add_status_gap(res, resolved, status, label.capitalize())
+    _report_regression_endpoint(
+        res, payload.base_commit, base, base_status, "base_commit"
+    )
+    _report_regression_endpoint(
+        res, payload.head_commit, head, head_status, "head_commit"
+    )
     if base is None or head is None:
         _regression_unavailable(res, universe, head, head_status)
         return

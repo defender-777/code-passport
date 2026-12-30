@@ -460,7 +460,15 @@ export interface InvestigationAffectedFile {
 export interface InvestigationCommit {
   commit_sha: string;
   short_sha: string;
-  relation: string;
+  relation:
+    | "requested"
+    | "ancestor"
+    | "regression_range"
+    | "changed_file"
+    | "file_activity_reference"
+    | "shared_file"
+    | "keyword_match"
+    | "base_commit";
   certainty: "confirmed" | "probable" | "unknown";
   evidence_status:
     | "independently_recorded"
@@ -583,6 +591,8 @@ export interface InvestigationResult {
     repository_identifiers: string[];
     affected_files: InvestigationAffectedFile[];
     relevant_commits: InvestigationCommit[];
+    regression_range_complete: boolean | null;
+    regression_incomplete_reasons: string[];
   };
   code_changes: InvestigationCodeChange[];
   code_change_limitations: string[];

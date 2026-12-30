@@ -429,6 +429,48 @@ def _parent_reference_info(
     return child_shas, event_ids
 
 
+@dataclass
+class _Reachability:
+    nodes: set[str] = field(default_factory=set)
+    truncated: bool = False
+    incomplete_nodes: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _RegressionRangeResult:
+    commits: list[str] | None
+    error: str | None = None
+    incomplete_reasons: list[str] = field(default_factory=list)
+
+
+def _reachable_nodes(universe: _Universe, start: str) -> _Reachability:
+    """Complete reachability over every recorded parent link.
+
+    Walks all parents of every visited commit (merge parents included). Nodes
+    whose own parent history is not recorded (parent references without a
+    commit_created record) or that hit the traversal depth limit are reported
+    as incomplete rather than silently treated as complete ancestry.
+    """
+    result = _Reachability()
+    queue: deque[tuple[str, int]] = deque([(start, 0)])
+    while queue:
+        sha, depth = queue.popleft()
+        if sha in result.nodes:
+            continue
+        result.nodes.add(sha)
+        if sha not in universe.recorded_commit_shas:
+            result.incomplete_nodes.add(sha)
+        parents = universe.parent_map.get(sha, [])
+        if parents and depth >= _MAX_ANCESTOR_DEPTH:
+            result.truncated = True
+            result.incomplete_nodes.add(sha)
+            continue
+        for parent in parents:
+            if parent not in result.nodes:
+                queue.append((parent, depth + 1))
+    return result
+
+
 def _ancestors(universe: _Universe, sha: str) -> dict[str, int]:
     visited: dict[str, int] = {}
     queue: deque[tuple[str, int]] = deque([(sha, 0)])
@@ -443,40 +485,68 @@ def _ancestors(universe: _Universe, sha: str) -> dict[str, int]:
     return visited
 
 
+def _incomplete_reasons(
+    head_reach: _Reachability,
+    base: str,
+    base_reach: _Reachability | None = None,
+) -> list[str]:
+    reasons: list[str] = []
+    if head_reach.truncated or (base_reach and base_reach.truncated):
+        reasons.append(
+            f"Ancestry traversal reached the depth limit of "
+            f"{_MAX_ANCESTOR_DEPTH} commits; the regression range may be incomplete."
+        )
+    incomplete = set(head_reach.incomplete_nodes)
+    if base_reach is not None:
+        incomplete |= base_reach.incomplete_nodes
+    if incomplete:
+        removed = sorted(incomplete)[:10]
+        suffix = "..." if len(incomplete) > 10 else ""
+        detail = ", ".join(removed)
+        reason = (
+            f"Recorded ancestry is incomplete: commit(s) {detail}{suffix} appear "
+            "only as parent references without recorded parent history."
+        )
+        if base in incomplete and len(incomplete) == 1:
+            reason = (
+                f"Recorded ancestry is incomplete: base_commit {_short(base)} has "
+                "no independent commit_created record, so its earlier history is "
+                "not recorded."
+            )
+        reasons.append(reason)
+    return reasons
+
+
 def _regression_range(
     universe: _Universe, base: str, head: str
-) -> tuple[list[str] | None, str | None]:
-    """Return commits reachable from head down to (excluding) base.
+) -> _RegressionRangeResult:
+    """Return all recorded commits reachable from head but not from base.
 
-    The path is taken from recorded parent_sha links only. When no recorded
-    ancestry path reaches base, the range cannot be established.
+    Uses complete reachability over recorded parent links (including every
+    parent of merge commits), never a single ancestry path. Missing ancestry
+    is reported through ``incomplete_reasons`` instead of being treated as a
+    complete range.
     """
     if base == head:
-        return [], None
-    came_from: dict[str, str] = {}
-    visited: set[str] = {head}
-    queue: deque[str] = deque([head])
-    while queue:
-        current = queue.popleft()
-        if current == base:
-            break
-        for parent in universe.parent_map.get(current, []):
-            if parent not in visited:
-                visited.add(parent)
-                came_from[parent] = current
-                queue.append(parent)
-    if base not in visited:
-        return None, (
-            "No recorded parent chain connects head_commit to base_commit; the "
-            "regression range could not be established from evidence."
+        return _RegressionRangeResult(commits=[])
+    head_reach = _reachable_nodes(universe, head)
+    if base not in head_reach.nodes:
+        reasons = _incomplete_reasons(head_reach, base)
+        return _RegressionRangeResult(
+            commits=None,
+            error=(
+                "No recorded ancestry connection makes base_commit an ancestor of "
+                "head_commit; the regression range could not be established from "
+                "evidence."
+            ),
+            incomplete_reasons=reasons,
         )
-    chain: list[str] = []
-    node = base
-    while node != head:
-        node = came_from[node]
-        chain.append(node)
-    chain.reverse()
-    return chain, None
+    base_reach = _reachable_nodes(universe, base)
+    commits = sorted(head_reach.nodes - base_reach.nodes)
+    return _RegressionRangeResult(
+        commits=commits,
+        incomplete_reasons=_incomplete_reasons(head_reach, base, base_reach),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -709,20 +779,24 @@ def _event_tokens(event: EvidenceEvent) -> set[str]:
     return tokens
 
 
-def _event_path_hit(event: EvidenceEvent, target_paths: set[str]) -> bool:
-    if (
-        event.relative_path in target_paths
-        or event.previous_relative_path in target_paths
-    ):
-        return True
+def _event_matched_paths(event: EvidenceEvent, target_paths: set[str]) -> set[str]:
+    matched: set[str] = set()
+    for path in (event.relative_path, event.previous_relative_path):
+        if path in target_paths:
+            matched.add(path)
     details = event.details or {}
     for item in details.get("changed_paths", []) or []:
-        if isinstance(item, dict) and (
-            item.get("path") in target_paths
-            or item.get("previous_path") in target_paths
-        ):
-            return True
-    return False
+        if not isinstance(item, dict):
+            continue
+        for key in ("path", "previous_path"):
+            value = item.get(key)
+            if value in target_paths:
+                matched.add(value)
+    return matched
+
+
+def _event_path_hit(event: EvidenceEvent, target_paths: set[str]) -> bool:
+    return bool(_event_matched_paths(event, target_paths))
 
 
 def _keyword_matching_events(
@@ -923,6 +997,8 @@ class _Resolution:
     gaps: list[EvidenceGap] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     ordered_relevant: list[RelevantCommit] = field(default_factory=list)
+    regression_range_complete: bool | None = None
+    regression_incomplete_reasons: list[str] = field(default_factory=list)
 
     def add_link(
         self,
@@ -1192,6 +1268,28 @@ def _link_file_activity(
     _ = aliases
 
 
+def _add_commit_file_unverified_gap(
+    res: _Resolution, sha: str, event_ids: list[str], paths: list[str]
+) -> None:
+    path_text = ", ".join(paths[:5]) if paths else "the investigated path"
+    related = [EvidenceRef(kind="git_commit", id=sha)]
+    related.extend(
+        EvidenceRef(kind="evidence_event", id=event_id) for event_id in event_ids[:5]
+    )
+    res.gaps.append(
+        EvidenceGap(
+            code="commit_file_relationship_unverified",
+            message=(
+                f"File activity references commit {_short(sha)} for {path_text}, but "
+                "the commit's recorded changed paths do not establish that file; "
+                "the commit reference is a probable correlation only and not a "
+                "confirmed changed-file attribution"
+            ),
+            related=related,
+        )
+    )
+
+
 def _add_file_commit(
     res: _Resolution,
     universe: _Universe,
@@ -1229,12 +1327,15 @@ def _add_file_commit(
         record = _commit_record(
             universe,
             sha,
-            relation="changed_file",
-            certainty="probable" if status != "independently_recorded" else "confirmed",
+            relation="file_activity_reference",
+            certainty="probable",
             basis="file_activity_commit_reference",
             extra_event_ids=referenced_by,
         )
-        _add_status_gap(res, sha, status)
+        if status == "independently_recorded":
+            _add_commit_file_unverified_gap(res, sha, referenced_by, sorted(aliases))
+        else:
+            _add_status_gap(res, sha, status)
     res.add_commit(record)
     _compute_commit_links(res, universe, sha)
 
@@ -1333,25 +1434,38 @@ def _link_bug_event_commit(
     *,
     strong: bool,
 ) -> None:
+    """Correlate a commit reference carried by a file/activity event.
+
+    A file activity event referencing a commit proves file activity and a
+    commit reference only. A confirmed changed-file commit requires recorded
+    commit_created changed-path evidence (handled by the changed-path path
+    before this function). Anything else stays a probable correlation.
+    """
     sha = (event.commit_sha or "").lower()
     if not sha:
         return
     res.session_commits.setdefault(str(event.session_id), set()).add(sha)
-    if sha not in universe.recorded_commit_shas or sha in res.relevant:
+    if sha in res.relevant:
         return
-    relation = "changed_file" if strong else "keyword_match"
-    certainty = "confirmed" if strong else "probable"
-    basis = (
-        "explicit_file_path_evidence_commit_reference"
-        if strong
-        else "keyword_matched_commit"
-    )
+    status = _commit_evidence_status(universe, sha)
+    if strong:
+        relation = "file_activity_reference"
+        basis = "file_activity_commit_reference"
+        if status == "independently_recorded":
+            _add_commit_file_unverified_gap(
+                res, sha, [event.event_id], [event.relative_path]
+            )
+        elif status in _STATUS_GAP_CODES:
+            _add_status_gap(res, sha, status)
+    else:
+        relation = "keyword_match"
+        basis = "keyword_matched_commit"
     res.add_commit(
         _commit_record(
             universe,
             sha,
             relation=relation,
-            certainty=certainty,
+            certainty="probable",
             basis=basis,
             extra_event_ids=[event.event_id],
         )
@@ -1373,6 +1487,13 @@ def _link_bug_events(
         basis, certainty, establishes = _bug_event_link_basis(
             event, strong_paths, path_hit
         )
+        if path_hit:
+            for matched_path in sorted(_event_matched_paths(event, all_paths)):
+                res.add_affected(
+                    matched_path,
+                    "path_activity_match",
+                    event_id=event.event_id,
+                )
         res.add_link(
             str(event.session_id),
             basis=basis,
@@ -1509,40 +1630,77 @@ def _handle_regression_input(
         res, payload.head_commit, head, head_status, "head_commit"
     )
     if base is None or head is None:
+        res.regression_range_complete = False
+        res.regression_incomplete_reasons = [
+            "base_commit or head_commit is not present in recorded evidence"
+        ]
         _regression_unavailable(res, universe, head, head_status)
         return
     if head_status != "independently_recorded":
+        reason = (
+            f"Head commit {_short(head)} has no independent commit_created record; "
+            "the regression range cannot be established from a parent-only reference"
+        )
+        res.regression_range_complete = False
+        res.regression_incomplete_reasons = [reason]
         res.gaps.append(
             EvidenceGap(
                 code="insufficient_ancestry_evidence",
-                message=(
-                    f"Head commit {_short(head)} has no independent commit_created "
-                    "record; the regression range cannot be established from a "
-                    "parent-only reference"
-                ),
+                message=reason,
                 related=[EvidenceRef(kind="git_commit", id=head)],
             )
         )
         res.add_commit(_requested_commit_record(universe, head, head_status))
         return
-    range_shas, range_error = _regression_range(universe, base, head)
-    if range_shas is None:
+    range_result = _regression_range(universe, base, head)
+    if range_result.commits is None:
+        message = range_result.error or (
+            "The regression range could not be established from evidence"
+        )
+        res.regression_range_complete = False
+        res.regression_incomplete_reasons = [
+            message,
+            *range_result.incomplete_reasons,
+        ]
         res.gaps.append(
             EvidenceGap(
                 code="insufficient_ancestry_evidence",
-                message=range_error
-                or "The regression range could not be established from evidence",
+                message=message,
                 related=[
                     EvidenceRef(kind="git_commit", id=base),
                     EvidenceRef(kind="git_commit", id=head),
                 ],
             )
         )
+        for reason in range_result.incomplete_reasons:
+            res.gaps.append(
+                EvidenceGap(
+                    code="incomplete_ancestry_evidence",
+                    message=reason,
+                    related=[
+                        EvidenceRef(kind="git_commit", id=base),
+                        EvidenceRef(kind="git_commit", id=head),
+                    ],
+                )
+            )
         res.add_commit(_requested_commit_record(universe, head, head_status))
         return
-    for sha in range_shas:
+    for sha in range_result.commits:
         _add_regression_commit(res, universe, sha)
-    if not range_shas:
+    res.regression_incomplete_reasons = list(range_result.incomplete_reasons)
+    res.regression_range_complete = not range_result.incomplete_reasons
+    if range_result.incomplete_reasons:
+        res.gaps.append(
+            EvidenceGap(
+                code="incomplete_ancestry_evidence",
+                message=" ".join(range_result.incomplete_reasons),
+                related=[
+                    EvidenceRef(kind="git_commit", id=base),
+                    EvidenceRef(kind="git_commit", id=head),
+                ],
+            )
+        )
+    if not range_result.commits:
         res.gaps.append(
             EvidenceGap(
                 code="empty_regression_range",
@@ -1678,8 +1836,9 @@ _RELATION_ORDER = {
     "changed_file": 1,
     "base_commit": 2,
     "ancestor": 3,
-    "shared_file": 4,
-    "keyword_match": 5,
+    "file_activity_reference": 4,
+    "shared_file": 5,
+    "keyword_match": 6,
 }
 
 
@@ -3711,6 +3870,8 @@ def run_investigation(
             res.matches.affected.values(), key=lambda item: item.path
         ),
         relevant_commits=relevant,
+        regression_range_complete=res.regression_range_complete,
+        regression_incomplete_reasons=res.regression_incomplete_reasons,
     )
     investigation_id = _investigation_id(payload)
     explicit_path = (

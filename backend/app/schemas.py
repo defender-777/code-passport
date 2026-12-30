@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from typing import Generic, Literal, TypeVar
 from uuid import UUID
@@ -284,6 +285,7 @@ class ProvenanceAnalyzeResult(BaseModel):
 
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 _COMMIT_SHA_PATTERN = r"^[a-f0-9]{40}([a-f0-9]{24})?$"
+_COMMIT_SHA_FULL_PATTERN = re.compile(r"^[a-f0-9]{40}([a-f0-9]{24})?$")
 _EVENT_ID_PATTERN = r"^[A-Za-z0-9_.:-]+$"
 _SOURCE_PATTERN = r"^[A-Za-z0-9_.:-]+$"
 _SESSION_PATH_EVENT_TYPES = {
@@ -396,6 +398,19 @@ class CommitDetails(BaseModel):
     changed_paths_truncated: bool = False
     stats: CommitStats
     is_merge: bool = False
+    parent_shas: list[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("parent_shas")
+    @classmethod
+    def validate_parent_shas(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for sha in value:
+            candidate = sha.strip().lower()
+            if not _COMMIT_SHA_FULL_PATTERN.fullmatch(candidate):
+                raise ValueError("parent_shas must contain 40 or 64 character SHAs")
+            if candidate not in normalized:
+                normalized.append(candidate)
+        return normalized
 
 
 class OperationDetails(BaseModel):
@@ -1059,6 +1074,7 @@ class RelevantCommit(BaseModel):
         "ancestor",
         "regression_range",
         "changed_file",
+        "file_activity_reference",
         "shared_file",
         "keyword_match",
         "base_commit",
@@ -1091,6 +1107,8 @@ class InvestigationOverview(BaseModel):
     repository_identifiers: list[str] = Field(default_factory=list)
     affected_files: list[AffectedFile] = Field(default_factory=list)
     relevant_commits: list[RelevantCommit] = Field(default_factory=list)
+    regression_range_complete: bool | None = None
+    regression_incomplete_reasons: list[str] = Field(default_factory=list)
 
 
 class CodeChangeRegion(BaseModel):

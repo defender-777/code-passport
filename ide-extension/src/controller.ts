@@ -2003,14 +2003,14 @@ export class PassportController implements vscode.Disposable {
    * Records an authorship_confirmed evidence event; only the confirmed lines
    * receive attribution, never the rest of the file.
    */
-  async confirmAuthorship(): Promise<void> {
-    const session = this.state.session;
-    if (!session) {
-      void vscode.window.showWarningMessage(
-        "Code Passport: Start a development session before confirming authorship.",
-      );
-      return;
-    }
+  /** Prompts for the path, attribution and line ranges to confirm. */
+  private async promptAuthorshipConfirmation(): Promise<{
+    path: string;
+    attribution: string;
+    agentName?: string;
+    modelId?: string;
+    ranges: NonNullable<ReturnType<typeof parseLineRanges>>;
+  } | null> {
     const pathPick = await vscode.window.showInputBox({
       title: "Code Passport: Confirm code authorship",
       prompt:
@@ -2018,9 +2018,8 @@ export class PassportController implements vscode.Disposable {
       ignoreFocusOut: true,
     });
     if (!pathPick?.trim()) {
-      return;
+      return null;
     }
-    const path = pathPick.trim().replaceAll("\\", "/");
     const attributionPick = await vscode.window.showQuickPick(
       [
         { label: "human", detail: "A developer wrote these lines" },
@@ -2032,7 +2031,7 @@ export class PassportController implements vscode.Disposable {
       },
     );
     if (!attributionPick) {
-      return;
+      return null;
     }
     let agentName: string | undefined;
     let modelId: string | undefined;
@@ -2041,10 +2040,13 @@ export class PassportController implements vscode.Disposable {
         this.agentRegistry.list().map((adapter) => ({
           label: adapter.declaration.agentName,
         })),
-        { placeHolder: "Which coding agent produced these lines?", ignoreFocusOut: true },
+        {
+          placeHolder: "Which coding agent produced these lines?",
+          ignoreFocusOut: true,
+        },
       );
       if (!agentPick) {
-        return;
+        return null;
       }
       agentName = agentPick.label;
       const modelPick = await vscode.window.showInputBox({
@@ -2066,8 +2068,31 @@ export class PassportController implements vscode.Disposable {
       void vscode.window.showWarningMessage(
         "Code Passport: Line ranges must look like 12-40 or 55.",
       );
+      return null;
+    }
+    return {
+      path: pathPick.trim().replaceAll("\\", "/"),
+      attribution: attributionPick.label,
+      agentName,
+      modelId,
+      ranges,
+    };
+  }
+
+  async confirmAuthorship(): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      void vscode.window.showWarningMessage(
+        "Code Passport: Start a development session before confirming authorship.",
+      );
       return;
     }
+    const confirmation = await this.promptAuthorshipConfirmation();
+    if (!confirmation) {
+      return;
+    }
+    const { path, attribution, agentName, modelId, ranges } = confirmation;
+    const attributionPick = { label: attribution };
     const repo =
       this.state.repo ??
       (await this.repoService.detectRepository(readConfig().excludedPaths));

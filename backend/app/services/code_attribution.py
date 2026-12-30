@@ -281,6 +281,16 @@ def _agent_claim(
     )
 
 
+def _path_scopes(details: dict[str, Any], paths: set[str]) -> Sequence[Any] | None:
+    scopes_by_path = details.get("line_scopes_by_path") or {}
+    if not isinstance(scopes_by_path, dict):
+        return None
+    for key in paths:
+        if isinstance(scopes_by_path.get(key), list):
+            return scopes_by_path[key]
+    return None
+
+
 def _agent_claim_from_event(
     event: dict[str, Any],
     details: dict[str, Any],
@@ -298,13 +308,7 @@ def _agent_claim_from_event(
         if classification == "USER_CONFIRMED_AGENT_ACTIVITY"
         else "observed"
     )
-    scopes_by_path = details.get("line_scopes_by_path") or {}
-    scopes: Sequence[Any] | None = None
-    if isinstance(scopes_by_path, dict):
-        for key in paths:
-            if isinstance(scopes_by_path.get(key), list):
-                scopes = scopes_by_path[key]
-                break
+    scopes = _path_scopes(details, paths)
     if scopes is not None:
         positions, rejected = _validate_line_scopes(scopes, line_hashes)
         for item in rejected:

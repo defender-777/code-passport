@@ -1975,6 +1975,7 @@ export class PassportController implements vscode.Disposable {
     if (!account) {
       return;
     }
+    let capacityReported = false;
     for (const change of changes) {
       const changeKind = attributionChangeKind(change.eventType);
       let content: string | null = null;
@@ -2010,7 +2011,13 @@ export class PassportController implements vscode.Disposable {
         previousRelativePath: change.previousRelativePath,
         changeKind,
       });
-      await this.attributionQueue.enqueue(payload, account);
+      const enqueueResult = await this.attributionQueue.enqueue(payload, account);
+      if (!enqueueResult.queued && !capacityReported) {
+        capacityReported = true;
+        const message = `Code Passport: Attribution queue is full for the active account (${enqueueResult.accountPending}/${enqueueResult.accountCapacity}). New attribution snapshots were not queued; pending evidence was preserved.`;
+        this.logger.warn(message);
+        void vscode.window.showWarningMessage(message);
+      }
     }
   }
 

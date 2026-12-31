@@ -54,10 +54,26 @@ export interface AttributionFlushResult {
   dropped: number;
 }
 
+export type AttributionEnqueueResult =
+  | {
+      queued: true;
+      updated: boolean;
+      accountPending: number;
+      accountCapacity: number;
+    }
+  | {
+      queued: false;
+      reason: "account_capacity_reached";
+      accountPending: number;
+      accountCapacity: number;
+    };
+
 export const MAX_ATTRIBUTION_ATTEMPTS = 5;
 export const BASE_RETRY_DELAY_MS = 2000;
 export const MAX_RETRY_DELAY_MS = 60_000;
-const MAX_QUEUE_ITEMS = 200;
+export const MAX_ATTRIBUTION_ITEMS_PER_ACCOUNT = 200;
+/** Backwards-compatible alias for the per-account queue bound. */
+export const MAX_QUEUE_ITEMS = MAX_ATTRIBUTION_ITEMS_PER_ACCOUNT;
 
 /** Bounded exponential backoff with jitter (50%–100% of the capped delay). */
 export function attributionBackoffMs(
@@ -136,6 +152,7 @@ export class AttributionQueue {
       storageKey?: string;
       now?: () => number;
       jitter?: () => number;
+      maxItemsPerAccount?: number;
     } = {},
   ) {
     this.storageKey =
@@ -186,17 +203,33 @@ export class AttributionQueue {
     ).length;
   }
 
+  private capacityForAccount(): number {
+    const configured = this.options.maxItemsPerAccount;
+    if (configured === undefined) {
+      return MAX_ATTRIBUTION_ITEMS_PER_ACCOUNT;
+    }
+    return Math.max(1, Math.floor(configured));
+  }
+
+  private pendingForAccount(accountKey: string): number {
+    return this.state.items.filter(
+      (item) => item.accountKey === accountKey,
+    ).length;
+  }
+
   /**
    * Queues a revision snapshot for one account. A pending entry for the same
    * snapshot *of the same account* is replaced (latest content wins) so
    * repeated saves do not pile up. An entry that belongs to another account is
-   * never located, modified or reassigned: the new work gets its own entry so
-   * one account's queued evidence cannot be transferred to another.
+   * never located, modified, reassigned or evicted: the queue capacity is
+   * enforced independently per account. When the account is already at its
+   * own capacity the new revision is rejected with an explicit
+   * `account_capacity_reached` result, leaving every pending entry intact.
    */
   async enqueue(
     payload: AttributionRevisionPayload,
     accountKey: string,
-  ): Promise<void> {
+  ): Promise<AttributionEnqueueResult> {
     if (!accountKey) {
       throw new Error("Attribution work must be scoped to an account");
     }
@@ -206,23 +239,42 @@ export class AttributionQueue {
         item.accountKey === accountKey &&
         attributionIdentity(item.payload, item.accountKey) === identity,
     );
+    const accountCapacity = this.capacityForAccount();
     if (existing) {
       existing.payload = payload;
       existing.attempts = 0;
       existing.nextAttemptAt = undefined;
       existing.lastError = undefined;
-    } else {
-      this.state.items.push({
-        payload,
-        accountKey,
-        attempts: 0,
-        createdAt: new Date(this.now()).toISOString(),
-      });
-      while (this.state.items.length > MAX_QUEUE_ITEMS) {
-        this.state.items.shift();
-      }
+      await this.persist();
+      return {
+        queued: true,
+        updated: true,
+        accountPending: this.pendingForAccount(accountKey),
+        accountCapacity,
+      };
     }
+    const accountPending = this.pendingForAccount(accountKey);
+    if (accountPending >= accountCapacity) {
+      return {
+        queued: false,
+        reason: "account_capacity_reached",
+        accountPending,
+        accountCapacity,
+      };
+    }
+    this.state.items.push({
+      payload,
+      accountKey,
+      attempts: 0,
+      createdAt: new Date(this.now()).toISOString(),
+    });
     await this.persist();
+    return {
+      queued: true,
+      updated: false,
+      accountPending: accountPending + 1,
+      accountCapacity,
+    };
   }
 
   /**

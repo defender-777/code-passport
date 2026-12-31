@@ -461,3 +461,206 @@ describe("AttributionQueue account-bound submissions", () => {
     expect(queue.pendingCount(ACCOUNT_A)).toBe(0);
   });
 });
+
+
+describe("AttributionQueue per-account capacity", () => {
+  const CAPACITY = 2;
+  const storageItems = (storage: MemoryStorage) =>
+    storage.get<{
+      items: Array<{
+        accountKey: string;
+        payload: { relative_path: string; line_hashes: string[] };
+        attempts: number;
+        lastError?: string;
+        nextAttemptAt?: string;
+      }>;
+    }>("codePassport.attributionQueue.v1", { items: [] }).items;
+
+  it("keeps account A entries when account B enqueues at capacity", async () => {
+    const storage = new MemoryStorage();
+    const queue = new AttributionQueue(
+      storage,
+      vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome()),
+      { maxItemsPerAccount: CAPACITY },
+    );
+    const a1 = await queue.enqueue(payload({ relative_path: "src/a1.ts" }), ACCOUNT_A);
+    const a2 = await queue.enqueue(payload({ relative_path: "src/a2.ts" }), ACCOUNT_A);
+    expect(a1).toMatchObject({ queued: true, accountPending: 1 });
+    expect(a2).toMatchObject({ queued: true, accountPending: 2 });
+
+    const b1 = await queue.enqueue(payload({ relative_path: "src/b1.ts" }), ACCOUNT_B);
+    expect(b1).toMatchObject({
+      queued: true,
+      accountPending: 1,
+      accountCapacity: CAPACITY,
+    });
+    expect(queue.pendingCount()).toBe(3);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_B)).toBe(1);
+    expect(storageItems(storage).map((item) => `${item.accountKey}:${item.payload.relative_path}`)).toEqual([
+      `${ACCOUNT_A}:src/a1.ts`,
+      `${ACCOUNT_A}:src/a2.ts`,
+      `${ACCOUNT_B}:src/b1.ts`,
+    ]);
+  });
+
+  it("rejects a new same-account entry at capacity without evicting pending evidence", async () => {
+    const storage = new MemoryStorage();
+    const submitter = vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(storage, submitter, {
+      maxItemsPerAccount: CAPACITY,
+    });
+    await queue.enqueue(payload({ relative_path: "src/a1.ts" }), ACCOUNT_A);
+    await queue.enqueue(payload({ relative_path: "src/a2.ts" }), ACCOUNT_A);
+
+    const rejected = await queue.enqueue(
+      payload({ relative_path: "src/a3.ts" }),
+      ACCOUNT_A,
+    );
+    expect(rejected).toEqual({
+      queued: false,
+      reason: "account_capacity_reached",
+      accountPending: 2,
+      accountCapacity: CAPACITY,
+    });
+    expect(queue.pendingCount()).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+    expect(storageItems(storage).map((item) => item.payload.relative_path)).toEqual([
+      "src/a1.ts",
+      "src/a2.ts",
+    ]);
+
+    queue.setAccount(ACCOUNT_A);
+    const flush = await queue.flush();
+    expect(flush.submitted).toBe(2);
+    expect(flush.remaining).toBe(0);
+    expect(submitter).toHaveBeenCalledTimes(2);
+  });
+
+  it("updates an existing same-account entry at capacity instead of rejecting", async () => {
+    const storage = new MemoryStorage();
+    const queue = new AttributionQueue(
+      storage,
+      vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome()),
+      { maxItemsPerAccount: CAPACITY },
+    );
+    await queue.enqueue(payload({ relative_path: "src/a1.ts" }), ACCOUNT_A);
+    await queue.enqueue(payload({ relative_path: "src/a2.ts" }), ACCOUNT_A);
+
+    const updated = await queue.enqueue(
+      payload({
+        relative_path: "src/a1.ts",
+        line_hashes: ["c".repeat(64)],
+      }),
+      ACCOUNT_A,
+    );
+    expect(updated).toMatchObject({ queued: true, updated: true, accountPending: 2 });
+    expect(queue.pendingCount()).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+    const items = storageItems(storage);
+    expect(items).toHaveLength(2);
+    expect(items.find((item) => item.payload.relative_path === "src/a1.ts")?.payload.line_hashes).toEqual([
+      "c".repeat(64),
+    ]);
+    expect(items.some((item) => item.payload.relative_path === "src/a2.ts")).toBe(true);
+  });
+
+  it("persists and restores both accounts' entries and retry metadata", async () => {
+    const storage = new MemoryStorage();
+    let now = Date.parse("2026-12-31T10:00:00Z");
+    const submitter = vi
+      .fn<AttributionSubmitter>()
+      .mockResolvedValueOnce({
+        ok: false,
+        retryable: true,
+        status: 503,
+        error: "temporary",
+      })
+      .mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(storage, submitter, {
+      maxItemsPerAccount: 3,
+      now: () => now,
+      jitter: () => 0,
+    });
+    await queue.enqueue(payload({ relative_path: "src/a1.ts" }), ACCOUNT_A);
+    queue.setAccount(ACCOUNT_A);
+    const retry = await queue.flush();
+    expect(retry.remaining).toBe(1);
+    await queue.enqueue(payload({ relative_path: "src/a2.ts" }), ACCOUNT_A);
+    await queue.enqueue(payload({ relative_path: "src/b1.ts" }), ACCOUNT_B);
+
+    const before = storageItems(storage);
+    expect(before.map((item) => `${item.accountKey}:${item.payload.relative_path}`).sort()).toEqual([
+      `${ACCOUNT_A}:src/a1.ts`,
+      `${ACCOUNT_A}:src/a2.ts`,
+      `${ACCOUNT_B}:src/b1.ts`,
+    ]);
+    const a1Before = before.find((item) => item.payload.relative_path === "src/a1.ts");
+    expect(a1Before?.attempts).toBe(1);
+    expect(a1Before?.lastError).toBe("temporary");
+    expect(a1Before?.nextAttemptAt).toBeDefined();
+
+    const restarted = new AttributionQueue(
+      storage,
+      vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome()),
+      { maxItemsPerAccount: 3, now: () => now, jitter: () => 0 },
+    );
+    expect(restarted.pendingCount()).toBe(3);
+    expect(restarted.pendingCount(ACCOUNT_A)).toBe(2);
+    expect(restarted.pendingCount(ACCOUNT_B)).toBe(1);
+    const after = storageItems(storage);
+    expect(after.find((item) => item.payload.relative_path === "src/a1.ts")).toEqual(a1Before);
+
+    // Retry metadata survives restart: A1 is still backing off, A2 is due.
+    const restartedSubmitter = vi
+      .fn<AttributionSubmitter>()
+      .mockResolvedValue(okOutcome());
+    const queueAfterRestart = new AttributionQueue(storage, restartedSubmitter, {
+      maxItemsPerAccount: 3,
+      now: () => now,
+      jitter: () => 0,
+    });
+    queueAfterRestart.setAccount(ACCOUNT_A);
+    const immediate = await queueAfterRestart.flush();
+    expect(immediate.submitted).toBe(1);
+    expect(restartedSubmitter).toHaveBeenCalledTimes(1);
+    expect(queueAfterRestart.pendingCount(ACCOUNT_A)).toBe(1);
+    now += 2000;
+    const later = await queueAfterRestart.flush();
+    expect(later.submitted).toBe(1);
+    expect(queueAfterRestart.pendingCount(ACCOUNT_A)).toBe(0);
+    expect(queueAfterRestart.pendingCount(ACCOUNT_B)).toBe(1);
+  });
+
+  it("keeps account A entries across account switching and flushes only the active account", async () => {
+    const storage = new MemoryStorage();
+    const submitter = vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(storage, submitter, {
+      maxItemsPerAccount: CAPACITY + 1,
+    });
+    await queue.enqueue(payload({ relative_path: "src/a1.ts" }), ACCOUNT_A);
+    await queue.enqueue(payload({ relative_path: "src/a2.ts" }), ACCOUNT_A);
+
+    queue.setAccount(ACCOUNT_B);
+    const b1 = await queue.enqueue(payload({ relative_path: "src/b1.ts" }), ACCOUNT_B);
+    expect(b1).toMatchObject({ queued: true, accountPending: 1 });
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+
+    const bobFlush = await queue.flush();
+    expect(bobFlush.submitted).toBe(1);
+    expect(bobFlush.skippedOtherAccount).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_B)).toBe(0);
+    expect(submitter).toHaveBeenCalledTimes(1);
+    expect(submitter).toHaveBeenCalledWith(
+      expect.objectContaining({ relative_path: "src/b1.ts" }),
+      ACCOUNT_B,
+    );
+
+    queue.setAccount(ACCOUNT_A);
+    const aliceFlush = await queue.flush();
+    expect(aliceFlush.submitted).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(0);
+    expect(submitter).toHaveBeenCalledTimes(3);
+  });
+});

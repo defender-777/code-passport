@@ -197,14 +197,20 @@ def test_combined_migration_upgrade_downgrade_reupgrade(tmp_path, monkeypatch):
         scorecard_id = _insert_scorecard_row(conn, ids)
         revision_id = _insert_attribution_rows(conn, ids)
         conn.commit()
-        assert conn.execute(
-            "SELECT COUNT(*) FROM verification_scorecards WHERE id = ?",
-            (scorecard_id,),
-        ).fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM code_file_revisions WHERE id = ?",
-            (revision_id,),
-        ).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM verification_scorecards WHERE id = ?",
+                (scorecard_id,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM code_file_revisions WHERE id = ?",
+                (revision_id,),
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         conn.close()
 
@@ -224,9 +230,9 @@ def test_combined_migration_upgrade_downgrade_reupgrade(tmp_path, monkeypatch):
             conn.execute("SELECT COUNT(*) FROM development_passports").fetchone()[0]
             == 1
         )
-        assert conn.execute(
-            "SELECT version_num FROM alembic_version"
-        ).fetchall() == [("0010_development_passports",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0010_development_passports",)
+        ]
     finally:
         conn.close()
 
@@ -242,9 +248,9 @@ def test_combined_migration_upgrade_downgrade_reupgrade(tmp_path, monkeypatch):
             "code_attributions",
             "code_attribution_events",
         } <= tables
-        assert conn.execute(
-            "SELECT version_num FROM alembic_version"
-        ).fetchall() == [("0013_merge_scorecard_attribution",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0013_merge_scorecard_attribution",)
+        ]
         # Existing unrelated data survived both migrations.
         assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM code_artifacts").fetchone()[0] == 1
@@ -256,13 +262,19 @@ def test_combined_migration_upgrade_downgrade_reupgrade(tmp_path, monkeypatch):
         scorecard_id = _insert_scorecard_row(conn, ids)
         revision_id = _insert_attribution_rows(conn, ids)
         conn.commit()
-        assert conn.execute(
-            "SELECT COUNT(*) FROM verification_scorecards WHERE id = ?",
-            (scorecard_id,),
-        ).fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM code_file_revisions WHERE id = ?",
-            (revision_id,),
-        ).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM verification_scorecards WHERE id = ?",
+                (scorecard_id,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM code_file_revisions WHERE id = ?",
+                (revision_id,),
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         conn.close()

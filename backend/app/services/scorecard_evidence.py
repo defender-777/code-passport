@@ -827,7 +827,9 @@ def _line_attribution_snapshot(
             # Without a link to this contribution's sessions the revision is
             # unrelated work in the same repository.
             continue
-        latest.setdefault((revision.repository_identifier, revision.relative_path), revision)
+        latest.setdefault(
+            (revision.repository_identifier, revision.relative_path), revision
+        )
     if not latest:
         return empty
 
@@ -913,7 +915,9 @@ def _line_attribution_snapshot(
 
     classification = _file_classification(contribution_lines)
     line_provenance = (
-        weakest_provenance(*attributed_provenances) if attributed_provenances else "unknown"
+        weakest_provenance(*attributed_provenances)
+        if attributed_provenances
+        else "unknown"
     )
     return {
         "present": bool(files),

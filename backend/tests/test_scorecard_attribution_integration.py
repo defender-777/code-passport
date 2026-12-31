@@ -110,9 +110,7 @@ def test_scorecard_consumes_user_confirmed_human_line_attribution(client):
     )
     assert provenance["score"] <= 2
     assert provenance["status"] != "satisfied"
-    assert "unverified_attribution" in {
-        item["code"] for item in result["warnings"]
-    }
+    assert "unverified_attribution" in {item["code"] for item in result["warnings"]}
 
 
 def test_line_attributed_agent_activity_is_never_ai_generated(client):

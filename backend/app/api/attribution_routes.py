@@ -251,6 +251,10 @@ def _lineage_by_rename(
 ) -> tuple[list[CodeFileRevision], str, list[str]]:
     if not payload.previous_relative_path:
         return [], "none", []
+    if not payload.git_branch:
+        # Without branch information no safe source revision exists: never
+        # select an arbitrary latest revision from another branch.
+        return [], "incomplete", ["rename_branch_unknown"]
     row = _latest_revision_on_branch(
         db,
         owner_id,
@@ -259,15 +263,11 @@ def _lineage_by_rename(
         payload.git_branch,
     )
     if row is None:
-        row = _latest_revision(
-            db,
-            owner_id,
-            payload.repository_identifier,
-            payload.previous_relative_path,
-        )
-    if row is not None:
-        return [row], "complete", []
-    return [], "incomplete", ["rename_source_snapshot_missing"]
+        # A rename only inherits from the same branch. Cross-branch lineage
+        # requires explicit validated parent-commit evidence and is handled
+        # before this helper.
+        return [], "incomplete", ["rename_source_snapshot_missing_on_branch"]
+    return [row], "complete", []
 
 
 def _resolve_lineage(

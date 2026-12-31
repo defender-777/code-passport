@@ -1529,3 +1529,223 @@ def test_invalid_human_confirmation_scopes_produce_no_human_attribution(client):
     assert "out_of_range" in reasons
     assert "line_hash_mismatch" in reasons
     assert "content_digest_mismatch" in reasons
+
+
+# --- Rename lineage must never cross branches implicitly -------------------
+
+
+def test_same_branch_rename_inherits_previous_attribution(client):
+    register(client, "renamesame@example.com", "renamesameuser")
+    headers = auth(client, "renamesame@example.com")
+    session = create_session(client, headers)
+    lines = ["shared_one = 1", "shared_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-rename-same",
+                "src/old_same.py",
+                scopes=line_scopes("src/old_same.py", lines),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/old_same.py",
+        lines,
+        commit_sha=COMMIT_1,
+        git_branch="main",
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+
+    renamed = capture(
+        client,
+        headers,
+        session["id"],
+        "src/new_same.py",
+        lines,
+        commit_sha=COMMIT_2,
+        git_branch="main",
+        previous_relative_path="src/old_same.py",
+        change_kind="renamed",
+    )
+    assert renamed.status_code == 201, renamed.text
+    data = renamed.json()["data"]
+    assert data["lineage_status"] == "complete"
+    assert data["lineage_notes"] == []
+    assert region_types(data) == ["ai_generated"]
+    for line_number in (1, 2):
+        region = region_for_line(data, line_number)
+        assert region["contribution_type"] == "ai_generated"
+        assert region["provenance"] == "user_confirmed"
+        assert region["source_attribution_id"] is not None
+    event_types = [event["event_type"] for event in data["history_events"]]
+    assert "preserved" in event_types
+    assert any(
+        (event["detail"] or {}).get("renamed_from") == "src/old_same.py"
+        for event in data["history_events"]
+    )
+
+
+def test_cross_branch_rename_does_not_inherit_attribution(client):
+    register(client, "renamecross@example.com", "renamecrossuser")
+    headers = auth(client, "renamecross@example.com")
+    session = create_session(client, headers)
+    main_lines = ["branch_one = 1", "branch_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-rename-cross",
+                "src/old_cross.py",
+                scopes=line_scopes("src/old_cross.py", main_lines),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/old_cross.py",
+        main_lines,
+        commit_sha=COMMIT_1,
+        git_branch="main",
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+
+    # Same content renamed on another branch with no explicit parent commit:
+    # no previous revision may be selected across branches.
+    feature_lines = [*main_lines, "feature_only = 3"]
+    renamed = capture(
+        client,
+        headers,
+        session["id"],
+        "src/new_cross.py",
+        feature_lines,
+        commit_sha=COMMIT_2,
+        git_branch="feature/cross",
+        previous_relative_path="src/old_cross.py",
+        change_kind="renamed",
+    )
+    assert renamed.status_code == 201, renamed.text
+    data = renamed.json()["data"]
+    assert data["lineage_status"] == "incomplete"
+    assert "rename_source_snapshot_missing_on_branch" in data["lineage_notes"]
+    for region in data["regions"]:
+        assert region["source_attribution_id"] is None
+    unmatched = region_for_line(data, 3)
+    assert unmatched["contribution_type"] == "unknown"
+    assert unmatched["source_attribution_id"] is None
+
+
+def test_rename_without_branch_information_does_not_pick_arbitrary_revision(client):
+    register(client, "renamebranch@example.com", "renamebranchuser")
+    headers = auth(client, "renamebranch@example.com")
+    session = create_session(client, headers)
+    lines = ["no_branch_line = 1"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-rename-nobranch",
+                "src/old_nobranch.py",
+                scopes=line_scopes("src/old_nobranch.py", lines),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/old_nobranch.py",
+        lines,
+        commit_sha=COMMIT_1,
+        git_branch="main",
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+
+    renamed = capture(
+        client,
+        headers,
+        session["id"],
+        "src/new_nobranch.py",
+        [*lines, "extra_line = 2"],
+        commit_sha=COMMIT_2,
+        previous_relative_path="src/old_nobranch.py",
+        change_kind="renamed",
+    )
+    assert renamed.status_code == 201, renamed.text
+    data = renamed.json()["data"]
+    assert data["lineage_status"] == "incomplete"
+    assert "rename_branch_unknown" in data["lineage_notes"]
+    for region in data["regions"]:
+        assert region["source_attribution_id"] is None
+    assert region_for_line(data, 2)["contribution_type"] == "unknown"
+
+
+def test_explicit_parent_commit_cross_branch_rename_keeps_lineage(client):
+    register(client, "renameparent@example.com", "renameparentuser")
+    headers = auth(client, "renameparent@example.com")
+    session = create_session(client, headers)
+    lines = ["explicit_one = 1", "explicit_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-rename-parent",
+                "src/old_parent.py",
+                scopes=line_scopes("src/old_parent.py", lines),
+            )
+        ],
+    )
+    first = capture(
+        client,
+        headers,
+        session["id"],
+        "src/old_parent.py",
+        lines,
+        commit_sha=COMMIT_1,
+        git_branch="main",
+        change_kind="created",
+    )
+    assert first.status_code == 201, first.text
+
+    renamed = capture(
+        client,
+        headers,
+        session["id"],
+        "src/new_parent.py",
+        lines,
+        commit_sha=COMMIT_2,
+        parent_commit_sha=COMMIT_1,
+        git_branch="feature/parent",
+        previous_relative_path="src/old_parent.py",
+        change_kind="renamed",
+    )
+    assert renamed.status_code == 201, renamed.text
+    data = renamed.json()["data"]
+    assert data["lineage_status"] == "complete"
+    assert data["lineage_notes"] == []
+    assert region_types(data) == ["ai_generated"]
+    for line_number in (1, 2):
+        region = region_for_line(data, line_number)
+        assert region["contribution_type"] == "ai_generated"
+        assert region["source_attribution_id"] is not None
+    assert "preserved" in [event["event_type"] for event in data["history_events"]]

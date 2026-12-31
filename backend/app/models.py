@@ -611,3 +611,51 @@ class CodeAttributionEvent(Base):
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class VerificationScorecard(Base):
+    """Append-only verification scorecard bound to one evidence snapshot.
+
+    Each row records the exact evidence snapshot it was computed from, so a
+    stored score is never presented as current when the underlying evidence
+    changes: the API compares the stored ``snapshot_digest`` with a freshly
+    built snapshot. Historical rows are preserved and never mutated, and no
+    previously signed artifact or attestation is touched.
+    """
+
+    __tablename__ = "verification_scorecards"
+    __table_args__ = (
+        CheckConstraint(
+            "(artifact_id IS NOT NULL AND development_passport_id IS NULL) "
+            "OR (artifact_id IS NULL AND development_passport_id IS NOT NULL)",
+            name="ck_verification_scorecards_subject",
+        ),
+        UniqueConstraint(
+            "subject_key",
+            "snapshot_digest",
+            "scoring_definition_version",
+            name="uq_verification_scorecards_snapshot",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    subject_key: Mapped[str] = mapped_column(String(80), index=True)
+    artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("code_artifacts.id"), nullable=True, index=True
+    )
+    development_passport_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("development_passports.id"), nullable=True, index=True
+    )
+    requested_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), index=True
+    )
+    snapshot_digest: Mapped[str] = mapped_column(String(64), index=True)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict] = mapped_column(JSON)
+    overall_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    classification: Mapped[str] = mapped_column(String(32))
+    evidence_completeness: Mapped[float] = mapped_column(Float, default=0.0)
+    scoring_definition_version: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

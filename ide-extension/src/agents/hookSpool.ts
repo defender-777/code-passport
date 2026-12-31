@@ -120,6 +120,40 @@ function hookGroupHasCommand(group: unknown, command: string): boolean {
   );
 }
 
+function hookGroupCommand(group: Record<string, unknown>): string {
+  const hooks = group.hooks;
+  if (!Array.isArray(hooks) || hooks.length === 0) {
+    return "";
+  }
+  const first = hooks[0] as { command?: unknown } | null;
+  return typeof first?.command === "string" ? first.command : "";
+}
+
+function mergeEventGroups(
+  current: unknown[],
+  groups: Array<Record<string, unknown>>,
+): unknown[] {
+  const merged = [...current];
+  for (const group of groups) {
+    const command = hookGroupCommand(group);
+    if (!merged.some((item) => hookGroupHasCommand(item, command))) {
+      merged.push(group);
+    }
+  }
+  return merged;
+}
+
+function hooksRecord(config: Record<string, unknown>): Record<string, unknown> {
+  if (
+    config.hooks &&
+    typeof config.hooks === "object" &&
+    !Array.isArray(config.hooks)
+  ) {
+    return config.hooks as Record<string, unknown>;
+  }
+  return {};
+}
+
 /**
  * Merge hook entries into an existing JSON config without removing unrelated
  * keys or hooks. Existing matching command entries are kept idempotently.
@@ -129,27 +163,12 @@ export async function mergeHookConfig(
   additions: Record<string, Array<Record<string, unknown>>>,
 ): Promise<void> {
   const config = await readJsonConfig(configPath);
-  const existingHooks =
-    config.hooks && typeof config.hooks === "object" && !Array.isArray(config.hooks)
-      ? (config.hooks as Record<string, unknown>)
-      : {};
+  const hooks = hooksRecord(config);
   for (const [eventName, groups] of Object.entries(additions)) {
-    const current = Array.isArray(existingHooks[eventName])
-      ? [...(existingHooks[eventName] as unknown[])]
-      : [];
-    for (const group of groups) {
-      const hooks = Array.isArray(group.hooks) ? (group.hooks as Array<Record<string, unknown>>) : [];
-      const command =
-        hooks.length > 0 && typeof hooks[0].command === "string"
-          ? hooks[0].command
-          : "";
-      if (!current.some((item) => hookGroupHasCommand(item, command))) {
-        current.push(group);
-      }
-    }
-    existingHooks[eventName] = current;
+    const current = Array.isArray(hooks[eventName]) ? (hooks[eventName] as unknown[]) : [];
+    hooks[eventName] = mergeEventGroups(current, groups);
   }
-  config.hooks = existingHooks;
+  config.hooks = hooks;
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 }

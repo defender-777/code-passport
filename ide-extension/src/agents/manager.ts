@@ -89,6 +89,23 @@ export class AgentIntegrationManager {
     this.readStoredState();
   }
 
+  private parseStoredStats(value: unknown): StoredAgentStats {
+    if (!value || typeof value !== "object") {
+      return { captured: 0, sessions: [] };
+    }
+    const source = value as Partial<StoredAgentStats>;
+    const sessions = Array.isArray(source.sessions)
+      ? source.sessions
+          .filter((item): item is string => typeof item === "string")
+          .slice(0, 5)
+      : [];
+    return {
+      captured: typeof source.captured === "number" && Number.isFinite(source.captured) ? source.captured : 0,
+      lastCapturedAt: source.lastCapturedAt,
+      sessions,
+    };
+  }
+
   private readStoredState(): void {
     try {
       const stored = this.options.storage.get<StoredAgentState | undefined>(
@@ -107,15 +124,7 @@ export class AgentIntegrationManager {
       }
       if (stored.stats && typeof stored.stats === "object") {
         for (const [name, value] of Object.entries(stored.stats)) {
-          if (value && typeof value === "object") {
-            this.stats.set(name, {
-              captured: Number.isFinite(value.captured) ? value.captured : 0,
-              lastCapturedAt: value.lastCapturedAt,
-              sessions: Array.isArray(value.sessions)
-                ? value.sessions.filter((item): item is string => typeof item === "string").slice(0, 5)
-                : [],
-            });
-          }
+          this.stats.set(name, this.parseStoredStats(value));
         }
       }
     } catch {
@@ -298,11 +307,83 @@ export class AgentIntegrationManager {
     return true;
   }
 
-  async pollAll(): Promise<number> {
-    if (this.polling) {
-      return 0;
+  private eventKey(name: string, input: AgentActivityInput): string {
+    const identity =
+      input.sourceEventId ??
+      `${input.eventKind}|${input.affectedPaths.join("|")}|${input.startedAt ?? ""}|${input.agentSessionId ?? ""}`;
+    return `${name}|${identity}`;
+  }
+
+  private recordCapturedStat(name: string, input: AgentActivityInput): void {
+    const stats = this.stats.get(name) ?? { captured: 0, sessions: [] };
+    stats.captured += 1;
+    stats.lastCapturedAt = input.completedAt ?? new Date().toISOString();
+    if (input.agentSessionId) {
+      const sessions = (stats.sessions ?? []).filter(
+        (item) => item !== input.agentSessionId,
+      );
+      sessions.unshift(input.agentSessionId);
+      stats.sessions = sessions.slice(0, 5);
     }
-    if (!this.options.canCapture()) {
+    this.stats.set(name, stats);
+  }
+
+  private async pollAdapter(
+    name: string,
+    adapter: AgentAdapter,
+    windowStart: number | null,
+  ): Promise<{ captured: number; statsChanged: boolean }> {
+    const inputs = await adapter.poll?.();
+    if (!inputs?.length) {
+      return { captured: 0, statsChanged: false };
+    }
+    this.pending.set(name, (this.pending.get(name) ?? 0) + inputs.length);
+    let captured = 0;
+    let adapterHadError = false;
+    for (const input of inputs) {
+      try {
+        if (!this.remember(this.eventKey(name, input))) {
+          continue;
+        }
+        if (await this.captureOne(name, adapter, input, windowStart)) {
+          captured += 1;
+        }
+      } catch (error) {
+        adapterHadError = true;
+        this.errors.set(name, errorMessage(error));
+      } finally {
+        this.pending.set(name, Math.max(0, (this.pending.get(name) ?? 1) - 1));
+      }
+    }
+    if (!adapterHadError) {
+      this.errors.delete(name);
+    }
+    return { captured, statsChanged: captured > 0 };
+  }
+
+  private async captureOne(
+    name: string,
+    adapter: AgentAdapter,
+    input: AgentActivityInput,
+    windowStart: number | null,
+  ): Promise<boolean> {
+    const occurredAt = Date.parse(input.completedAt ?? input.startedAt ?? "");
+    if (
+      windowStart !== null &&
+      Number.isFinite(occurredAt) &&
+      occurredAt < windowStart
+    ) {
+      // Hook activity recorded before the active session began cannot belong
+      // to this session and is not claimed for it.
+      return false;
+    }
+    await this.options.record(input, adapter);
+    this.recordCapturedStat(name, input);
+    return true;
+  }
+
+  async pollAll(): Promise<number> {
+    if (this.polling || !this.options.canCapture()) {
       return 0;
     }
     await this.ensureWorkspace();
@@ -316,66 +397,12 @@ export class AgentIntegrationManager {
         if (this.disabled.has(name) || typeof adapter.poll !== "function") {
           continue;
         }
-        let inputs: AgentActivityInput[] = [];
         try {
-          inputs = await adapter.poll();
+          const result = await this.pollAdapter(name, adapter, windowStart);
+          captured += result.captured;
+          statsChanged = statsChanged || result.statsChanged;
         } catch (error) {
           this.errors.set(name, errorMessage(error));
-          continue;
-        }
-        if (!inputs.length) {
-          continue;
-        }
-        this.pending.set(name, (this.pending.get(name) ?? 0) + inputs.length);
-        let adapterHadError = false;
-        for (const input of inputs) {
-          const key = `${name}|${
-            input.sourceEventId ??
-            `${input.eventKind}|${input.affectedPaths.join("|")}|${input.startedAt ?? ""}|${input.agentSessionId ?? ""}`
-          }`;
-          try {
-            if (!this.remember(key)) {
-              continue;
-            }
-            const occurredAt = Date.parse(
-              input.completedAt ?? input.startedAt ?? "",
-            );
-            if (
-              windowStart !== null &&
-              Number.isFinite(occurredAt) &&
-              occurredAt < windowStart
-            ) {
-              // Hook activity recorded before the active session began cannot
-              // belong to this session and is not claimed for it.
-              continue;
-            }
-            await this.options.record(input, adapter);
-            const stats = this.stats.get(name) ?? { captured: 0, sessions: [] };
-            stats.captured += 1;
-            stats.lastCapturedAt =
-              input.completedAt ?? new Date().toISOString();
-            if (input.agentSessionId) {
-              const sessions = (stats.sessions ?? []).filter(
-                (item) => item !== input.agentSessionId,
-              );
-              sessions.unshift(input.agentSessionId);
-              stats.sessions = sessions.slice(0, 5);
-            }
-            this.stats.set(name, stats);
-            captured += 1;
-            statsChanged = true;
-          } catch (error) {
-            adapterHadError = true;
-            this.errors.set(name, errorMessage(error));
-          } finally {
-            this.pending.set(
-              name,
-              Math.max(0, (this.pending.get(name) ?? 1) - 1),
-            );
-          }
-        }
-        if (!adapterHadError) {
-          this.errors.delete(name);
         }
       }
       if (statsChanged) {

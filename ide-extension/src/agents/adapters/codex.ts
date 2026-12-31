@@ -26,7 +26,7 @@ const SPOOL_FILE = "codex.jsonl";
 export const CODEX_HOOK_COMMAND =
   'node "$(git rev-parse --show-toplevel)/.code-passport/hooks/codex-hook.cjs"';
 
-export const CODEX_HOOK_SCRIPT = `#!/usr/bin/env node
+export const CODEX_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -34,9 +34,9 @@ const path = require("path");
 const root = process.env.CODEX_PROJECT_DIR || path.resolve(__dirname, "..", "..");
 
 function relativePath(raw) {
-  if (typeof raw !== "string" || !raw || raw.includes("\\u0000")) return null;
+  if (typeof raw !== "string" || !raw || raw.includes("\u0000")) return null;
   const absolute = path.resolve(root, raw);
-  const rel = path.relative(root, absolute).replace(/\\\\/g, "/");
+  const rel = path.relative(root, absolute).replace(/\\/g, "/");
   if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   return rel;
 }
@@ -53,9 +53,9 @@ function extractPaths(toolInput) {
   const patch = typeof toolInput.command === "string" ? toolInput.command :
     (typeof toolInput.patch === "string" ? toolInput.patch : null);
   if (patch) {
-    for (const line of patch.split(/\\r?\\n/)) {
-      const match = line.match(/^\\*\\*\\* (?:Add|Update|Delete) File: (.+)$/);
-      const move = line.match(/^\\*\\*\\* Move to: (.+)$/);
+    for (const line of patch.split(/\r?\n/)) {
+      const match = line.match(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/);
+      const move = line.match(/^\*\*\* Move to: (.+)$/);
       if (match || move) {
         const rel = relativePath((match || move)[1].trim());
         if (rel) paths.push(rel);
@@ -88,7 +88,7 @@ process.stdin.on("end", () => {
     };
     const dir = path.join(root, ".code-passport", "agent-events");
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(path.join(dir, "codex.jsonl"), JSON.stringify(record) + "\\n");
+    fs.appendFileSync(path.join(dir, "codex.jsonl"), JSON.stringify(record) + "\n");
   } catch (error) {
     // Hooks must never block or fail the coding agent.
   }
@@ -100,22 +100,23 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 
+const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/;
+const PATCH_MOVE_RE = /^\*\*\* Move to: (.+)$/;
+
 function extractPatchPaths(text: string): string[] {
   const paths: string[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const match = line.match(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/);
-    const move = line.match(/^\*\*\* Move to: (.+)$/);
-    if (match || move) {
-      paths.push((match || move)![1].trim());
+    const fileMatch = PATCH_FILE_RE.exec(line);
+    const moveMatch = PATCH_MOVE_RE.exec(line);
+    const target = fileMatch?.[1] ?? moveMatch?.[1];
+    if (target) {
+      paths.push(target.trim());
     }
   }
   return paths;
 }
 
-function extractPaths(
-  record: Record<string, unknown>,
-  workspaceRoot: string,
-): string[] {
+function collectCodexRawPaths(record: Record<string, unknown>): string[] {
   const rawPaths: string[] = [];
   if (Array.isArray(record.affected_paths)) {
     for (const item of record.affected_paths) {
@@ -128,25 +129,33 @@ function extractPaths(
     rawPaths.push(record.file_path);
   }
   const toolInput = record.tool_input;
-  if (toolInput && typeof toolInput === "object") {
-    const input = toolInput as Record<string, unknown>;
-    for (const key of ["file_path", "notebook_path"]) {
-      if (typeof input[key] === "string") {
-        rawPaths.push(input[key] as string);
-      }
-    }
-    const patch =
-      typeof input.command === "string"
-        ? input.command
-        : typeof input.patch === "string"
-          ? input.patch
-          : null;
-    if (patch) {
-      rawPaths.push(...extractPatchPaths(patch));
+  if (!toolInput || typeof toolInput !== "object") {
+    return rawPaths;
+  }
+  const input = toolInput as Record<string, unknown>;
+  for (const key of ["file_path", "notebook_path"]) {
+    if (typeof input[key] === "string") {
+      rawPaths.push(input[key] as string);
     }
   }
+  let patch: string | null = null;
+  if (typeof input.command === "string") {
+    patch = input.command;
+  } else if (typeof input.patch === "string") {
+    patch = input.patch;
+  }
+  if (patch) {
+    rawPaths.push(...extractPatchPaths(patch));
+  }
+  return rawPaths;
+}
+
+function extractPaths(
+  record: Record<string, unknown>,
+  workspaceRoot: string,
+): string[] {
   const result: string[] = [];
-  for (const raw of rawPaths) {
+  for (const raw of collectCodexRawPaths(record)) {
     const relative = toWorkspaceRelativePath(workspaceRoot, raw);
     if (relative && !result.includes(relative)) {
       result.push(relative);

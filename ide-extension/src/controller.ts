@@ -303,7 +303,7 @@ export class PassportController implements vscode.Disposable {
       canCapture: () => Boolean(this.state?.session),
       getCaptureWindowStart: () => {
         const startedAt = this.state?.session?.startedAt;
-        const parsed = startedAt ? Date.parse(startedAt) : NaN;
+        const parsed = startedAt ? Date.parse(startedAt) : Number.NaN;
         return Number.isFinite(parsed) ? parsed : null;
       },
       record: (input, adapter) => this.recordAutomaticAgentActivity(input, adapter),

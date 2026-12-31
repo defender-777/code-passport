@@ -26,7 +26,7 @@ const SPOOL_FILE = "claude-code.jsonl";
 export const CLAUDE_CODE_HOOK_COMMAND =
   'node "$CLAUDE_PROJECT_DIR/.code-passport/hooks/claude-code-hook.cjs"';
 
-export const CLAUDE_CODE_HOOK_SCRIPT = `#!/usr/bin/env node
+export const CLAUDE_CODE_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -39,9 +39,9 @@ function sha256(text) {
 }
 
 function relativePath(raw) {
-  if (typeof raw !== "string" || !raw || raw.includes("\\u0000")) return null;
+  if (typeof raw !== "string" || !raw || raw.includes("\u0000")) return null;
   const absolute = path.resolve(root, raw);
-  const rel = path.relative(root, absolute).replace(/\\\\/g, "/");
+  const rel = path.relative(root, absolute).replace(/\\/g, "/");
   if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   return rel;
 }
@@ -50,8 +50,8 @@ function lineScopeFor(filePath, text) {
   if (typeof text !== "string" || !text) return null;
   try {
     const content = fs.readFileSync(path.resolve(root, filePath), "utf8");
-    const fileLines = content.split("\\n");
-    const targetLines = text.split("\\n");
+    const fileLines = content.split("\n");
+    const targetLines = text.split("\n");
     if (!targetLines.length) return null;
     let match = -1;
     for (let i = 0; i + targetLines.length <= fileLines.length; i++) {
@@ -74,7 +74,7 @@ function lineScopeFor(filePath, text) {
 function writeRecord(record) {
   const dir = path.join(root, ".code-passport", "agent-events");
   fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(path.join(dir, "claude-code.jsonl"), JSON.stringify(record) + "\\n");
+  fs.appendFileSync(path.join(dir, "claude-code.jsonl"), JSON.stringify(record) + "\n");
 }
 
 let raw = "";
@@ -105,7 +105,7 @@ process.stdin.on("end", () => {
     if (rel && ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(toolName)) {
       let scopes = [];
       if (toolName === "Write" && typeof toolInput.content === "string") {
-        const lines = toolInput.content.split("\\n");
+        const lines = toolInput.content.split("\n");
         if (lines.length) {
           scopes.push({ start_line: 1, end_line: lines.length, line_hashes: lines.map(sha256) });
         }
@@ -141,10 +141,7 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 
-function extractPaths(
-  record: Record<string, unknown>,
-  workspaceRoot: string,
-): string[] {
+function collectRawPaths(record: Record<string, unknown>): string[] {
   const rawPaths: string[] = [];
   if (Array.isArray(record.affected_paths)) {
     for (const item of record.affected_paths) {
@@ -152,6 +149,9 @@ function extractPaths(
         rawPaths.push(item);
       }
     }
+  }
+  if (typeof record.file_path === "string") {
+    rawPaths.push(record.file_path);
   }
   const toolInput = record.tool_input;
   if (toolInput && typeof toolInput === "object") {
@@ -162,9 +162,10 @@ function extractPaths(
       }
     }
   }
-  if (typeof record.file_path === "string") {
-    rawPaths.push(record.file_path);
-  }
+  return rawPaths;
+}
+
+function normalizePaths(rawPaths: readonly string[], workspaceRoot: string): string[] {
   const result: string[] = [];
   for (const raw of rawPaths) {
     const relative = toWorkspaceRelativePath(workspaceRoot, raw);
@@ -175,6 +176,46 @@ function extractPaths(
   return result.sort((a, b) => a.localeCompare(b));
 }
 
+function extractPaths(
+  record: Record<string, unknown>,
+  workspaceRoot: string,
+): string[] {
+  return normalizePaths(collectRawPaths(record), workspaceRoot);
+}
+
+type LineScopeShape = {
+  start_line: number;
+  end_line: number;
+  line_hashes: string[];
+};
+
+function parseScopeEntries(scopes: unknown): LineScopeShape[] {
+  if (!Array.isArray(scopes)) {
+    return [];
+  }
+  const parsed: LineScopeShape[] = [];
+  for (const scope of scopes) {
+    if (!scope || typeof scope !== "object") {
+      continue;
+    }
+    const item = scope as Record<string, unknown>;
+    if (
+      typeof item.start_line === "number" &&
+      typeof item.end_line === "number" &&
+      Array.isArray(item.line_hashes)
+    ) {
+      parsed.push({
+        start_line: item.start_line,
+        end_line: item.end_line,
+        line_hashes: item.line_hashes.filter(
+          (hash): hash is string => typeof hash === "string",
+        ),
+      });
+    }
+  }
+  return parsed;
+}
+
 function normalizeLineScopes(
   record: Record<string, unknown>,
   affectedPaths: readonly string[],
@@ -183,39 +224,13 @@ function normalizeLineScopes(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return undefined;
   }
-  const output: Record<
-    string,
-    Array<{ start_line: number; end_line: number; line_hashes: string[] }>
-  > = {};
+  const output: Record<string, LineScopeShape[]> = {};
   for (const [rawPath, scopes] of Object.entries(raw as Record<string, unknown>)) {
     const relative = rawPath.replaceAll("\\", "/");
-    if (!affectedPaths.includes(relative) || !Array.isArray(scopes)) {
+    if (!affectedPaths.includes(relative)) {
       continue;
     }
-    const parsed: Array<{
-      start_line: number;
-      end_line: number;
-      line_hashes: string[];
-    }> = [];
-    for (const scope of scopes) {
-      if (!scope || typeof scope !== "object") {
-        continue;
-      }
-      const item = scope as Record<string, unknown>;
-      if (
-        typeof item.start_line === "number" &&
-        typeof item.end_line === "number" &&
-        Array.isArray(item.line_hashes)
-      ) {
-        parsed.push({
-          start_line: item.start_line,
-          end_line: item.end_line,
-          line_hashes: item.line_hashes.filter(
-            (hash): hash is string => typeof hash === "string",
-          ),
-        });
-      }
-    }
+    const parsed = parseScopeEntries(scopes);
     if (parsed.length) {
       output[relative] = parsed;
     }

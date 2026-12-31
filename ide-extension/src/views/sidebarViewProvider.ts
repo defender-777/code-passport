@@ -61,6 +61,19 @@ function operationLabel(item: {
   return "outcome unknown";
 }
 
+function integrationHealthClass(status: string): string {
+  if (status === "ready") {
+    return "ok";
+  }
+  if (status === "needs_setup") {
+    return "pending";
+  }
+  if (status === "error") {
+    return "error";
+  }
+  return "neutral";
+}
+
 export function renderSidebarHtml(state: PassportState, nonce: string): string {
   const { connection, repo, session, evidence, timeline, gitEvidence, operations } = state;
   const connectionLabel =
@@ -331,17 +344,11 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
   const agentIntegrationsBlock = integrationItems.length
     ? `<ul class="activity">${integrationItems
         .map((item) => {
-          const healthClass =
-            item.health.status === "ready"
-              ? "ok"
-              : item.health.status === "needs_setup"
-                ? "pending"
-                : item.health.status === "error"
-                  ? "error"
-                  : "neutral";
+          const healthClass = integrationHealthClass(item.health.status);
+          const statusLabel = item.health.status.replaceAll("_", " ");
           return `<li>
             <div class="row"><span class="event">${escapeHtml(item.displayName)}</span>
-            <span class="badge ${healthClass}">${escapeHtml(item.health.status.replace(/_/g, " "))}</span></div>
+            <span class="badge ${healthClass}">${escapeHtml(statusLabel)}</span></div>
             <div class="meta">${escapeHtml(item.mode)} · detected: ${item.detected ? "yes" : "no"} · captured ${item.capturedEvents} · pending ${item.pendingEvents}</div>
             ${item.health.detail ? `<div class="meta">${escapeHtml(item.health.detail)}</div>` : ""}
             ${item.lastCapturedAt ? `<div class="meta">last capture ${escapeHtml(formatTime(item.lastCapturedAt))}</div>` : ""}

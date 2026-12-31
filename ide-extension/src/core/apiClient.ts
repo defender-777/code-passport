@@ -13,7 +13,37 @@ import {
   SessionTimeline,
   UserInfo,
 } from "./types";
+import type { AttributionRevisionPayload } from "./attribution";
 import { normalizeBackendBaseUrl } from "./url";
+
+export interface AttributionRevisionRecord {
+  revision_id: string;
+  repository_identifier: string;
+  relative_path: string;
+  revision_label: string;
+  commit_sha: string | null;
+  parent_commit_sha: string | null;
+  line_count: number;
+  summary: {
+    classification: string;
+    provenance: string;
+    coverage: { total_lines: number; attributed_lines: number; unknown_lines: number };
+    contribution_lines: Record<string, number>;
+  };
+  regions: Array<{
+    id: string;
+    start_line: number;
+    end_line: number;
+    contribution_type: string;
+    contributor_type: string;
+    provenance: string;
+    confidence: number;
+    basis: string;
+    agent_identity: string | null;
+    model_identifier: string | null;
+  }>;
+  uncertain_regions: number;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -295,6 +325,16 @@ export class CodePassportApiClient {
     return this.request<DevelopmentPassportRecord>(
       `/api/development-passports/${encodeURIComponent(passportId)}/submit`,
       { method: "POST", token },
+    );
+  }
+
+  async submitAttributionRevision(
+    token: string,
+    payload: AttributionRevisionPayload,
+  ): Promise<AttributionRevisionRecord> {
+    return this.request<AttributionRevisionRecord>(
+      "/api/attribution/revisions",
+      { method: "POST", token, body: payload },
     );
   }
 }

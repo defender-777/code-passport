@@ -12,7 +12,8 @@ export type EvidenceEventType =
   | "build_run"
   | "agent_activity"
   | "session_paused"
-  | "session_resumed";
+  | "session_resumed"
+  | "authorship_confirmed";
 
 export interface EvidenceEventPayload {
   event_id: string;

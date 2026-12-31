@@ -43,7 +43,7 @@ function attributionLabel(claim: string): string {
   return ATTRIBUTION_LABELS[claim] ?? "Unknown";
 }
 
-function attributionExplanation(claim: string): string {
+function attributionExplanation(claim: string, basis = ""): string {
   if (claim === "ai_generated") {
     return "A server-recorded generation record owned by the artifact owner is bound to this exact artifact content hash. The model identity remains provider-reported, not independently verified.";
   }
@@ -51,6 +51,9 @@ function attributionExplanation(claim: string): string {
     return "Agent activity is linked to this artifact's development evidence. Recorded agent activity shows an agent was involved; it does not establish that the artifact was generated entirely by AI.";
   }
   if (claim === "human_authored") {
+    if (basis === "user_confirmed_human_authorship") {
+      return "Human authorship is confirmed by the developer in line-level attribution evidence. User confirmation is recorded from explicit authorship-confirmation events, is not independently verified, and is never inferred from file activity or the absence of AI evidence.";
+    }
     return "Human authorship is declared in the signed in-toto statement for this contribution. The declaration is recorded by the submission workflow and is not independently verified; it is not inferred from the absence of AI evidence.";
   }
   return "The available evidence does not support a human or AI attribution claim, so no attribution is asserted. Recorded file or commit activity without explicit authorship evidence leaves authorship unknown.";
@@ -429,7 +432,7 @@ function ScorecardContent() {
             <section className="card mb-6">
               <h2 className="mb-3 text-lg font-semibold text-white">Attribution evidence</h2>
               <p className="text-sm leading-6 text-slate-300">
-                {attributionExplanation(result.attribution.claim)}
+                {attributionExplanation(result.attribution.claim, result.attribution.basis)}
               </p>
               <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
                 <div>
@@ -469,6 +472,37 @@ function ScorecardContent() {
                   <dd className="mt-1 text-slate-200">{result.attribution.human_authorship_declared ? "Yes" : "No"}</dd>
                 </div>
               </dl>
+              {result.attribution.line_attribution?.present && (
+                <div className="mt-5 border-t border-white/10 pt-4">
+                  <h3 className="text-sm font-semibold text-white">Line-level attribution evidence</h3>
+                  <p className="mt-1 text-xs leading-5 text-slate-400">
+                    From hash-only attribution revisions: classification{" "}
+                    {result.attribution.line_attribution.classification.replace(/_/g, " ")} with weakest provenance{" "}
+                    {result.attribution.line_attribution.provenance.replace(/_/g, " ")}. Line attribution is never promoted to independently verified authorship.
+                  </p>
+                  <dl className="mt-3 grid gap-4 text-xs sm:grid-cols-3">
+                    <div>
+                      <dt className="text-slate-400">Tracked lines</dt>
+                      <dd className="mt-1 text-slate-200">{result.attribution.line_attribution.coverage.total_lines}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">Attributed lines</dt>
+                      <dd className="mt-1 text-slate-200">{result.attribution.line_attribution.coverage.attributed_lines}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">Unknown lines</dt>
+                      <dd className="mt-1 text-slate-200">{result.attribution.line_attribution.coverage.unknown_lines}</dd>
+                    </div>
+                  </dl>
+                  <ul className="mt-3 flex flex-wrap gap-2 text-xs text-slate-300">
+                    {Object.entries(result.attribution.line_attribution.provenance_counts).map(([tier, lines]) => (
+                      <li key={tier} className="rounded-full border border-white/10 px-2 py-1">
+                        {tier.replace(/_/g, " ")}: {lines} line{lines === 1 ? "" : "s"}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </section>
 
             <section className="card mb-6">

@@ -37,6 +37,40 @@ export function deterministicAgentEventId(parts: readonly string[]): string {
     .slice(0, 32)}`;
 }
 
+function validateLineScopes(
+  input: AgentActivityInput,
+  affectedPaths: readonly string[],
+): Record<string, unknown> {
+  const scopesByPath: Record<string, unknown> = {};
+  for (const [rawPath, scopes] of Object.entries(input.lineScopesByPath ?? {})) {
+    const path = rawPath.replaceAll("\\", "/");
+    if (!affectedPaths.includes(path)) {
+      throw new Error(
+        "lineScopesByPath keys must be among the confirmed affected paths",
+      );
+    }
+    scopesByPath[path] = scopes.map((scope) => {
+      for (const hash of scope.line_hashes) {
+        if (!/^[a-f0-9]{64}$/.test(hash)) {
+          throw new Error("line hash must be a sha-256 hex digest");
+        }
+      }
+      if (
+        scope.end_line < scope.start_line ||
+        scope.line_hashes.length !== scope.end_line - scope.start_line + 1
+      ) {
+        throw new Error("line scope range and hashes do not match");
+      }
+      return {
+        start_line: scope.start_line,
+        end_line: scope.end_line,
+        line_hashes: [...scope.line_hashes],
+      };
+    });
+  }
+  return scopesByPath;
+}
+
 export class AgentEventNormalizer {
   /**
    * Normalize an agent activity input into a metadata-only evidence event.
@@ -66,7 +100,7 @@ export class AgentEventNormalizer {
     }
     const affectedPaths = [
       ...new Set(
-        input.affectedPaths.map((path) => path.replace(/\\/g, "/")),
+        input.affectedPaths.map((path) => path.replaceAll("\\", "/")),
       ),
     ]
       .filter((path) => path && !path.startsWith("/") && !path.startsWith(".."))
@@ -107,6 +141,17 @@ export class AgentEventNormalizer {
         notes: input.notes ?? null,
       },
     };
+    if (input.lineScopesByPath && Object.keys(input.lineScopesByPath).length > 0) {
+      (event.details as Record<string, unknown>).line_scopes_by_path =
+        validateLineScopes(input, affectedPaths);
+    }
+    if (input.affectedContentSha256) {
+      if (!/^[a-f0-9]{64}$/.test(input.affectedContentSha256)) {
+        throw new Error("affectedContentSha256 must be a sha-256 hex digest");
+      }
+      (event.details as Record<string, unknown>).affected_content_sha256 =
+        input.affectedContentSha256;
+    }
     if (repo.branch) {
       event.git_branch = repo.branch;
     }

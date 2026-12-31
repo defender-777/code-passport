@@ -28,6 +28,7 @@
     "onCommand:codePassport.pauseSession",
     "onCommand:codePassport.resumeSession",
     "onCommand:codePassport.recordAgentActivity",
+    "onCommand:codePassport.confirmAuthorship",
     "onCommand:codePassport.createDevelopmentPassport",
     "onCommand:codePassport.recordAgentActivityWithTestInput",
     "onCommand:codePassport.createDevelopmentPassportWithTestInput"
@@ -85,6 +86,10 @@
       {
         "command": "codePassport.recordAgentActivity",
         "title": "Code Passport: Confirm Coding-Agent Activity"
+      },
+      {
+        "command": "codePassport.confirmAuthorship",
+        "title": "Code Passport: Confirm Code Authorship (Human or AI, Lines)"
       },
       {
         "command": "codePassport.createDevelopmentPassport",

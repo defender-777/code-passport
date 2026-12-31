@@ -27,6 +27,8 @@ from app.models import (
     ApprovalAuditLog,
     Attestation,
     CodeArtifact,
+    CodeAttribution,
+    CodeFileRevision,
     DevelopmentPassport,
     DevelopmentSession,
     EvidenceEvent,
@@ -34,10 +36,11 @@ from app.models import (
     GenerationRecord,
     User,
 )
+from app.services.code_attribution import CONTRIBUTION_TYPES, weakest_provenance
 from app.services.evidence_correlation import analyze_session, event_validation_for
 from app.services.provenance_verification import build_verification_report
 
-SNAPSHOT_SCHEMA_VERSION = "code-passport.scorecard-evidence-snapshot.v3"
+SNAPSHOT_SCHEMA_VERSION = "code-passport.scorecard-evidence-snapshot.v4"
 
 NO_ATTESTATION_REASON = "No attestation is present."
 NO_ENVELOPE_REASON = "The stored attestation has no DSSE envelope."
@@ -127,7 +130,17 @@ def _linked_sessions(
         session_ids.update(str(item) for item in referenced)
     if not session_ids:
         return []
-    sessions = list(db.scalars(select(DevelopmentSession)).all())
+    owner_id = (
+        artifact.owner_id
+        if artifact is not None and artifact.owner_id is not None
+        else (passport.owner_id if passport is not None else None)
+    )
+    query = select(DevelopmentSession)
+    if owner_id is not None:
+        # Only the contribution owner's sessions can supply evidence: an
+        # account's scorecard must never read another account's sessions.
+        query = query.where(DevelopmentSession.owner_id == owner_id)
+    sessions = list(db.scalars(query).all())
     selected = [session for session in sessions if str(session.id) in session_ids]
     return sorted(
         selected,
@@ -726,6 +739,208 @@ def _subject_payload(
     }
 
 
+# ---------------------------------------------------------------------------
+# Human-AI line attribution evidence (attribution revisions, regions, lineage)
+# ---------------------------------------------------------------------------
+
+
+def _empty_line_attribution(repository_identifier: str | None) -> dict[str, Any]:
+    return {
+        "present": False,
+        "repository_identifier": repository_identifier,
+        "file_count": 0,
+        "total_lines": 0,
+        "attributed_lines": 0,
+        "unknown_lines": 0,
+        "classification": "unknown",
+        "provenance": "unknown",
+        "contribution_lines": {name: 0 for name in CONTRIBUTION_TYPES},
+        "contribution_provenance": {},
+        "provenance_counts": {},
+        "human_confirmed_lines": 0,
+        "evidence_event_ids": [],
+        "model_identifiers": [],
+        "files": [],
+    }
+
+
+def _file_classification(counts: dict[str, int]) -> str:
+    human = counts["human_written"] + counts["human_modified"]
+    ai = counts["ai_generated"]
+    if counts["collaborative"] or (human and ai):
+        return "collaborative"
+    if ai:
+        return "ai_generated"
+    if human:
+        return "human_written"
+    return "unknown"
+
+
+def _line_attribution_snapshot(
+    db: Session,
+    sessions: list[DevelopmentSession],
+    artifact: CodeArtifact | None,
+    passport: DevelopmentPassport | None,
+) -> dict[str, Any]:
+    """Line-level attribution evidence recorded for this contribution.
+
+    Only the contribution owner's hash-only attribution records are read, and
+    only revisions that belong to this contribution (its linked sessions, or
+    its development passport repository) are included. The summary keeps each
+    provenance tier separate and never promotes one tier into another.
+    """
+
+    owner_id = (
+        artifact.owner_id
+        if artifact is not None and artifact.owner_id is not None
+        else (passport.owner_id if passport is not None else None)
+    )
+    repository_identifier = (
+        passport.repository_identifier if passport is not None else None
+    )
+    if repository_identifier is None:
+        repositories = {s.repository_identifier for s in sessions}
+        if len(repositories) == 1:
+            repository_identifier = next(iter(repositories))
+    empty = _empty_line_attribution(repository_identifier)
+    if owner_id is None:
+        return empty
+    session_ids = {session.id for session in sessions}
+    if not session_ids and repository_identifier is None:
+        return empty
+
+    query = select(CodeFileRevision).where(CodeFileRevision.owner_id == owner_id)
+    if repository_identifier is not None:
+        query = query.where(
+            CodeFileRevision.repository_identifier == repository_identifier
+        )
+    revisions = list(
+        db.scalars(
+            query.order_by(
+                CodeFileRevision.created_at.desc(), CodeFileRevision.id.desc()
+            )
+        ).all()
+    )
+    latest: dict[tuple[str, str], CodeFileRevision] = {}
+    for revision in revisions:
+        if session_ids and revision.session_id not in session_ids:
+            # Without a link to this contribution's sessions the revision is
+            # unrelated work in the same repository.
+            continue
+        latest.setdefault(
+            (revision.repository_identifier, revision.relative_path), revision
+        )
+    if not latest:
+        return empty
+
+    revision_ids = [revision.id for revision in latest.values()]
+    rows = list(
+        db.scalars(
+            select(CodeAttribution).where(
+                CodeAttribution.owner_id == owner_id,
+                CodeAttribution.revision_id.in_(revision_ids),
+            )
+        ).all()
+    )
+    rows_by_revision: dict[Any, list[CodeAttribution]] = {}
+    for row in rows:
+        rows_by_revision.setdefault(row.revision_id, []).append(row)
+
+    contribution_lines = {name: 0 for name in CONTRIBUTION_TYPES}
+    contribution_provenance: dict[str, dict[str, int]] = {}
+    provenance_counts: dict[str, int] = {}
+    evidence_event_ids: set[str] = set()
+    model_identifiers: set[str] = set()
+    files: list[dict[str, Any]] = []
+    total_lines = 0
+    attributed_lines = 0
+    human_confirmed_lines = 0
+    attributed_provenances: list[str] = []
+
+    for key in sorted(latest):
+        revision = latest[key]
+        file_rows = rows_by_revision.get(revision.id, [])
+        counts = {name: 0 for name in CONTRIBUTION_TYPES}
+        file_evidence: set[str] = set()
+        file_lines = 0
+        for row in file_rows:
+            lines = row.end_line - row.start_line + 1
+            if lines <= 0:
+                continue
+            file_lines += lines
+            counts[row.contribution_type] = counts.get(row.contribution_type, 0) + lines
+            contribution_lines[row.contribution_type] = (
+                contribution_lines.get(row.contribution_type, 0) + lines
+            )
+            tier = contribution_provenance.setdefault(row.contribution_type, {})
+            tier[row.provenance] = tier.get(row.provenance, 0) + lines
+            provenance_counts[row.provenance] = (
+                provenance_counts.get(row.provenance, 0) + lines
+            )
+            for event_id in row.evidence_event_ids or []:
+                evidence_event_ids.add(str(event_id))
+                file_evidence.add(str(event_id))
+            if row.model_identifier:
+                model_identifiers.add(str(row.model_identifier))
+            if row.contribution_type != "unknown":
+                attributed_provenances.append(row.provenance)
+                if (
+                    row.contribution_type in {"human_written", "human_modified"}
+                    and row.provenance == "user_confirmed"
+                ):
+                    human_confirmed_lines += lines
+        attributed_rows = [
+            row for row in file_rows if row.contribution_type != "unknown"
+        ]
+        file_provenance = (
+            weakest_provenance(*(row.provenance for row in attributed_rows))
+            if attributed_rows
+            else "unknown"
+        )
+        total_lines += file_lines
+        attributed_lines += file_lines - counts["unknown"]
+        files.append(
+            {
+                "repository_identifier": revision.repository_identifier,
+                "relative_path": revision.relative_path,
+                "revision_label": revision.revision_label,
+                "commit_sha": revision.commit_sha,
+                "line_count": len(revision.line_hashes or []),
+                "classification": _file_classification(counts),
+                "provenance": file_provenance,
+                "contribution_lines": counts,
+                "evidence_event_ids": sorted(file_evidence),
+            }
+        )
+
+    classification = _file_classification(contribution_lines)
+    line_provenance = (
+        weakest_provenance(*attributed_provenances)
+        if attributed_provenances
+        else "unknown"
+    )
+    return {
+        "present": bool(files),
+        "repository_identifier": repository_identifier,
+        "file_count": len(files),
+        "total_lines": total_lines,
+        "attributed_lines": attributed_lines,
+        "unknown_lines": total_lines - attributed_lines,
+        "classification": classification,
+        "provenance": line_provenance,
+        "contribution_lines": contribution_lines,
+        "contribution_provenance": {
+            name: dict(sorted(tiers.items()))
+            for name, tiers in sorted(contribution_provenance.items())
+        },
+        "provenance_counts": dict(sorted(provenance_counts.items())),
+        "human_confirmed_lines": human_confirmed_lines,
+        "evidence_event_ids": sorted(evidence_event_ids),
+        "model_identifiers": sorted(model_identifiers),
+        "files": files,
+    }
+
+
 def build_snapshot(
     db: Session,
     *,
@@ -748,6 +963,9 @@ def build_snapshot(
     sessions = _linked_sessions(db, artifact, development_passport)
     attestation, attestation_row = _attestation_snapshot(db, artifact)
     artifact_id = str(artifact.id) if artifact is not None else None
+    line_attribution = _line_attribution_snapshot(
+        db, sessions, artifact, development_passport
+    )
 
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
@@ -761,4 +979,5 @@ def build_snapshot(
         "review": _review_snapshot(db, artifact),
         "attestation": attestation,
         "integrity_verification": _integrity_snapshot(artifact, attestation_row),
+        "line_attribution": line_attribution,
     }

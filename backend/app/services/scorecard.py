@@ -117,6 +117,53 @@ def _status_for(score: int, max_score: int) -> str:
     return "missing"
 
 
+_LINE_PROVENANCE_TIERS: dict[str, str] = {
+    "verified": "integration_reported_agent_event",
+    "observed": "integration_reported_agent_event",
+    "user_confirmed": "user_confirmed_agent_activity",
+    "inferred": "inferred_from_activity",
+    "unknown": "unknown",
+}
+
+
+def _line_attribution(snapshot: dict[str, Any]) -> dict[str, Any]:
+    value = snapshot.get("line_attribution")
+    return value if isinstance(value, dict) else {}
+
+
+def _line_provenance_tier(contribution_type: str, provenance: str) -> str:
+    """Map a line-level provenance tier without promoting it.
+
+    A file-level generation match (``verified`` in attribution evidence) is
+    not an artifact-level binding, and a developer-confirmed human line is a
+    declaration rather than independent verification.
+    """
+
+    if contribution_type in {"human_written", "human_modified"}:
+        if provenance == "user_confirmed":
+            return "declared_human_authorship"
+        if provenance in {"verified", "observed"}:
+            return "integration_reported_agent_event"
+        return _LINE_PROVENANCE_TIERS.get(provenance, "unknown")
+    return _LINE_PROVENANCE_TIERS.get(provenance, "unknown")
+
+
+def _line_provenance_tiers(snapshot: dict[str, Any]) -> list[str]:
+    line = _line_attribution(snapshot)
+    tiers: list[str] = []
+    matrix = line.get("contribution_provenance")
+    if not isinstance(matrix, dict):
+        return tiers
+    for contribution_type, provenance_map in matrix.items():
+        if not isinstance(provenance_map, dict):
+            continue
+        for provenance, lines in provenance_map.items():
+            if not lines:
+                continue
+            tiers.append(_line_provenance_tier(str(contribution_type), str(provenance)))
+    return tiers
+
+
 def _dimension_result(
     definition: Dimension, outcomes: list[_Outcome], reason: str
 ) -> dict[str, Any]:
@@ -550,6 +597,9 @@ def _model_evidence(snapshot: dict[str, Any], linked_events: list[dict[str, Any]
             return event[
                 "model_id"
             ], f"linked_agent_activity:{event.get('classification')}"
+    line_models = _line_attribution(snapshot).get("model_identifiers") or []
+    if line_models:
+        return str(line_models[0]), "line_level_attribution"
     return None, None
 
 
@@ -592,6 +642,14 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
     ai_evidence = generation is not None or bool(linked)
     notes: list[str] = []
     basis = "unknown"
+    line = _line_attribution(snapshot)
+    line_counts = line.get("contribution_lines") or {}
+    line_human = int(line_counts.get("human_written") or 0) + int(
+        line_counts.get("human_modified") or 0
+    )
+    line_ai = int(line_counts.get("ai_generated") or 0)
+    line_collaborative = int(line_counts.get("collaborative") or 0)
+    line_human_confirmed = int(line.get("human_confirmed_lines") or 0)
 
     if declared_human is not None and ai_evidence:
         claim = "unknown"
@@ -609,6 +667,14 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "bound to this exact artifact content hash. The model identity remains "
             "provider-reported, not independently verified."
         )
+    elif line_human and line_ai:
+        claim = "unknown"
+        basis = "mixed_line_level_attribution"
+        notes.append(
+            "Line-level attribution evidence records both human and AI authors "
+            "for these lines. A mixed contribution keeps the artifact-level "
+            "claim unknown."
+        )
     elif linked:
         claim = "agent_assisted"
         basis = "linked_agent_activity"
@@ -625,6 +691,29 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "(HUMAN_ONLY). The declaration is recorded by the submission workflow "
             "and is not independently verified; it is not inferred from the "
             "absence of AI evidence."
+        )
+    elif (
+        line_human
+        and not line_ai
+        and not line_collaborative
+        and line_human_confirmed == line_human
+        and not unlinked
+    ):
+        claim = "human_authored"
+        basis = "user_confirmed_human_authorship"
+        notes.append(
+            "Line-level attribution evidence records developer-confirmed human "
+            "authorship for the attributed lines. User confirmation is not "
+            "independently verified attribution, and file activity alone is "
+            "never treated as human authorship."
+        )
+    elif line_ai and not line_human and not line_collaborative:
+        claim = "agent_assisted"
+        basis = "line_level_agent_attribution"
+        notes.append(
+            "Line-level attribution evidence records explicit line-scoped agent "
+            "authorship. It does not establish that the submitted artifact was "
+            "generated entirely by AI."
         )
     elif unlinked:
         claim = "unknown"
@@ -681,6 +770,21 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
                 len(session["artifact_linked_event_ids"])
                 for session in snapshot["sessions"]
             ),
+        },
+        "line_attribution": {
+            "present": bool(line.get("present")),
+            "classification": line.get("classification", "unknown"),
+            "provenance": line.get("provenance", "unknown"),
+            "coverage": {
+                "total_lines": int(line.get("total_lines") or 0),
+                "attributed_lines": int(line.get("attributed_lines") or 0),
+                "unknown_lines": int(line.get("unknown_lines") or 0),
+            },
+            "contribution_lines": dict(line_counts),
+            "provenance_counts": dict(line.get("provenance_counts") or {}),
+            "evidence_event_ids": list(line.get("evidence_event_ids") or []),
+            # Line-level attribution is never independently verified evidence.
+            "verified": False,
         },
     }
 
@@ -803,6 +907,10 @@ def _attribution_evidence_outcome(snapshot: dict[str, Any]) -> _Outcome:
                 )
             ],
         )
+    line = _line_attribution(snapshot)
+    line_attributed = int(line.get("attributed_lines") or 0)
+    if line.get("present") and line_attributed > 0:
+        return _line_attribution_evidence_outcome(definition, line)
     if unlinked:
         return _Outcome(
             _criterion(
@@ -858,6 +966,60 @@ def _attribution_evidence_outcome(snapshot: dict[str, Any]) -> _Outcome:
     )
 
 
+def _line_attribution_evidence_outcome(definition, line: dict[str, Any]) -> _Outcome:
+    """Score line-level attribution evidence without promoting its provenance."""
+
+    provenance = str(line.get("provenance") or "unknown")
+    tier = _line_provenance_tier(str(line.get("classification") or ""), provenance)
+    if provenance in {"verified", "observed"}:
+        tier = "integration_reported_agent_event"
+    elif provenance == "user_confirmed":
+        tier = "user_confirmed_agent_activity"
+    elif provenance == "inferred":
+        tier = "inferred_from_activity"
+    else:
+        tier = "unknown"
+    score = min(ATTRIBUTION_PROVENANCE_SCORES.get(tier, 0), 3)
+    evidence = [
+        _evidence(
+            "line_attribution",
+            str(event_id),
+            "line-scoped attribution evidence",
+        )
+        for event_id in list(line.get("evidence_event_ids") or [])[
+            :MAX_EVIDENCE_REFERENCES
+        ]
+    ]
+    outcome = _Outcome(
+        _criterion(
+            definition,
+            score=score,
+            status=_status_for(score, definition.max_score),
+            reason=(
+                "Line-level attribution evidence is recorded for this contribution "
+                f"with provenance {provenance}. It is not independently verified "
+                "attribution of the whole artifact."
+            ),
+            evidence=evidence,
+            missing=["Independently verified attribution evidence"],
+        )
+    )
+    if tier in {
+        "user_confirmed_agent_activity",
+        "inferred_from_activity",
+        "declared_human_authorship",
+        "unknown",
+    }:
+        outcome.warnings.append(
+            _warning(
+                "unverified_attribution",
+                "warning",
+                f"Line-level attribution provenance is {provenance}; it is not independently verified.",
+            )
+        )
+    return outcome
+
+
 _PROVENANCE_REASONS = {
     "server_recorded_generation": (
         "Attribution rests on a server-recorded generation record bound to the "
@@ -899,6 +1061,7 @@ def _attribution_provenance_outcome(snapshot: dict[str, Any]) -> _Outcome:
             )
             for event in activity["linked"]
         ]
+        tiers.extend(_line_provenance_tiers(snapshot))
         strongest = (
             max(tiers, key=lambda tier: ATTRIBUTION_PROVENANCE_SCORES.get(tier, 0))
             if tiers
@@ -1019,6 +1182,9 @@ def _attribution_coverage_outcome(snapshot: dict[str, Any]) -> _Outcome:
         for event in linked
     ]
     if not linked:
+        line = _line_attribution(snapshot)
+        if line.get("present") and int(line.get("total_lines") or 0) > 0:
+            return _line_attribution_coverage_outcome(definition, line)
         return _Outcome(
             _criterion(
                 definition,
@@ -1064,6 +1230,62 @@ def _attribution_coverage_outcome(snapshot: dict[str, Any]) -> _Outcome:
                 "Agent activity evidence lacks complete per-change classification.",
             )
         ],
+    )
+
+
+def _line_attribution_coverage_outcome(definition, line: dict[str, Any]) -> _Outcome:
+    """Credit line-level attribution coverage, which is never over-stated."""
+
+    total = int(line.get("total_lines") or 0)
+    attributed = int(line.get("attributed_lines") or 0)
+    evidence = [
+        _evidence("line_attribution", str(event_id), "line-scoped attribution evidence")
+        for event_id in list(line.get("evidence_event_ids") or [])[
+            :MAX_EVIDENCE_REFERENCES
+        ]
+    ]
+    if total > 0 and attributed >= total:
+        return _Outcome(
+            _criterion(
+                definition,
+                score=2,
+                status="satisfied",
+                reason=(
+                    "Line-level attribution evidence covers every tracked line for "
+                    "this contribution."
+                ),
+                evidence=evidence,
+            )
+        )
+    if attributed > 0:
+        return _Outcome(
+            _criterion(
+                definition,
+                score=1,
+                status="partial",
+                reason=(
+                    "Line-level attribution evidence covers only part of the "
+                    "tracked lines for this contribution."
+                ),
+                evidence=evidence,
+                missing=["Line-level attribution for every tracked line"],
+            ),
+            warnings=[
+                _warning(
+                    "incomplete_attribution",
+                    "warning",
+                    "Line-level attribution coverage is incomplete.",
+                )
+            ],
+        )
+    return _Outcome(
+        _criterion(
+            definition,
+            score=0,
+            status="missing",
+            reason="Line-level attribution evidence records no attributed lines.",
+            missing=["Per-change attribution classification linked to this artifact"],
+        )
     )
 
 

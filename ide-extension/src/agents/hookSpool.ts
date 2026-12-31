@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -37,15 +38,36 @@ export function hookScriptPath(workspaceRoot: string, scriptName: string): strin
   return path.join(workspaceRoot, ".code-passport", "hooks", scriptName);
 }
 
+function sha256Text(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export interface SpoolReadResult {
+  records: Array<Record<string, unknown>>;
+  completeRecords: number;
+}
+
 export class JsonlSpoolReader {
   private offset = 0;
+  private prefixHash = "";
+  private pendingEndOffset: number | null = null;
+  private lastContent = "";
 
   constructor(private readonly filePath: string) {}
 
   reset(): void {
     this.offset = 0;
+    this.prefixHash = "";
+    this.pendingEndOffset = null;
+    this.lastContent = "";
   }
 
+  /**
+   * Reads complete JSONL records after the committed offset without
+   * advancing it. Call commit() only after every returned record has been
+   * safely handed to the durable queue (or deliberately ignored as
+   * malformed/non-event data).
+   */
   async readNew(): Promise<Array<Record<string, unknown>>> {
     let content: string;
     try {
@@ -53,26 +75,34 @@ export class JsonlSpoolReader {
     } catch {
       return [];
     }
-    if (content.length < this.offset) {
-      // The spool was truncated or replaced: start from the beginning.
+    if (
+      content.length < this.offset ||
+      (this.offset > 0 &&
+        sha256Text(content.slice(0, this.offset)) !== this.prefixHash)
+    ) {
+      // The spool was truncated, rotated or replaced: replay from start.
       this.offset = 0;
+      this.prefixHash = "";
     }
-    let chunk = content.slice(this.offset);
+    this.pendingEndOffset = null;
+    const chunk = content.slice(this.offset);
     if (!chunk) {
       return [];
     }
-    let complete = chunk;
-    if (!chunk.endsWith("\n")) {
+    let complete = "";
+    if (chunk.endsWith("\n")) {
+      complete = chunk;
+    } else {
       const lastBreak = chunk.lastIndexOf("\n");
       if (lastBreak < 0) {
         return [];
       }
       complete = chunk.slice(0, lastBreak + 1);
     }
-    chunk = complete;
-    this.offset += chunk.length;
+    this.pendingEndOffset = this.offset + complete.length;
+    this.lastContent = content;
     const records: Array<Record<string, unknown>> = [];
-    for (const line of chunk.split("\n")) {
+    for (const line of complete.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
@@ -83,25 +113,108 @@ export class JsonlSpoolReader {
           records.push(parsed as Record<string, unknown>);
         }
       } catch {
-        // A malformed hook line must never block later valid records.
+        // A malformed record must not prevent later valid records.
       }
     }
     return records;
   }
+
+  /** Advances the durable offset past the records returned by readNew(). */
+  commit(): void {
+    if (this.pendingEndOffset === null) {
+      return;
+    }
+    this.offset = this.pendingEndOffset;
+    this.prefixHash = sha256Text(this.lastContent.slice(0, this.offset));
+    this.pendingEndOffset = null;
+  }
+}
+
+export class HookConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HookConfigError";
+  }
+}
+
+interface RawConfigState {
+  exists: boolean;
+  raw: string | null;
+  config: Record<string, unknown>;
+}
+
+function parseConfigObject(raw: string, configPath: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HookConfigError(
+      `${configPath} is not valid JSON; fix or remove it before configuring hooks`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HookConfigError(
+      `${configPath} must contain a JSON object; fix it before configuring hooks`,
+    );
+  }
+  const config = parsed as Record<string, unknown>;
+  if (config.hooks !== undefined) {
+    if (
+      !config.hooks ||
+      typeof config.hooks !== "object" ||
+      Array.isArray(config.hooks)
+    ) {
+      throw new HookConfigError(
+        `${configPath} has an unsupported "hooks" structure; fix it before configuring hooks`,
+      );
+    }
+    for (const [eventName, groups] of Object.entries(
+      config.hooks as Record<string, unknown>,
+    )) {
+      if (!Array.isArray(groups)) {
+        throw new HookConfigError(
+          `${configPath} has an unsupported hooks.${eventName} structure; fix it before configuring hooks`,
+        );
+      }
+    }
+  }
+  return config;
 }
 
 export async function readJsonConfig(
   configPath: string,
-): Promise<Record<string, unknown>> {
+): Promise<Record<string, unknown> | null> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(configPath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
+    raw = await fs.readFile(configPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw new HookConfigError(
+      `Could not read ${configPath}: ${(error as Error).message}`,
+    );
   }
+  return parseConfigObject(raw, configPath);
+}
+
+async function readRawConfigState(configPath: string): Promise<RawConfigState> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(configPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { exists: false, raw: null, config: {} };
+    }
+    throw new HookConfigError(
+      `Could not read ${configPath}: ${(error as Error).message}`,
+    );
+  }
+  return {
+    exists: true,
+    raw,
+    config: parseConfigObject(raw, configPath),
+  };
 }
 
 function hookGroupHasCommand(group: unknown, command: string): boolean {
@@ -154,23 +267,113 @@ function hooksRecord(config: Record<string, unknown>): Record<string, unknown> {
   return {};
 }
 
+async function atomicWriteConfig(
+  configPath: string,
+  content: string,
+  mode: number,
+): Promise<void> {
+  const dir = path.dirname(configPath);
+  await fs.mkdir(dir, { recursive: true });
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(configPath)}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(16)
+      .slice(2)}.tmp`,
+  );
+  try {
+    await fs.writeFile(tempPath, content, { encoding: "utf8", mode });
+    await fs.rename(tempPath, configPath);
+  } catch (error) {
+    try {
+      await fs.unlink(tempPath);
+    } catch {
+      // Best-effort cleanup; original configuration stays intact.
+    }
+    throw new HookConfigError(
+      `Could not write ${configPath}: ${(error as Error).message}`,
+    );
+  }
+}
+
+async function withConfigLock<T>(
+  configPath: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const lockPath = `${configPath}.code-passport.lock`;
+  await fs.mkdir(path.dirname(configPath), { recursive: true });
+  let acquired = false;
+  for (let attempt = 0; attempt < 20 && !acquired; attempt += 1) {
+    try {
+      const handle = await fs.open(lockPath, "wx");
+      await handle.close();
+      acquired = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new HookConfigError(
+          `Could not lock ${configPath}: ${(error as Error).message}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  if (!acquired) {
+    throw new HookConfigError(
+      `Timed out waiting for the hook configuration lock on ${configPath}`,
+    );
+  }
+  try {
+    return await action();
+  } finally {
+    try {
+      await fs.unlink(lockPath);
+    } catch {
+      // Lock cleanup is best effort.
+    }
+  }
+}
+
 /**
  * Merge hook entries into an existing JSON config without removing unrelated
- * keys or hooks. Existing matching command entries are kept idempotently.
+ * keys, groups, matchers or handlers. Invalid JSON or unsupported structures
+ * are reported instead of being overwritten. Writes are atomic and detect
+ * concurrent modification before replacing the file.
  */
 export async function mergeHookConfig(
   configPath: string,
   additions: Record<string, Array<Record<string, unknown>>>,
 ): Promise<void> {
-  const config = await readJsonConfig(configPath);
-  const hooks = hooksRecord(config);
-  for (const [eventName, groups] of Object.entries(additions)) {
-    const current = Array.isArray(hooks[eventName]) ? (hooks[eventName] as unknown[]) : [];
-    hooks[eventName] = mergeEventGroups(current, groups);
-  }
-  config.hooks = hooks;
-  await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  await withConfigLock(configPath, async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const before = await readRawConfigState(configPath);
+      const config = before.config;
+      const hooks = hooksRecord(config);
+      for (const [eventName, groups] of Object.entries(additions)) {
+        const current = Array.isArray(hooks[eventName])
+          ? (hooks[eventName] as unknown[])
+          : [];
+        hooks[eventName] = mergeEventGroups(current, groups);
+      }
+      config.hooks = hooks;
+      const nextContent = `${JSON.stringify(config, null, 2)}\n`;
+      const current = await readRawConfigState(configPath);
+      if (current.exists !== before.exists || current.raw !== before.raw) {
+        continue;
+      }
+      let mode = 0o644;
+      if (before.exists) {
+        try {
+          mode = (await fs.stat(configPath)).mode & 0o777;
+        } catch {
+          mode = 0o644;
+        }
+      }
+      await atomicWriteConfig(configPath, nextContent, mode);
+      return;
+    }
+    throw new HookConfigError(
+      `The hook configuration ${configPath} changed while Code Passport was updating it; try again`,
+    );
+  });
 }
 
 export async function writeHookScript(
@@ -261,7 +464,9 @@ export function hookSourceEventId(
   const sessionId = asString(record.session_id);
   const toolUseId = asString(record.tool_use_id);
   if (toolUseId) {
-    return `${sessionId ?? "session"}:${toolUseId}`;
+    // tool_use_id identifies one tool invocation; event name and tool name
+    // also distinguish operation types sharing similar metadata.
+    return `${sessionId ?? "session"}:${eventName}:${toolName ?? ""}:${toolUseId}`;
   }
   const recordedAt = asString(record.recorded_at) ?? "";
   return [

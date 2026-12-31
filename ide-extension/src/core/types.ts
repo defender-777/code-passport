@@ -397,6 +397,12 @@ export interface AgentIntegrationView {
     detail?: string;
   };
   supportedEventTypes: string[];
+  eventCapture: "authorized_hook" | "developer_confirmed" | "unsupported";
+  lineAttribution:
+    | "observed_line_scopes"
+    | "developer_confirmed_only"
+    | "unsupported";
+  validatedScopeEvents: number;
   capturedEvents: number;
   pendingEvents: number;
   activeSessions: string[];

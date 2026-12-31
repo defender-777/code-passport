@@ -116,7 +116,12 @@ export function parseCodexHookRecord(
     [...collectRawPaths(record), ...codexPatchPaths(record)],
     workspaceRoot,
   );
-  const eventKind = hookEventKind(eventName, affectedPaths);
+  let eventKind = hookEventKind(eventName, affectedPaths);
+  if (!eventKind && eventName === "PostToolUse") {
+    // Tool activity without a documented affected path is recorded as
+    // metadata only; no file-level claim is fabricated.
+    eventKind = "tool-activity";
+  }
   if (!eventKind) {
     return null;
   }
@@ -168,7 +173,12 @@ export class CodexAdapter extends HookSpoolAdapter {
       permissionRequirements: [
         "opt-in hook installation into workspace .codex/hooks.json and Codex hook trust review",
       ],
-      attributionConfidence: "medium",
+      attributionConfidence: "low",
+      confidence: {
+        eventCapture: "authorized_hook",
+        lineAttribution: "developer_confirmed_only",
+        provenanceVerification: "server_verification_only",
+      },
       integrationLimitations: [
         "automatic capture requires installing .codex/hooks.json and trusting the hook in Codex",
         "Codex hooks report affected paths without line positions, so line-level attribution remains unknown unless the developer confirms line scopes",

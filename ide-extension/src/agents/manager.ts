@@ -14,6 +14,7 @@ interface ManagerStorage {
 
 interface StoredAgentStats {
   captured: number;
+  validatedScopeEvents?: number;
   lastCapturedAt?: string;
   sessions?: string[];
 }
@@ -101,6 +102,11 @@ export class AgentIntegrationManager {
       : [];
     return {
       captured: typeof source.captured === "number" && Number.isFinite(source.captured) ? source.captured : 0,
+      validatedScopeEvents:
+        typeof source.validatedScopeEvents === "number" &&
+        Number.isFinite(source.validatedScopeEvents)
+          ? source.validatedScopeEvents
+          : 0,
       lastCapturedAt: source.lastCapturedAt,
       sessions,
     };
@@ -247,6 +253,21 @@ export class AgentIntegrationManager {
         (detection?.detected
           ? { status: "needs_setup" as const }
           : { status: "unavailable" as const });
+      const confidence = adapter.declaration.confidence;
+      const eventCapture =
+        confidence?.eventCapture ??
+        (modes.includes("automatic")
+          ? "authorized_hook"
+          : modes.includes("confirmation")
+            ? "developer_confirmed"
+            : "unsupported");
+      const lineAttribution =
+        confidence?.lineAttribution ??
+        (modes.includes("automatic")
+          ? "observed_line_scopes"
+          : modes.includes("confirmation")
+            ? "developer_confirmed_only"
+            : "unsupported");
       return {
         agentName: name,
         displayName: displayName(name),
@@ -254,6 +275,9 @@ export class AgentIntegrationManager {
         detected: Boolean(detection?.detected),
         mode,
         health,
+        eventCapture,
+        lineAttribution,
+        validatedScopeEvents: stats?.validatedScopeEvents ?? 0,
         supportedEventTypes: [...adapter.declaration.supportedEventTypes],
         capturedEvents: stats?.captured ?? 0,
         pendingEvents: this.pending.get(name) ?? 0,
@@ -293,10 +317,7 @@ export class AgentIntegrationManager {
     return result;
   }
 
-  private remember(key: string): boolean {
-    if (this.seen.has(key)) {
-      return false;
-    }
+  private markSeen(key: string): void {
     this.seen.add(key);
     if (this.seen.size > this.maxSeen) {
       const oldest = this.seen.values().next().value;
@@ -304,19 +325,28 @@ export class AgentIntegrationManager {
         this.seen.delete(oldest);
       }
     }
-    return true;
   }
 
   private eventKey(name: string, input: AgentActivityInput): string {
     const identity =
       input.sourceEventId ??
-      `${input.eventKind}|${input.affectedPaths.join("|")}|${input.startedAt ?? ""}|${input.agentSessionId ?? ""}`;
-    return `${name}|${identity}`;
+      `${input.startedAt ?? ""}|${input.agentSessionId ?? ""}`;
+    return `${name}|${input.eventKind}|${input.affectedPaths.join("|")}|${identity}`;
   }
 
   private recordCapturedStat(name: string, input: AgentActivityInput): void {
-    const stats = this.stats.get(name) ?? { captured: 0, sessions: [] };
+    const stats = this.stats.get(name) ?? {
+      captured: 0,
+      validatedScopeEvents: 0,
+      sessions: [],
+    };
     stats.captured += 1;
+    const hasScopes = Object.values(input.lineScopesByPath ?? {}).some((scopes) =>
+      scopes.some((scope) => scope.line_hashes.length > 0),
+    );
+    if (hasScopes) {
+      stats.validatedScopeEvents = (stats.validatedScopeEvents ?? 0) + 1;
+    }
     stats.lastCapturedAt = input.completedAt ?? new Date().toISOString();
     if (input.agentSessionId) {
       const sessions = (stats.sessions ?? []).filter(
@@ -335,17 +365,21 @@ export class AgentIntegrationManager {
   ): Promise<{ captured: number; statsChanged: boolean }> {
     const inputs = await adapter.poll?.();
     if (!inputs?.length) {
+      await adapter.acknowledgePoll?.();
       return { captured: 0, statsChanged: false };
     }
     this.pending.set(name, (this.pending.get(name) ?? 0) + inputs.length);
     let captured = 0;
     let adapterHadError = false;
     for (const input of inputs) {
+      const key = this.eventKey(name, input);
       try {
-        if (!this.remember(this.eventKey(name, input))) {
+        if (this.seen.has(key)) {
           continue;
         }
-        if (await this.captureOne(name, adapter, input, windowStart)) {
+        const capturedNow = await this.captureOne(name, adapter, input, windowStart);
+        this.markSeen(key);
+        if (capturedNow) {
           captured += 1;
         }
       } catch (error) {
@@ -357,6 +391,7 @@ export class AgentIntegrationManager {
     }
     if (!adapterHadError) {
       this.errors.delete(name);
+      await adapter.acknowledgePoll?.();
     }
     return { captured, statsChanged: captured > 0 };
   }

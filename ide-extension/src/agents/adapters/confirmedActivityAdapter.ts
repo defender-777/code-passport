@@ -33,6 +33,11 @@ export function createConfirmedActivityAdapter(
     attributionConfidence: "low",
     integrationLimitations: options.limitations,
     evidenceModes: ["confirmation"],
+    confidence: {
+      eventCapture: "developer_confirmed",
+      lineAttribution: "developer_confirmed_only",
+      provenanceVerification: "server_verification_only",
+    },
   };
   return {
     declaration,

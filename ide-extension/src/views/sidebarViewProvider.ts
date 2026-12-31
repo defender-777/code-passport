@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 
 import { generateNonce } from "../core/nonce";
-import { PassportState } from "../core/types";
+import { AgentIntegrationView, PassportState } from "../core/types";
 
 function escapeHtml(value: string): string {
   return value
@@ -62,16 +62,60 @@ function operationLabel(item: {
 }
 
 function integrationHealthClass(status: string): string {
-  if (status === "ready") {
-    return "ok";
-  }
   if (status === "needs_setup") {
     return "pending";
   }
   if (status === "error") {
     return "error";
   }
+  // "ready" only means the integration is configured, not that authorship
+  // is verified, so it never uses the positive indicator.
   return "neutral";
+}
+
+function integrationCaptureLabel(item: AgentIntegrationView): string {
+  const eventCapture =
+    item.eventCapture ??
+    (item.mode === "automatic"
+      ? "authorized_hook"
+      : item.mode === "confirmation"
+        ? "developer_confirmed"
+        : "unsupported");
+  if (eventCapture === "authorized_hook") {
+    return item.agentName === "openai-codex"
+      ? "Automatic hook capture (opt-in; trust review required)"
+      : "Automatic hook capture (opt-in)";
+  }
+  if (eventCapture === "developer_confirmed") {
+    return "Developer-confirmed activity";
+  }
+  return "Unsupported integration";
+}
+
+function integrationLineLabel(item: AgentIntegrationView): string {
+  const lineAttribution =
+    item.lineAttribution ??
+    (item.mode === "automatic"
+      ? "observed_line_scopes"
+      : item.mode === "confirmation"
+        ? "developer_confirmed_only"
+        : "unsupported");
+  if ((item.validatedScopeEvents ?? 0) > 0) {
+    return "Validated observed scopes: Observed AI activity";
+  }
+  if (lineAttribution === "developer_confirmed_only") {
+    return "Developer-confirmed line attribution only";
+  }
+  if (item.mode === "confirmation") {
+    return "Developer-confirmed activity";
+  }
+  if (lineAttribution === "unsupported") {
+    return "Line attribution unavailable";
+  }
+  if (item.capturedEvents > 0) {
+    return "Activity recorded — line attribution unknown";
+  }
+  return "No activity captured yet";
 }
 
 export function renderSidebarHtml(state: PassportState, nonce: string): string {
@@ -350,6 +394,9 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
             <div class="row"><span class="event">${escapeHtml(item.displayName)}</span>
             <span class="badge ${healthClass}">${escapeHtml(statusLabel)}</span></div>
             <div class="meta">${escapeHtml(item.mode)} · detected: ${item.detected ? "yes" : "no"} · captured ${item.capturedEvents} · pending ${item.pendingEvents}</div>
+            <div class="meta">Event capture: ${escapeHtml(integrationCaptureLabel(item))}</div>
+            <div class="meta">Line attribution: ${escapeHtml(integrationLineLabel(item))}</div>
+            <div class="meta">Provenance: server verification flow only, not asserted by this integration</div>
             ${item.health.detail ? `<div class="meta">${escapeHtml(item.health.detail)}</div>` : ""}
             ${item.lastCapturedAt ? `<div class="meta">last capture ${escapeHtml(formatTime(item.lastCapturedAt))}</div>` : ""}
             ${item.activeSessions.length ? `<div class="meta">sessions: ${escapeHtml(item.activeSessions.join(", "))}</div>` : ""}

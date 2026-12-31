@@ -21,58 +21,117 @@ export const CLAUDE_CODE_HOOK_COMMAND =
 export const CLAUDE_CODE_HOOK_SCRIPT =
   "#!/usr/bin/env node\n" +
   HOOK_SCRIPT_COMMON +
-  String.raw`
-const crypto = require("crypto");
+  String.raw`const crypto = require("crypto");
 const root = process.env.CLAUDE_PROJECT_DIR || path.resolve(__dirname, "..", "..");
 
 function sha256(text) {
   return crypto.createHash("sha256").update(String(text), "utf8").digest("hex");
 }
 
-function lineScopeFor(filePath, text) {
-  if (typeof text !== "string" || !text) return null;
-  try {
-    const content = fs.readFileSync(path.resolve(root, filePath), "utf8");
-    const fileLines = content.split("\n");
-    const targetLines = text.split("\n");
-    if (!targetLines.length) return null;
-    let match = -1;
-    for (let i = 0; i + targetLines.length <= fileLines.length; i++) {
-      if (targetLines.every((line, j) => fileLines[i + j] === line)) {
-        if (match !== -1) return null;
-        match = i;
-      }
-    }
-    if (match < 0) return null;
-    return [{
-      start_line: match + 1,
-      end_line: match + targetLines.length,
-      line_hashes: targetLines.map(sha256),
-    }];
-  } catch (error) {
-    return null;
+function lineNumberAt(content, index) {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (content.charCodeAt(i) === 10) line += 1;
   }
+  return line;
 }
 
-function lineScopeForWrite(content) {
-  if (typeof content !== "string") return [];
-  const lines = content.split("\n");
-  return lines.length ? [{ start_line: 1, end_line: lines.length, line_hashes: lines.map(sha256) }] : [];
+function countOccurrences(content, needle) {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = content.indexOf(needle);
+  while (pos !== -1) {
+    count += 1;
+    pos = content.indexOf(needle, pos + needle.length);
+  }
+  return count;
 }
 
-function lineScopesForTool(toolName, toolInput, rel) {
+function reverseReplacement(content, oldString, newString) {
+  if (!oldString || !newString || oldString === newString) return null;
+  const candidates = [];
+  let pos = content.indexOf(newString);
+  while (pos !== -1) {
+    const pre = content.slice(0, pos) + oldString + content.slice(pos + newString.length);
+    if (countOccurrences(pre, oldString) === 1) {
+      candidates.push({ pre, pos });
+    }
+    pos = content.indexOf(newString, pos + 1);
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function linesForText(text) {
+  const lines = text.split("\n");
+  return lines.map(sha256);
+}
+
+function singleEditScopes(finalContent, toolInput) {
+  if (toolInput.replace_all === true) return [];
+  const oldString = typeof toolInput.old_string === "string" ? toolInput.old_string : "";
+  const newString = typeof toolInput.new_string === "string" ? toolInput.new_string : "";
+  if (!newString) return [];
+  const match = reverseReplacement(finalContent, oldString, newString);
+  if (!match) return [];
+  const startLine = lineNumberAt(match.pre, match.pre.indexOf(oldString));
+  const hashes = linesForText(newString);
+  return [{ start_line: startLine, end_line: startLine + hashes.length - 1, line_hashes: hashes }];
+}
+
+function multiEditScopes(finalContent, edits) {
+  if (!Array.isArray(edits) || edits.length === 0) return [];
+  let content = finalContent;
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const edit = edits[i];
+    if (!edit || typeof edit.old_string !== "string" || typeof edit.new_string !== "string" || edit.replace_all === true) {
+      return [];
+    }
+    const reversed = reverseReplacement(content, edit.old_string, edit.new_string);
+    if (!reversed) return [];
+    content = reversed.pre;
+  }
+  let current = content;
+  const scopes = [];
+  for (const edit of edits) {
+    const oldString = edit.old_string;
+    const newString = edit.new_string;
+    if (!oldString || !newString || oldString === newString) return [];
+    const pos = current.indexOf(oldString);
+    if (pos === -1 || current.indexOf(oldString, pos + oldString.length) !== -1) return [];
+    const startLine = lineNumberAt(current, pos);
+    const oldLines = oldString.split("\n").length;
+    const newHashes = linesForText(newString);
+    const oldEnd = startLine + oldLines - 1;
+    const newEnd = startLine + newHashes.length - 1;
+    const delta = newHashes.length - oldLines;
+    for (const scope of scopes) {
+      if (scope.end_line < startLine) continue;
+      if (scope.start_line <= oldEnd) return [];
+      scope.start_line += delta;
+      scope.end_line += delta;
+    }
+    scopes.push({ start_line: startLine, end_line: newEnd, line_hashes: newHashes });
+    current = current.slice(0, pos) + newString + current.slice(pos + oldString.length);
+  }
+  if (current !== finalContent) return [];
+  return scopes;
+}
+
+function lineScopesForTool(toolName, toolInput, rel, finalContent) {
   if (!rel) return [];
-  if (toolName === "Write") return lineScopeForWrite(toolInput.content);
-  if (toolName === "Edit") return lineScopeFor(rel, toolInput.new_string) || [];
-  if (toolName === "MultiEdit" && Array.isArray(toolInput.edits)) {
-    const scopes = [];
-    for (const edit of toolInput.edits) {
-      if (edit && typeof edit.new_string === "string") {
-        scopes.push(...(lineScopeFor(rel, edit.new_string) || []));
-      }
+  if (toolName === "Write" && typeof toolInput.content === "string") {
+    try {
+      const written = fs.readFileSync(path.resolve(root, rel), "utf8");
+      if (written !== toolInput.content) return [];
+    } catch (error) {
+      return [];
     }
-    return scopes;
+    const hashes = linesForText(toolInput.content);
+    return hashes.length ? [{ start_line: 1, end_line: hashes.length, line_hashes: hashes }] : [];
   }
+  if (finalContent === null) return [];
+  if (toolName === "Edit") return singleEditScopes(finalContent, toolInput);
+  if (toolName === "MultiEdit") return multiEditScopes(finalContent, toolInput.edits);
   return [];
 }
 
@@ -100,13 +159,17 @@ process.stdin.on("end", () => {
       affected_paths: rel ? [rel] : [],
       recorded_at: new Date().toISOString(),
     };
-    if (rel && ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(toolName)) {
-      const byRange = new Map();
-      for (const scope of lineScopesForTool(toolName, toolInput, rel)) {
-        byRange.set(scope.start_line + ":" + scope.end_line, scope);
+    if (rel && ["Write", "Edit", "MultiEdit"].includes(toolName)) {
+      let finalContent = null;
+      if (toolName !== "Write") {
+        try {
+          finalContent = fs.readFileSync(path.resolve(root, rel), "utf8");
+        } catch (error) {
+          finalContent = null;
+        }
       }
-      const unique = [...byRange.values()];
-      if (unique.length) record.line_scopes_by_path = { [rel]: unique };
+      const scopes = lineScopesForTool(toolName, toolInput, rel, finalContent);
+      if (scopes.length) record.line_scopes_by_path = { [rel]: scopes };
     }
     writeSpoolRecord("claude-code.jsonl", record);
   } catch (error) {
@@ -237,7 +300,14 @@ export class ClaudeCodeAdapter extends HookSpoolAdapter {
       permissionRequirements: [
         "opt-in hook installation into workspace .claude/settings.local.json",
       ],
-      attributionConfidence: "high",
+      // Event receipt is authorized, but lineage-level attribution only
+      // exists when validated line scopes are present.
+      attributionConfidence: "medium",
+      confidence: {
+        eventCapture: "authorized_hook",
+        lineAttribution: "observed_line_scopes",
+        provenanceVerification: "server_verification_only",
+      },
       integrationLimitations: [
         "automatic capture requires installing the documented Claude Code hooks for this workspace",
         "hook events report file edits, not human intent; without validated line scopes attribution stays unknown",

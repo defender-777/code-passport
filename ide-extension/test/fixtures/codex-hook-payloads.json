@@ -1,0 +1,58 @@
+{
+  "documented_session_start": {
+    "session_id": "codex-sess-001",
+    "transcript_path": null,
+    "cwd": "/workspace/demo",
+    "hook_event_name": "SessionStart",
+    "model": "gpt-5.1-codex",
+    "permission_mode": "default",
+    "source": "startup"
+  },
+  "documented_post_tool_use_apply_patch": {
+    "session_id": "codex-sess-001",
+    "transcript_path": null,
+    "cwd": "/workspace/demo",
+    "hook_event_name": "PostToolUse",
+    "model": "gpt-5.1-codex",
+    "permission_mode": "default",
+    "turn_id": "turn_1",
+    "tool_name": "apply_patch",
+    "tool_use_id": "call_apply_1",
+    "tool_input": {
+      "command": "*** Begin Patch\n*** Update File: src/widget.ts\n@@\n-placeholder old line\n+placeholder new line\n*** End Patch"
+    },
+    "tool_response": "Success"
+  },
+  "documented_post_tool_use_without_paths": {
+    "session_id": "codex-sess-001",
+    "transcript_path": null,
+    "cwd": "/workspace/demo",
+    "hook_event_name": "PostToolUse",
+    "model": "gpt-5.1-codex",
+    "permission_mode": "default",
+    "turn_id": "turn_2",
+    "tool_name": "Bash",
+    "tool_use_id": "call_bash_1",
+    "tool_input": { "command": "npm test" },
+    "tool_response": "ok"
+  },
+  "documented_stop": {
+    "session_id": "codex-sess-001",
+    "transcript_path": null,
+    "cwd": "/workspace/demo",
+    "hook_event_name": "Stop",
+    "model": "gpt-5.1-codex",
+    "permission_mode": "default",
+    "turn_id": "turn_2",
+    "stop_hook_active": false,
+    "last_assistant_message": "Done."
+  },
+  "documented_session_end": {
+    "session_id": "codex-sess-001",
+    "transcript_path": null,
+    "cwd": "/workspace/demo",
+    "hook_event_name": "SessionEnd",
+    "model": "gpt-5.1-codex",
+    "reason": "other"
+  }
+}

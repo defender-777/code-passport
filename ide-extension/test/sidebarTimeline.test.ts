@@ -288,6 +288,9 @@ describe("renderSidebarHtml agent integration section", () => {
           detected: true,
           mode: "automatic",
           health: { status: "ready", detail: "Claude Code hooks are installed" },
+          eventCapture: "authorized_hook",
+          lineAttribution: "observed_line_scopes",
+          validatedScopeEvents: 0,
           supportedEventTypes: ["SessionStart", "PostToolUse"],
           capturedEvents: 3,
           pendingEvents: 1,
@@ -304,6 +307,9 @@ describe("renderSidebarHtml agent integration section", () => {
           detected: false,
           mode: "unsupported",
           health: { status: "unavailable", detail: "no authorized interface" },
+          eventCapture: "unsupported",
+          lineAttribution: "unsupported",
+          validatedScopeEvents: 0,
           supportedEventTypes: [],
           capturedEvents: 0,
           pendingEvents: 0,
@@ -324,5 +330,83 @@ describe("renderSidebarHtml agent integration section", () => {
     expect(html).toContain("Cursor");
     expect(html).toContain("unsupported");
     expect(html).toContain("codePassport.manageAgentIntegrations");
+    expect(html).toContain("Event capture: Automatic hook capture (opt-in)");
+    expect(html).toContain("Activity recorded — line attribution unknown");
+    expect(html).toContain("Unsupported integration");
+    expect(html).toContain("Line attribution unavailable");
+    expect(html).toContain("Provenance: server verification flow only");
+  });
+
+  it("distinguishes validated observed scopes, developer confirmation and trust review", () => {
+    const state = baseState({
+      agentIntegrations: [
+        {
+          agentName: "claude-code",
+          displayName: "Claude Code",
+          enabled: true,
+          detected: true,
+          mode: "automatic",
+          health: { status: "ready" },
+          eventCapture: "authorized_hook",
+          lineAttribution: "observed_line_scopes",
+          validatedScopeEvents: 2,
+          supportedEventTypes: ["PostToolUse"],
+          capturedEvents: 2,
+          pendingEvents: 0,
+          activeSessions: [],
+          lastCapturedAt: null,
+          lastError: null,
+          limitations: [],
+          setupDetail: null,
+        },
+        {
+          agentName: "openai-codex",
+          displayName: "OpenAI Codex",
+          enabled: true,
+          detected: true,
+          mode: "automatic",
+          health: { status: "ready" },
+          eventCapture: "authorized_hook",
+          lineAttribution: "developer_confirmed_only",
+          validatedScopeEvents: 0,
+          supportedEventTypes: ["PostToolUse"],
+          capturedEvents: 1,
+          pendingEvents: 0,
+          activeSessions: [],
+          lastCapturedAt: null,
+          lastError: null,
+          limitations: [],
+          setupDetail: null,
+        },
+        {
+          agentName: "github-copilot",
+          displayName: "GitHub Copilot",
+          enabled: true,
+          detected: true,
+          mode: "confirmation",
+          health: { status: "ready" },
+          eventCapture: "developer_confirmed",
+          lineAttribution: "developer_confirmed_only",
+          validatedScopeEvents: 0,
+          supportedEventTypes: [],
+          capturedEvents: 0,
+          pendingEvents: 0,
+          activeSessions: [],
+          lastCapturedAt: null,
+          lastError: null,
+          limitations: [],
+          setupDetail: null,
+        },
+      ],
+    });
+    const html = renderSidebarHtml(state, "nonce-confidence");
+    expect(html).toContain("Validated observed scopes: Observed AI activity");
+    expect(html).toContain(
+      "Automatic hook capture (opt-in; trust review required)",
+    );
+    expect(html).toContain("Event capture: Developer-confirmed activity");
+    expect(html).toContain("Line attribution: Developer-confirmed line attribution only");
+    expect(html).not.toContain("Verified authorship");
+    expect(html).not.toContain("high confidence");
   });
 });

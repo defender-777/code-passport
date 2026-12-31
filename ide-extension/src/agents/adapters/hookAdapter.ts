@@ -44,6 +44,7 @@ export class HookSpoolAdapter implements AgentAdapter {
   readonly declaration: AgentCapabilityDeclaration;
   private workspaceRoot: string | null = null;
   private reader?: JsonlSpoolReader;
+  private awaitAck = false;
 
   constructor(private readonly config: HookSpoolAdapterConfig) {
     this.declaration = config.declaration;
@@ -59,6 +60,7 @@ export class HookSpoolAdapter implements AgentAdapter {
     this.reader = this.workspaceRoot
       ? new JsonlSpoolReader(spoolPath(this.workspaceRoot, this.config.spoolFile))
       : undefined;
+    this.awaitAck = false;
   }
 
   async poll(): Promise<AgentActivityInput[]> {
@@ -77,7 +79,24 @@ export class HookSpoolAdapter implements AgentAdapter {
         // A malformed hook record must not block the rest of the spool.
       }
     }
+    if (records.length > 0) {
+      if (inputs.length === 0) {
+        // Malformed or unsupported records with no event to persist may be
+        // safely skipped; otherwise the offset commits only after ack.
+        this.reader.commit();
+        this.awaitAck = false;
+      } else {
+        this.awaitAck = true;
+      }
+    }
     return inputs;
+  }
+
+  acknowledgePoll(): void {
+    if (this.awaitAck) {
+      this.reader?.commit();
+      this.awaitAck = false;
+    }
   }
 
   async health(): Promise<AgentIntegrationHealth> {
@@ -88,10 +107,16 @@ export class HookSpoolAdapter implements AgentAdapter {
     if (!this.workspaceRoot) {
       return { status: "needs_setup", detail: "Open a repository workspace to configure hooks" };
     }
-    const config = await readJsonConfig(
-      path.join(this.workspaceRoot, this.config.configRelativePath),
-    );
+    let config: Record<string, unknown> | null = null;
+    try {
+      config = await readJsonConfig(
+        path.join(this.workspaceRoot, this.config.configRelativePath),
+      );
+    } catch (error) {
+      return { status: "error", detail: (error as Error).message };
+    }
     const configured =
+      config !== null &&
       configHasHookCommand(config, this.config.hookCommand) &&
       existsSync(hookScriptPath(this.workspaceRoot, this.config.scriptName));
     return configured
@@ -118,5 +143,6 @@ export class HookSpoolAdapter implements AgentAdapter {
 
   dispose(): void {
     this.reader?.reset();
+    this.awaitAck = false;
   }
 }

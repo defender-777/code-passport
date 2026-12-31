@@ -157,7 +157,7 @@ describe("Claude Code hook adapter", () => {
     expect(parsed?.affectedPaths).toEqual(["src/app.ts"]);
     expect(parsed?.agentSessionId).toBe("claude-session-1");
     expect(parsed?.modelId).toBe("claude-sonnet-4-5");
-    expect(parsed?.sourceEventId).toBe("claude-session-1:toolu_1");
+    expect(parsed?.sourceEventId).toBe("claude-session-1:PostToolUse:Edit:toolu_1");
     expect(parsed?.eventKind).toBe("file-edit");
 
     expect(
@@ -227,6 +227,10 @@ describe("Claude Code hook adapter", () => {
     expect(inputs[0].classification).toBe("DIRECT_AGENT_EVENT");
     expect(inputs[0].affectedPaths).toEqual(["src/new.ts"]);
     expect(inputs[0].lineScopesByPath?.["src/new.ts"]?.[0].line_hashes).toHaveLength(3);
+    // The spool offsets stay uncommitted until the manager acknowledges the
+    // poll, so a crash before queue acceptance replays the same event.
+    expect((await adapter.poll()).length).toBe(1);
+    adapter.acknowledgePoll();
     expect(await adapter.poll()).toEqual([]);
   });
 });
@@ -270,20 +274,20 @@ describe("Codex hook adapter", () => {
     const parsed = parseCodexHookRecord(JSON.parse(spoolText.trim()), root);
     expect(parsed?.agentName).toBe("openai-codex");
     expect(parsed?.affectedPaths).toEqual(["src/codex.ts"]);
-    expect(parsed?.sourceEventId).toBe("codex-sess:call_1");
+    expect(parsed?.sourceEventId).toBe("codex-sess:PostToolUse:apply_patch:call_1");
     expect(parsed?.modelId).toBe("gpt-5.1");
 
-    expect(
-      parseCodexHookRecord(
-        {
-          hook_event_name: "PostToolUse",
-          session_id: "codex-sess",
-          tool_name: "Bash",
-          tool_input: { command: "echo hi" },
-        },
-        root,
-      ),
-    ).toBeNull();
+    const metadataOnly = parseCodexHookRecord(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "codex-sess",
+        tool_name: "Bash",
+        tool_input: { command: "echo hi" },
+      },
+      root,
+    );
+    expect(metadataOnly?.eventKind).toBe("tool-activity");
+    expect(metadataOnly?.affectedPaths).toEqual([]);
   });
 });
 

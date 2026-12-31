@@ -18,6 +18,25 @@ export type AttributionConfidence = "high" | "medium" | "low" | "none";
 
 export type AgentEvidenceMode = "automatic" | "confirmation";
 
+export type EventCaptureConfidence =
+  | "authorized_hook"
+  | "developer_confirmed"
+  | "unsupported";
+
+export type LineAttributionConfidence =
+  | "observed_line_scopes"
+  | "developer_confirmed_only"
+  | "unsupported";
+
+export interface AgentConfidenceModel {
+  /** Confidence that the authorized integration reported the event itself. */
+  eventCapture: EventCaptureConfidence;
+  /** Whether this integration can provide validated line-level attribution. */
+  lineAttribution: LineAttributionConfidence;
+  /** Provenance verification always stays with the server verification flow. */
+  provenanceVerification: "server_verification_only";
+}
+
 export interface AgentIntegrationHealth {
   status: "ready" | "needs_setup" | "unavailable" | "error";
   detail?: string;
@@ -54,6 +73,8 @@ export interface AgentCapabilityDeclaration {
   readonly integrationLimitations: readonly string[];
   /** How this integration can contribute evidence. */
   readonly evidenceModes?: readonly AgentEvidenceMode[];
+  /** Separate event-capture, line-attribution and provenance confidence. */
+  readonly confidence?: AgentConfidenceModel;
 }
 
 export interface AgentDetectionResult {
@@ -105,6 +126,11 @@ export interface AgentAdapter {
   initialize?(context: AgentAdapterContext): Promise<void> | void;
   /** Polls authorized events captured outside the extension (e.g. hooks). */
   poll?(): Promise<AgentActivityInput[]> | AgentActivityInput[];
+  /**
+   * Called after the manager has durably processed every event returned by
+   * poll(); only then may a hook spool advance its committed offset.
+   */
+  acknowledgePoll?(): Promise<void> | void;
   /** Reports the integration's current user-visible health. */
   health?(): Promise<AgentIntegrationHealth> | AgentIntegrationHealth;
   /** Installs the documented hook/config for this workspace (opt-in). */

@@ -51,6 +51,7 @@ import {
   buildConfirmedLineScope,
   buildLineScopes,
   parseLineRanges,
+  type AttributionRevisionPayload,
 } from "./core/attribution";
 import {
   AttributionQueue,
@@ -123,6 +124,97 @@ function attributionChangeKind(
   return "modified";
 }
 
+export interface AttributionSubmissionApi {
+  submitAttributionRevision(
+    token: string,
+    payload: AttributionRevisionPayload,
+  ): Promise<{ revision_id: string }>;
+  getCurrentUser?(token: string): Promise<{ email?: string; username?: string }>;
+}
+
+export interface AttributionSubmissionAuth {
+  getAccountKey(): string | null;
+  getValidToken(): Promise<string | null>;
+  createApiClient(): AttributionSubmissionApi;
+  handleUnauthorized(): Promise<void>;
+}
+
+function deferredAttributionOutcome(): AttributionSubmitOutcome {
+  return {
+    ok: false,
+    retryable: true,
+    deferred: true,
+    status: 0,
+    error: "Account changed during authentication; attribution submission deferred",
+  };
+}
+
+function identityMatchesAccount(
+  accountKey: string,
+  user: { email?: string; username?: string },
+): boolean {
+  const expected = accountKey.trim().toLowerCase();
+  return [user.email, user.username].some(
+    (value) =>
+      typeof value === "string" && value.trim().toLowerCase() === expected,
+  );
+}
+
+/**
+ * Submits one attribution revision bound to its originating account.
+ *
+ * The expected account is checked before and after asynchronous token and
+ * identity resolution. An authenticated-user lookup binds the token itself
+ * to the expected account when available, so a revision queued by account A
+ * is never submitted with account B's token; an account switch returns a
+ * deferred outcome instead of a permanent failure.
+ */
+export async function submitAttributionForAccount(
+  payload: AttributionRevisionPayload,
+  expectedAccountKey: string,
+  auth: AttributionSubmissionAuth,
+): Promise<AttributionSubmitOutcome> {
+  if (!expectedAccountKey || auth.getAccountKey() !== expectedAccountKey) {
+    return deferredAttributionOutcome();
+  }
+  const token = await auth.getValidToken();
+  if (auth.getAccountKey() !== expectedAccountKey) {
+    return deferredAttributionOutcome();
+  }
+  if (!token) {
+    return { ok: false, retryable: true, status: 0, error: "Not connected" };
+  }
+  const api = auth.createApiClient();
+  try {
+    if (typeof api.getCurrentUser === "function") {
+      const user = await api.getCurrentUser(token);
+      if (
+        auth.getAccountKey() !== expectedAccountKey ||
+        !identityMatchesAccount(expectedAccountKey, user)
+      ) {
+        return deferredAttributionOutcome();
+      }
+    } else if (auth.getAccountKey() !== expectedAccountKey) {
+      return deferredAttributionOutcome();
+    }
+    const result = await api.submitAttributionRevision(token, payload);
+    return { ok: true, retryable: false, revisionId: result.revision_id };
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 401) {
+        await auth.handleUnauthorized();
+      }
+      return {
+        ok: false,
+        retryable: isRetryableAttributionStatus(error.status),
+        status: error.status,
+        error: error.message,
+      };
+    }
+    return { ok: false, retryable: true, status: 0, error: errorMessage(error) };
+  }
+}
+
 export class PassportController implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<PassportState>();
   readonly onDidChange = this.emitter.event;
@@ -181,7 +273,7 @@ export class PassportController implements vscode.Disposable {
           await this.context.workspaceState.update(key, value);
         },
       },
-      (payload) => this.submitAttributionPayload(payload),
+      (payload, accountKey) => this.submitAttributionPayload(payload, accountKey),
     );
     const storage = {
       get: <T>(
@@ -1850,32 +1942,17 @@ export class PassportController implements vscode.Disposable {
     return connection.email ?? connection.username ?? null;
   }
 
-  /** Submits one queued attribution revision and classifies the outcome. */
+  /** Submits one queued attribution revision bound to its account. */
   private async submitAttributionPayload(
     payload: Parameters<AttributionQueue["enqueue"]>[0],
+    expectedAccountKey: string,
   ): Promise<AttributionSubmitOutcome> {
-    const token = await this.auth.getValidToken();
-    if (!token) {
-      return { ok: false, retryable: true, status: 0, error: "Not connected" };
-    }
-    const api = this.auth.createApiClient();
-    try {
-      const result = await api.submitAttributionRevision(token, payload);
-      return { ok: true, retryable: false, revisionId: result.revision_id };
-    } catch (error) {
-      if (error instanceof ApiError) {
-        if (error.status === 401) {
-          await this.auth.handleUnauthorized();
-        }
-        return {
-          ok: false,
-          retryable: isRetryableAttributionStatus(error.status),
-          status: error.status,
-          error: error.message,
-        };
-      }
-      return { ok: false, retryable: true, status: 0, error: errorMessage(error) };
-    }
+    return submitAttributionForAccount(payload, expectedAccountKey, {
+      getAccountKey: () => this.attributionAccountKey(),
+      getValidToken: () => this.auth.getValidToken(),
+      createApiClient: () => this.auth.createApiClient(),
+      handleUnauthorized: () => this.auth.handleUnauthorized(),
+    });
   }
 
   /**
@@ -1949,9 +2026,9 @@ export class PassportController implements vscode.Disposable {
     }
     this.attributionQueue.setAccount(account);
     const result = await this.attributionQueue.flush();
-    if (result.submitted > 0 || result.dropped > 0) {
+    if (result.submitted > 0 || result.dropped > 0 || result.deferred > 0) {
       this.logger.info(
-        `Attribution queue: ${result.submitted} submitted, ${result.remaining} pending, ${result.dropped} dropped`,
+        `Attribution queue: ${result.submitted} submitted, ${result.remaining} pending, ${result.deferred} deferred, ${result.dropped} dropped`,
       );
     }
   }

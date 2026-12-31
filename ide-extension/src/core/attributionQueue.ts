@@ -35,6 +35,7 @@ interface AttributionQueueState {
 export interface AttributionSubmitOutcome {
   ok: boolean;
   retryable: boolean;
+  deferred?: boolean;
   status?: number;
   revisionId?: string;
   error?: string;
@@ -42,12 +43,14 @@ export interface AttributionSubmitOutcome {
 
 export type AttributionSubmitter = (
   payload: AttributionRevisionPayload,
+  accountKey: string,
 ) => Promise<AttributionSubmitOutcome>;
 
 export interface AttributionFlushResult {
   submitted: number;
   remaining: number;
   skippedOtherAccount: number;
+  deferred: number;
   dropped: number;
 }
 
@@ -231,6 +234,7 @@ export class AttributionQueue {
       submitted: 0,
       remaining: this.state.items.length,
       skippedOtherAccount: 0,
+      deferred: 0,
       dropped: 0,
     };
     if (this.processing) {
@@ -240,7 +244,12 @@ export class AttributionQueue {
     try {
       const now = this.now();
       const remaining: QueuedAttributionRevision[] = [];
+      let stopForDeferred = false;
       for (const item of this.state.items) {
+        if (stopForDeferred) {
+          remaining.push(item);
+          continue;
+        }
         if (!this.accountKey || item.accountKey !== this.accountKey) {
           result.skippedOtherAccount += 1;
           remaining.push(item);
@@ -254,9 +263,20 @@ export class AttributionQueue {
           remaining.push(item);
           continue;
         }
-        const outcome = await this.submitter(item.payload);
+        const outcome = await this.submitter(item.payload, item.accountKey);
         if (outcome.ok) {
           result.submitted += 1;
+          continue;
+        }
+        if (outcome.deferred) {
+          // The submission context changed before or during authentication
+          // (for example the active account switched). Keep the entry
+          // untouched — no attempt increment, no backoff/eviction — and stop
+          // this flush pass so nothing else is attempted under a changed
+          // account. The original account can submit it on its next flush.
+          result.deferred += 1;
+          remaining.push(item);
+          stopForDeferred = true;
           continue;
         }
         if (!outcome.retryable) {

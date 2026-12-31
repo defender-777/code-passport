@@ -385,3 +385,91 @@ def test_identical_snapshots_with_different_attribution_stay_account_scoped(clie
     line_c = scorecard_c["result"]["attribution"]["line_attribution"]
     assert line_c["present"] is False
     assert scorecard_c["result"]["attribution"]["claim"] == "unknown"
+
+
+def test_mixed_human_and_ai_line_attribution_remains_unknown(client):
+    create_account(client)
+    token = client.post(
+        "/api/auth/login",
+        json={"email": "owner@example.com", "password": "correct-horse-battery-staple"},
+    ).json()["data"]["access_token"]
+    headers = headers_for(client, "owner@example.com")
+    path = "src/math_utils.py"
+    human_lines = ["def add(a, b):", "    return a + b"]
+    ai_lines = ["def multiply(a, b):", "    return a * b"]
+    lines = [*human_lines, *ai_lines]
+    artifact = create_artifact(client, token, "\n".join(lines))
+    session = linked_session(client, token, artifact["id"])
+
+    attribution.submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            {
+                **attribution.file_event(
+                    session["id"],
+                    "evt-file-mixed-0001",
+                    path,
+                    attribution.file_digest(lines),
+                ),
+                "artifact_id": artifact["id"],
+            },
+            attribution.confirmation_event(
+                session["id"],
+                "evt-confirm-mixed-0002",
+                path,
+                human_lines,
+                attribution="human",
+                start_line=1,
+                digest=attribution.file_digest(lines),
+            ),
+            attribution.agent_event(
+                session["id"],
+                "evt-agent-mixed-0003",
+                path,
+                scopes=attribution.line_scopes(path, ai_lines, start_line=3),
+                classification="USER_CONFIRMED_AGENT_ACTIVITY",
+            ),
+        ],
+    )
+    captured = attribution.capture(
+        client,
+        headers,
+        session["id"],
+        path,
+        lines,
+        commit_sha=attribution.COMMIT_1,
+        change_kind="created",
+    )
+    assert captured.status_code == 201, captured.text
+    revision = captured.json()["data"]
+    region_types = {region["contribution_type"] for region in revision["regions"]}
+    assert {"human_written", "ai_generated"} <= region_types
+    assert {region["provenance"] for region in revision["regions"]} <= {
+        "user_confirmed",
+        "verified",
+    }
+    for region in revision["regions"]:
+        if region["contribution_type"] in {"human_written", "human_modified"}:
+            assert region["provenance"] == "user_confirmed"
+        if region["contribution_type"] == "ai_generated":
+            assert region["provenance"] == "user_confirmed"
+
+    scorecard = generate_scorecard(client, token, artifact["id"])
+    result = scorecard["result"]
+    claim = result["attribution"]
+    line_attr = claim["line_attribution"]
+    counts = line_attr["contribution_lines"]
+
+    assert line_attr["classification"] == "collaborative"
+    assert claim["claim"] == "unknown"
+    assert claim["basis"] == "mixed_line_level_attribution"
+    assert counts["human_written"] + counts["human_modified"] > 0
+    assert counts["ai_generated"] > 0
+    assert claim["verified"] is False
+    assert line_attr["verified"] is False
+    assert "verified" not in line_attr["provenance_counts"]
+    # The mixed-evidence path is only exercised when agent activity is linked
+    # to this artifact's contribution paths.
+    assert claim["agent_activity"]["linked_events"] >= 1

@@ -380,3 +380,84 @@ describe("AttributionQueue account-safe deduplication", () => {
     expect(submitter).toHaveBeenCalledTimes(3);
   });
 });
+
+
+describe("AttributionQueue account-bound submissions", () => {
+  it("passes the originating account key to the submitter", async () => {
+    const submitter = vi.fn<AttributionSubmitter>().mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(new MemoryStorage(), submitter);
+    await queue.enqueue(payload(), ACCOUNT_A);
+    queue.setAccount(ACCOUNT_A);
+    await queue.flush();
+    expect(submitter).toHaveBeenCalledWith(
+      expect.objectContaining({ relative_path: "src/app.ts" }),
+      ACCOUNT_A,
+    );
+  });
+
+  it("keeps a deferred account-switch entry untouched for a later flush", async () => {
+    const storage = new MemoryStorage();
+    const submitter = vi
+      .fn<AttributionSubmitter>()
+      .mockResolvedValueOnce({
+        ok: false,
+        retryable: true,
+        deferred: true,
+        status: 0,
+        error: "account changed",
+      })
+      .mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(storage, submitter);
+    await queue.enqueue(payload(), ACCOUNT_A);
+    queue.setAccount(ACCOUNT_A);
+
+    const first = await queue.flush();
+    expect(first.submitted).toBe(0);
+    expect(first.deferred).toBe(1);
+    expect(first.dropped).toBe(0);
+    expect(first.remaining).toBe(1);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(1);
+
+    const stored = storage.get<{
+      items: Array<{ attempts: number; nextAttemptAt?: string }>;
+    }>("codePassport.attributionQueue.v1", { items: [] });
+    expect(stored.items[0].attempts).toBe(0);
+    expect(stored.items[0].nextAttemptAt).toBeUndefined();
+
+    // The original account's next flush submits it without an attempt penalty.
+    const second = await queue.flush();
+    expect(second.submitted).toBe(1);
+    expect(second.remaining).toBe(0);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(0);
+    expect(submitter).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops the current flush pass after a deferred entry", async () => {
+    const storage = new MemoryStorage();
+    const submitter = vi
+      .fn<AttributionSubmitter>()
+      .mockResolvedValueOnce({
+        ok: false,
+        retryable: true,
+        deferred: true,
+        status: 0,
+        error: "account changed",
+      })
+      .mockResolvedValue(okOutcome());
+    const queue = new AttributionQueue(storage, submitter);
+    await queue.enqueue(payload({ relative_path: "src/one.ts" }), ACCOUNT_A);
+    await queue.enqueue(payload({ relative_path: "src/two.ts" }), ACCOUNT_A);
+    queue.setAccount(ACCOUNT_A);
+
+    const first = await queue.flush();
+    expect(first.submitted).toBe(0);
+    expect(first.deferred).toBe(1);
+    expect(first.remaining).toBe(2);
+    expect(submitter).toHaveBeenCalledTimes(1);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(2);
+
+    const second = await queue.flush();
+    expect(second.submitted).toBe(2);
+    expect(queue.pendingCount(ACCOUNT_A)).toBe(0);
+  });
+});

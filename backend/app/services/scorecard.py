@@ -667,6 +667,14 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "bound to this exact artifact content hash. The model identity remains "
             "provider-reported, not independently verified."
         )
+    elif line_human and line_ai:
+        claim = "unknown"
+        basis = "mixed_line_level_attribution"
+        notes.append(
+            "Line-level attribution evidence records both human and AI authors "
+            "for these lines. A mixed contribution keeps the artifact-level "
+            "claim unknown."
+        )
     elif linked:
         claim = "agent_assisted"
         basis = "linked_agent_activity"
@@ -683,14 +691,6 @@ def _attribution_claim(snapshot: dict[str, Any]) -> dict[str, Any]:
             "(HUMAN_ONLY). The declaration is recorded by the submission workflow "
             "and is not independently verified; it is not inferred from the "
             "absence of AI evidence."
-        )
-    elif line_human and line_ai:
-        claim = "unknown"
-        basis = "mixed_line_level_attribution"
-        notes.append(
-            "Line-level attribution evidence records both human and AI authors "
-            "for these lines. A mixed contribution keeps the artifact-level "
-            "claim unknown."
         )
     elif (
         line_human

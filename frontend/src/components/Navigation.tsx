@@ -33,6 +33,7 @@ export default function Navigation() {
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href={dashboardHref}>Dashboard</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/workspace">Workspace</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/verification">Verification</Link>
+            <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/scorecard">Scorecard</Link>
             <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/investigate">Investigate</Link>
             {canReview && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/review">Review queue</Link>}
             {role === "admin" && <Link className="text-sm font-medium text-slate-300 transition hover:text-cyan-200" href="/admin/dashboard">Admin</Link>}

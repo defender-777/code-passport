@@ -428,6 +428,206 @@ export async function submitDevelopmentPassport(passportId: string): Promise<Dev
   return request(`/api/development-passports/${encodeURIComponent(passportId)}/submit`, { method: "POST" });
 }
 
+export interface ScorecardEvidenceReference {
+  kind: string;
+  reference: string;
+  detail: string;
+}
+
+export interface ScorecardCriterion {
+  key: string;
+  title: string;
+  score: number;
+  max_score: number;
+  status: string;
+  reason: string;
+  evidence: ScorecardEvidenceReference[];
+  missing_requirements: string[];
+}
+
+export interface ScorecardDimension {
+  key: string;
+  title: string;
+  weight: number;
+  score: number;
+  max_score: number;
+  provenance_status: string;
+  reason: string;
+  evidence: ScorecardEvidenceReference[];
+  missing_requirements: string[];
+  criteria_with_evidence: number;
+  criteria_total: number;
+  criteria: ScorecardCriterion[];
+}
+
+export interface ScorecardOverall {
+  score: number | null;
+  max_score: number;
+  classification: string;
+  evidence_completeness: {
+    criteria_total: number;
+    criteria_with_evidence: number;
+    dimensions_with_evidence: number;
+    dimensions_total: number;
+    ratio: number;
+  };
+  insufficient_evidence: boolean;
+  insufficient_reasons: string[];
+  gating_failures: string[];
+}
+
+export interface ScorecardWarning {
+  code: string;
+  severity: string;
+  message: string;
+}
+
+export interface ScorecardAction {
+  code: string;
+  action: string;
+  reason: string;
+}
+
+export interface ScorecardResult {
+  schema_version: string;
+  scoring_definition_version: string;
+  snapshot_digest: string;
+  result_digest: string;
+  evaluated_at: string;
+  overall: ScorecardOverall;
+  dimensions: ScorecardDimension[];
+  warnings: ScorecardWarning[];
+  recommended_actions: ScorecardAction[];
+  attribution: {
+    claim: "human_authored" | "agent_assisted" | "ai_generated" | "unknown";
+    basis: string;
+    verified: boolean;
+    notes: string[];
+    agent_activity: {
+      total_events: number;
+      linked_events: number;
+      unlinked_events: number;
+      direct_events: number;
+      user_confirmed_events: number;
+      inferred_events: number;
+    };
+    model: { known: boolean; id: string | null; source: string | null };
+    file_activity_recorded: boolean;
+    human_authorship_declared: boolean;
+    artifact_linkage: {
+      bound_generation_record: boolean;
+      linked_agent_events: number;
+      artifact_linked_events: number;
+    };
+  };
+  test_summary: {
+    relevant_runs: number;
+    unrelated_runs: number;
+    failed_relevant_runs: number;
+    untrusted_runs: number;
+    invalid_runs: number;
+    unverifiable_runs: number;
+    untrusted_event_ids: string[];
+    unrelated_reasons: Record<string, number>;
+    contribution_basis: string;
+    contribution_commit_shas: string[];
+  };
+  navigation: {
+    artifact_id: string | null;
+    passport_id: string | null;
+    development_passport_id: string | null;
+    session_ids: string[];
+    commit_shas: string[];
+    test_event_ids: string[];
+    agent_event_ids: string[];
+    attestation_id: string | null;
+    reviewer_id: string | null;
+    generation_record_id: string | null;
+  };
+  limitations: string[];
+}
+
+export interface Scorecard {
+  id: string;
+  subject_key: string;
+  artifact_id: string | null;
+  development_passport_id: string | null;
+  requested_by: string;
+  snapshot_digest: string;
+  overall_score: number | null;
+  classification: string;
+  evidence_completeness: number;
+  scoring_definition_version: string;
+  created_at: string;
+  result: ScorecardResult;
+  evidence_changed: boolean;
+  current_snapshot_digest: string | null;
+  reused: boolean;
+}
+
+export interface ScorecardSummary {
+  id: string;
+  snapshot_digest: string;
+  overall_score: number | null;
+  classification: string;
+  evidence_completeness: number;
+  scoring_definition_version: string;
+  created_at: string;
+}
+
+export interface ScorecardPage {
+  items: ScorecardSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export async function generateArtifactScorecard(artifactId: string): Promise<Scorecard> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}/scorecard`, { method: "POST" });
+}
+
+export async function getArtifactScorecard(artifactId: string): Promise<Scorecard> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}/scorecard`);
+}
+
+export async function recalculateArtifactScorecard(artifactId: string): Promise<Scorecard> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}/scorecard/recalculate`, { method: "POST" });
+}
+
+export async function listArtifactScorecards(artifactId: string, limit = 20, offset = 0): Promise<ScorecardPage> {
+  return request(`/api/artifacts/${encodeURIComponent(artifactId)}/scorecard/history?limit=${limit}&offset=${offset}`);
+}
+
+export async function generateDevelopmentPassportScorecard(passportId: string): Promise<Scorecard> {
+  return request(`/api/development-passports/${encodeURIComponent(passportId)}/scorecard`, { method: "POST" });
+}
+
+export async function getDevelopmentPassportScorecard(passportId: string): Promise<Scorecard> {
+  return request(`/api/development-passports/${encodeURIComponent(passportId)}/scorecard`);
+}
+
+export async function recalculateDevelopmentPassportScorecard(passportId: string): Promise<Scorecard> {
+  return request(`/api/development-passports/${encodeURIComponent(passportId)}/scorecard/recalculate`, { method: "POST" });
+}
+
+export async function listDevelopmentPassportScorecards(passportId: string, limit = 20, offset = 0): Promise<ScorecardPage> {
+  return request(`/api/development-passports/${encodeURIComponent(passportId)}/scorecard/history?limit=${limit}&offset=${offset}`);
+}
+
+export async function getScorecard(scorecardId: string): Promise<Scorecard> {
+  return request(`/api/scorecards/${encodeURIComponent(scorecardId)}`);
+}
+
+export interface ScorecardDimensionExplanation {
+  scorecard_id: string;
+  snapshot_digest: string;
+  scoring_definition_version: string;
+  dimension: ScorecardDimension;
+}
+
+export async function getScorecardDimension(scorecardId: string, dimensionKey: string): Promise<ScorecardDimensionExplanation> {
+  return request(`/api/scorecards/${encodeURIComponent(scorecardId)}/dimensions/${encodeURIComponent(dimensionKey)}`);
+}
 
 export type InvestigationType = "commit" | "file" | "bug_description" | "regression";
 

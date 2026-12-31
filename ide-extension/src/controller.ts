@@ -41,9 +41,13 @@ import {
 } from "./core/types";
 import { Logger } from "./logging/output";
 import { AgentCapabilityRegistry } from "./agents/registry";
+import { AgentIntegrationManager } from "./agents/manager";
 import { CopilotAdapter } from "./agents/adapters/copilot";
 import { ContinueAdapter } from "./agents/adapters/continue";
 import { CursorAdapter } from "./agents/adapters/cursor";
+import { ClaudeCodeAdapter } from "./agents/adapters/claudeCode";
+import { CodexAdapter } from "./agents/adapters/codex";
+import type { AgentActivityInput, AgentAdapter } from "./agents/types";
 import { FileActivityTracker, RepoService } from "./repo/repoService";
 import {
   attributionFileDigest,
@@ -225,6 +229,7 @@ export class PassportController implements vscode.Disposable {
   private readonly queue: EvidenceQueue;
   private readonly gitCollector: GitEvidenceCollector;
   private readonly agentRegistry = new AgentCapabilityRegistry();
+  private readonly agentIntegrationManager: AgentIntegrationManager;
   private readonly attributionQueue: AttributionQueue;
   private readonly commandRunner: CommandRunner;
   private readonly pendingTaskStarts = new Map<object, PendingTaskStart>();
@@ -250,6 +255,8 @@ export class PassportController implements vscode.Disposable {
     this.agentRegistry.register(CopilotAdapter);
     this.agentRegistry.register(ContinueAdapter);
     this.agentRegistry.register(new CursorAdapter());
+    this.agentRegistry.register(new ClaudeCodeAdapter());
+    this.agentRegistry.register(new CodexAdapter());
     this.tracker = new FileActivityTracker(this.repoService, {
       getHashFileContents: () => readConfig().hashFileContents,
       getExcludedPatterns: () => readConfig().excludedPaths,
@@ -290,6 +297,18 @@ export class PassportController implements vscode.Disposable {
       { isExcluded: (path) => isExcluded(path, readConfig().excludedPaths) },
       logger,
     );
+    this.agentIntegrationManager = new AgentIntegrationManager(this.agentRegistry, {
+      storage,
+      getWorkspaceRoot: () => this.state?.repo?.root ?? null,
+      canCapture: () => Boolean(this.state?.session),
+      getCaptureWindowStart: () => {
+        const startedAt = this.state?.session?.startedAt;
+        const parsed = startedAt ? Date.parse(startedAt) : NaN;
+        return Number.isFinite(parsed) ? parsed : null;
+      },
+      record: (input, adapter) => this.recordAutomaticAgentActivity(input, adapter),
+      onChange: () => this.refreshAgentIntegrationState(),
+    });
     this.commandRunner = (command, cwd, timeoutMs) =>
       this.runCommandDiscardingOutput(command, cwd, timeoutMs);
     const storedOperations = this.readStoredOperations();
@@ -445,6 +464,8 @@ export class PassportController implements vscode.Disposable {
       connection: this.auth.getConnectionState(),
     };
     await this.refreshRepository();
+    await this.agentIntegrationManager.initialize();
+    this.refreshAgentIntegrationState(false);
 
     if (vscode.workspace.workspaceFolders?.length) {
       this.watcher = vscode.workspace.createFileSystemWatcher("**/*");
@@ -489,6 +510,11 @@ export class PassportController implements vscode.Disposable {
           void this.refreshRepositoryQuiet();
         }
       }, 45_000),
+      setInterval(() => {
+        if (!this.disposed) {
+          void this.pollAgentIntegrations();
+        }
+      }, 5_000),
     );
     this.logger.info(
       `Extension initialized (connection: ${this.state.connection.status}, session: ${
@@ -561,6 +587,8 @@ export class PassportController implements vscode.Disposable {
       sourceContentCaptureEnabled: config.captureSourceContent,
     };
     this.emit();
+    await this.agentIntegrationManager.setWorkspaceRoot(repo?.root ?? null);
+    this.refreshAgentIntegrationState(false);
     return repo;
   }
 
@@ -573,6 +601,8 @@ export class PassportController implements vscode.Disposable {
       const previousHeadSha = this.state.repo?.headSha;
       this.state = { ...this.state, repo };
       this.emit();
+      await this.agentIntegrationManager.setWorkspaceRoot(repo?.root ?? null);
+      this.refreshAgentIntegrationState(false);
       if (
         this.state.session &&
         repo &&
@@ -2432,6 +2462,199 @@ export class PassportController implements vscode.Disposable {
     return event;
   }
 
+  /** Updates the sidebar state with current agent-integration views. */
+  private refreshAgentIntegrationState(emit = true): void {
+    this.state = {
+      ...this.state,
+      agentIntegrations: this.agentIntegrationManager.getViews(),
+    };
+    if (emit) {
+      this.emit();
+    }
+  }
+
+  /** Polls hook-backed agent integrations for newly captured activity. */
+  private async pollAgentIntegrations(): Promise<void> {
+    if (this.disposed || !this.state.session) {
+      return;
+    }
+    try {
+      await this.agentIntegrationManager.pollAll();
+    } catch (error) {
+      this.logger.warn("Agent integration polling failed", error);
+    }
+  }
+
+  /**
+   * Records an automatically captured, authorized agent event through the
+   * existing evidence and attribution pipeline. Only adapters with a real
+   * authorized event interface reach this path.
+   */
+  private async recordAutomaticAgentActivity(
+    input: AgentActivityInput,
+    adapter: AgentAdapter,
+  ): Promise<void> {
+    const session = this.state.session;
+    if (!session) {
+      throw new Error("No active development session");
+    }
+    const repo =
+      this.state.repo ??
+      (await this.repoService.detectRepository(readConfig().excludedPaths));
+    let branch = session.branch;
+    let headSha: string | null = session.startCommitSha ?? null;
+    if (repo) {
+      if (repo.identifier !== session.repositoryIdentifier) {
+        throw new Error(
+          "Workspace repository does not match the active development session",
+        );
+      }
+      const fresh = await this.repoService.getBranchAndHead(repo.root);
+      branch = fresh.branch;
+      headSha = fresh.headSha ?? headSha;
+    }
+    const event = this.agentRegistry.normalizer.normalize(
+      input,
+      session,
+      { branch, headSha },
+      { directEventAuthorized: typeof adapter.poll === "function" },
+    );
+    await this.queue.enqueue([event]);
+    await this.recordLocalActivity([event]);
+    const workingSession = { ...session, eventCount: session.eventCount + 1 };
+    await this.saveActiveSession(workingSession);
+    this.state = { ...this.state, session: workingSession };
+    this.refreshEvidenceState();
+    if (repo && input.affectedPaths.length > 0) {
+      await this.enqueueAttributionRevisions(
+        repo.root,
+        input.affectedPaths.map((path) => ({
+          eventType: "file_modified",
+          relativePath: path,
+        })),
+        workingSession,
+        { identifier: session.repositoryIdentifier, branch: branch ?? session.branch, headSha },
+      );
+    }
+    this.refreshAgentIntegrationState();
+    if (this.state.connection.status === "connected") {
+      void this.attemptSync(false, false);
+    }
+  }
+
+  /** Opens a lightweight management view for detected coding agents. */
+  async manageAgentIntegrations(): Promise<void> {
+    const views = this.agentIntegrationManager.getViews();
+    if (!views.length) {
+      void vscode.window.showInformationMessage(
+        "Code Passport: No AI coding-agent integrations are registered.",
+      );
+      return;
+    }
+    const pick = await vscode.window.showQuickPick(
+      views.map((view) => ({
+        label: view.displayName,
+        description: `${view.mode} · ${view.health.status}`,
+        detail: [
+          view.health.detail,
+          `captured ${view.capturedEvents}, pending ${view.pendingEvents}`,
+          view.lastError ? `error: ${view.lastError}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        view,
+      })),
+      {
+        placeHolder: "Code Passport: AI agent integrations (select to manage)",
+        ignoreFocusOut: true,
+      },
+    );
+    if (!pick) {
+      return;
+    }
+    const view = pick.view;
+    const adapter = this.agentRegistry.get(view.agentName);
+    const actions: Array<{
+      label: string;
+      action: "toggle" | "configure" | "refresh";
+    }> = [
+      {
+        label: view.enabled ? "Disable integration" : "Enable integration",
+        action: "toggle",
+      },
+    ];
+    if (adapter?.installHooks) {
+      actions.push({ label: "Configure hooks for this workspace", action: "configure" });
+    }
+    actions.push({ label: "Refresh status", action: "refresh" });
+    const actionPick = await vscode.window.showQuickPick(actions, {
+      placeHolder: `${view.displayName}: choose an action`,
+      ignoreFocusOut: true,
+    });
+    if (!actionPick) {
+      return;
+    }
+    if (actionPick.action === "toggle") {
+      await this.agentIntegrationManager.setEnabled(view.agentName, !view.enabled);
+      this.refreshAgentIntegrationState();
+      return;
+    }
+    if (actionPick.action === "configure") {
+      await this.configureAgentIntegration(view.agentName);
+      return;
+    }
+    await this.agentIntegrationManager.refresh();
+    this.refreshAgentIntegrationState();
+    void vscode.window.showInformationMessage(
+      `Code Passport: ${view.displayName} status refreshed.`,
+    );
+  }
+
+  /** Installs the documented opt-in hooks for a hook-capable agent. */
+  async configureAgentIntegration(agentName?: string): Promise<void> {
+    const candidates = this.agentRegistry
+      .list()
+      .filter((adapter) => Boolean(adapter.installHooks));
+    if (!candidates.length) {
+      void vscode.window.showInformationMessage(
+        "Code Passport: No AI agent integration in this build supports hook setup.",
+      );
+      return;
+    }
+    let selected = agentName;
+    if (!selected) {
+      const pick = await vscode.window.showQuickPick(
+        candidates.map((adapter) => ({
+          label: adapter.declaration.agentName,
+          detail: adapter.declaration.permissionRequirements[0] ?? "",
+        })),
+        {
+          placeHolder: "Which AI coding agent integration should be configured?",
+          ignoreFocusOut: true,
+        },
+      );
+      if (!pick) {
+        return;
+      }
+      selected = pick.label;
+    }
+    const adapter = this.agentRegistry.get(selected);
+    if (!adapter?.installHooks) {
+      throw new Error(`Integration ${selected} has no hook setup`);
+    }
+    const repo = this.state.repo ?? (await this.refreshRepository());
+    const root =
+      repo?.root ??
+      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ??
+      undefined;
+    if (!root) {
+      throw new Error("Open a repository workspace to configure hooks.");
+    }
+    const result = await this.agentIntegrationManager.installHooks(selected, root);
+    this.refreshAgentIntegrationState();
+    void vscode.window.showInformationMessage(`Code Passport: ${result.detail}`);
+  }
+
   /**
    * Test-only seam (mirrors connectWithTestCredentials): injects controlled
    * inputs into the real recording path so the Extension Host E2E can verify
@@ -2632,6 +2855,7 @@ export class PassportController implements vscode.Disposable {
       disposable.dispose();
     }
     this.watcher?.dispose();
+    this.agentIntegrationManager.dispose();
     this.emitter.dispose();
     this.auth.dispose();
   }

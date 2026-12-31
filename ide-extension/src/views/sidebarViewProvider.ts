@@ -327,6 +327,32 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
           : "No server timeline entries loaded yet."
       }</p>`;
 
+  const integrationItems = state.agentIntegrations ?? [];
+  const agentIntegrationsBlock = integrationItems.length
+    ? `<ul class="activity">${integrationItems
+        .map((item) => {
+          const healthClass =
+            item.health.status === "ready"
+              ? "ok"
+              : item.health.status === "needs_setup"
+                ? "pending"
+                : item.health.status === "error"
+                  ? "error"
+                  : "neutral";
+          return `<li>
+            <div class="row"><span class="event">${escapeHtml(item.displayName)}</span>
+            <span class="badge ${healthClass}">${escapeHtml(item.health.status.replace(/_/g, " "))}</span></div>
+            <div class="meta">${escapeHtml(item.mode)} · detected: ${item.detected ? "yes" : "no"} · captured ${item.capturedEvents} · pending ${item.pendingEvents}</div>
+            ${item.health.detail ? `<div class="meta">${escapeHtml(item.health.detail)}</div>` : ""}
+            ${item.lastCapturedAt ? `<div class="meta">last capture ${escapeHtml(formatTime(item.lastCapturedAt))}</div>` : ""}
+            ${item.activeSessions.length ? `<div class="meta">sessions: ${escapeHtml(item.activeSessions.join(", "))}</div>` : ""}
+            ${item.lastError ? `<div class="error">${escapeHtml(item.lastError)}</div>` : ""}
+            ${item.limitations.length ? `<div class="meta">${escapeHtml(item.limitations[0])}</div>` : ""}
+          </li>`;
+        })
+        .join("")}</ul>`
+    : `<p class="muted">No AI coding-agent integrations registered.</p>`;
+
   const linkedArtifactsBlock = timeline.linkedArtifacts.length
     ? `<ul class="issues">${timeline.linkedArtifacts
         .map(
@@ -415,6 +441,13 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
   <h2>Validation &amp; integrity</h2>
   ${validationSection}
   ${linkedArtifactsBlock}
+
+  <h2>AI agent integrations</h2>
+  ${agentIntegrationsBlock}
+  <div class="actions">
+    ${button("Manage AI Agent Integrations", "codePassport.manageAgentIntegrations")}
+    ${button("Configure Hooks", "codePassport.configureAgentIntegration", false, true)}
+  </div>
 
   <h2>Evidence &amp; sync</h2>
   <dl>

@@ -93,6 +93,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   registerCommand(context, logger, "codePassport.confirmAuthorship", () =>
     controller.confirmAuthorship(),
   );
+  registerCommand(context, logger, "codePassport.manageAgentIntegrations", () =>
+    controller.manageAgentIntegrations(),
+  );
+  registerCommand(context, logger, "codePassport.configureAgentIntegration", () =>
+    controller.configureAgentIntegration(),
+  );
   registerCommand(context, logger, "codePassport.createDevelopmentPassport", () =>
     controller.createDevelopmentPassport(),
   );

@@ -16,6 +16,24 @@ export type EvidenceClassification =
 
 export type AttributionConfidence = "high" | "medium" | "low" | "none";
 
+export type AgentEvidenceMode = "automatic" | "confirmation";
+
+export interface AgentIntegrationHealth {
+  status: "ready" | "needs_setup" | "unavailable" | "error";
+  detail?: string;
+}
+
+export interface AgentHookSetupResult {
+  configured: boolean;
+  configPath?: string;
+  scriptPath?: string;
+  detail: string;
+}
+
+export interface AgentAdapterContext {
+  workspaceRoot: string | null;
+}
+
 export interface AgentCapabilityDeclaration {
   /** Canonical agent identifier (slug form, e.g. "github-copilot"). */
   readonly agentName: string;
@@ -34,6 +52,8 @@ export interface AgentCapabilityDeclaration {
   readonly attributionConfidence: AttributionConfidence;
   /** Honest, user-visible limitations of this integration. */
   readonly integrationLimitations: readonly string[];
+  /** How this integration can contribute evidence. */
+  readonly evidenceModes?: readonly AgentEvidenceMode[];
 }
 
 export interface AgentDetectionResult {
@@ -52,6 +72,8 @@ export interface AgentActivityInput {
   readonly conversationId?: string;
   /** Adapter-specific event kind, e.g. "file-edit-confirmed". */
   readonly eventKind: string;
+  /** Stable adapter-native event identifier used for deterministic dedupe. */
+  readonly sourceEventId?: string;
   readonly affectedPaths: readonly string[];
   readonly startedAt?: string;
   readonly completedAt?: string;
@@ -79,4 +101,13 @@ export interface AgentActivityInput {
 export interface AgentAdapter {
   readonly declaration: AgentCapabilityDeclaration;
   detect(): Promise<AgentDetectionResult>;
+  /** Prepares the adapter for this workspace, if the integration needs it. */
+  initialize?(context: AgentAdapterContext): Promise<void> | void;
+  /** Polls authorized events captured outside the extension (e.g. hooks). */
+  poll?(): Promise<AgentActivityInput[]> | AgentActivityInput[];
+  /** Reports the integration's current user-visible health. */
+  health?(): Promise<AgentIntegrationHealth> | AgentIntegrationHealth;
+  /** Installs the documented hook/config for this workspace (opt-in). */
+  installHooks?(workspaceRoot: string): Promise<AgentHookSetupResult>;
+  dispose?(): void;
 }

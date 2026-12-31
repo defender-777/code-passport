@@ -1749,3 +1749,82 @@ def test_explicit_parent_commit_cross_branch_rename_keeps_lineage(client):
         assert region["contribution_type"] == "ai_generated"
         assert region["source_attribution_id"] is not None
     assert "preserved" in [event["event_type"] for event in data["history_events"]]
+
+
+# --- Automatic direct agent events -----------------------------------------
+
+
+def test_direct_agent_hook_line_scopes_attribute_observed_lines_only(client):
+    register(client, "directhook@example.com", "directhookuser")
+    headers = auth(client, "directhook@example.com")
+    session = create_session(client, headers)
+    lines = ["hook_line_one = 1", "hook_line_two = 2", "hook_unknown_line = 3"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-direct-hook-0001",
+                "src/hooked.py",
+                lines[:2],
+                classification="DIRECT_AGENT_EVENT",
+                scopes=line_scopes("src/hooked.py", lines[:2]),
+            )
+        ],
+    )
+    captured = capture(
+        client,
+        headers,
+        session["id"],
+        "src/hooked.py",
+        lines,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert captured.status_code == 201, captured.text
+    data = captured.json()["data"]
+    first = region_for_line(data, 1)
+    second = region_for_line(data, 2)
+    third = region_for_line(data, 3)
+    assert first["contribution_type"] == "ai_generated"
+    assert first["provenance"] == "observed"
+    assert second["contribution_type"] == "ai_generated"
+    assert second["provenance"] == "observed"
+    # A direct hook event does not cover lines it did not name.
+    assert third["contribution_type"] == "unknown"
+    assert third["provenance"] == "unknown"
+
+
+def test_direct_agent_event_without_line_scope_or_content_hash_stays_unknown(client):
+    register(client, "directunscoped@example.com", "directunscopeduser")
+    headers = auth(client, "directunscoped@example.com")
+    session = create_session(client, headers)
+    lines = ["activity_only_one = 1", "activity_only_two = 2"]
+    submit_events(
+        client,
+        headers,
+        session["id"],
+        [
+            agent_event(
+                session["id"],
+                "evt-agent-direct-unscoped-0001",
+                "src/unscoped.py",
+                classification="DIRECT_AGENT_EVENT",
+            )
+        ],
+    )
+    captured = capture(
+        client,
+        headers,
+        session["id"],
+        "src/unscoped.py",
+        lines,
+        commit_sha=COMMIT_1,
+        change_kind="created",
+    )
+    assert captured.status_code == 201, captured.text
+    data = captured.json()["data"]
+    assert region_types(data) == ["unknown"]
+    assert region_for_line(data, 1)["provenance"] == "unknown"

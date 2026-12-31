@@ -19,3 +19,6 @@ out/
 # Test coverage reports
 .coverage
 coverage.xml
+
+# Code Passport local agent hook spool and scripts
+.code-passport/

@@ -275,3 +275,54 @@ describe("renderSidebarHtml timeline sections", () => {
     }
   });
 });
+
+
+describe("renderSidebarHtml agent integration section", () => {
+  it("lists detected agents with honest mode, status, counts and limitations", () => {
+    const state = baseState({
+      agentIntegrations: [
+        {
+          agentName: "claude-code",
+          displayName: "Claude Code",
+          enabled: true,
+          detected: true,
+          mode: "automatic",
+          health: { status: "ready", detail: "Claude Code hooks are installed" },
+          supportedEventTypes: ["SessionStart", "PostToolUse"],
+          capturedEvents: 3,
+          pendingEvents: 1,
+          activeSessions: ["claude-sess-1"],
+          lastCapturedAt: "2026-12-31T10:00:00.000Z",
+          lastError: null,
+          limitations: ["prompt and response content is never collected"],
+          setupDetail: "opt-in hook installation",
+        },
+        {
+          agentName: "cursor",
+          displayName: "Cursor",
+          enabled: true,
+          detected: false,
+          mode: "unsupported",
+          health: { status: "unavailable", detail: "no authorized interface" },
+          supportedEventTypes: [],
+          capturedEvents: 0,
+          pendingEvents: 0,
+          activeSessions: [],
+          lastCapturedAt: null,
+          lastError: null,
+          limitations: ["Cursor exposes no authorized event interface"],
+          setupDetail: null,
+        },
+      ],
+    });
+    const html = renderSidebarHtml(state, "nonce-agents");
+    expect(html).toContain("AI agent integrations");
+    expect(html).toContain("Claude Code");
+    expect(html).toContain("automatic");
+    expect(html).toContain("captured 3");
+    expect(html).toContain("pending 1");
+    expect(html).toContain("Cursor");
+    expect(html).toContain("unsupported");
+    expect(html).toContain("codePassport.manageAgentIntegrations");
+  });
+});

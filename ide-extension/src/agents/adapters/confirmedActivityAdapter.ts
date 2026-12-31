@@ -32,6 +32,7 @@ export function createConfirmedActivityAdapter(
     ],
     attributionConfidence: "low",
     integrationLimitations: options.limitations,
+    evidenceModes: ["confirmation"],
   };
   return {
     declaration,

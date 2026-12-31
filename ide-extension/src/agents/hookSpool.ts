@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -68,39 +68,22 @@ export class JsonlSpoolReader {
    * safely handed to the durable queue (or deliberately ignored as
    * malformed/non-event data).
    */
-  async readNew(): Promise<Array<Record<string, unknown>>> {
-    let content: string;
-    try {
-      content = await fs.readFile(this.filePath, "utf8");
-    } catch {
-      return [];
+  private resetIfReplaced(content: string): void {
+    if (content.length < this.offset) {
+      this.offset = 0;
+      this.prefixHash = "";
+      return;
     }
     if (
-      content.length < this.offset ||
-      (this.offset > 0 &&
-        sha256Text(content.slice(0, this.offset)) !== this.prefixHash)
+      this.offset > 0 &&
+      sha256Text(content.slice(0, this.offset)) !== this.prefixHash
     ) {
-      // The spool was truncated, rotated or replaced: replay from start.
       this.offset = 0;
       this.prefixHash = "";
     }
-    this.pendingEndOffset = null;
-    const chunk = content.slice(this.offset);
-    if (!chunk) {
-      return [];
-    }
-    let complete = "";
-    if (chunk.endsWith("\n")) {
-      complete = chunk;
-    } else {
-      const lastBreak = chunk.lastIndexOf("\n");
-      if (lastBreak < 0) {
-        return [];
-      }
-      complete = chunk.slice(0, lastBreak + 1);
-    }
-    this.pendingEndOffset = this.offset + complete.length;
-    this.lastContent = content;
+  }
+
+  private parseRecords(complete: string): Array<Record<string, unknown>> {
     const records: Array<Record<string, unknown>> = [];
     for (const line of complete.split("\n")) {
       const trimmed = line.trim();
@@ -117,6 +100,30 @@ export class JsonlSpoolReader {
       }
     }
     return records;
+  }
+
+  async readNew(): Promise<Array<Record<string, unknown>>> {
+    let content: string;
+    try {
+      content = await fs.readFile(this.filePath, "utf8");
+    } catch {
+      return [];
+    }
+    this.resetIfReplaced(content);
+    this.pendingEndOffset = null;
+    const chunk = content.slice(this.offset);
+    if (!chunk) {
+      return [];
+    }
+    const complete = chunk.endsWith("\n")
+      ? chunk
+      : chunk.slice(0, chunk.lastIndexOf("\n") + 1);
+    if (!complete) {
+      return [];
+    }
+    this.pendingEndOffset = this.offset + complete.length;
+    this.lastContent = content;
+    return this.parseRecords(complete);
   }
 
   /** Advances the durable offset past the records returned by readNew(). */
@@ -276,9 +283,7 @@ async function atomicWriteConfig(
   await fs.mkdir(dir, { recursive: true });
   const tempPath = path.join(
     dir,
-    `.${path.basename(configPath)}.${process.pid}.${Date.now()}.${Math.random()
-      .toString(16)
-      .slice(2)}.tmp`,
+    `.${path.basename(configPath)}.${process.pid}.${randomUUID()}.tmp`,
   );
   try {
     await fs.writeFile(tempPath, content, { encoding: "utf8", mode });

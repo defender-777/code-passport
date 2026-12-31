@@ -73,14 +73,32 @@ function integrationHealthClass(status: string): string {
   return "neutral";
 }
 
+function fallbackEventCapture(
+  mode: AgentIntegrationView["mode"],
+): AgentIntegrationView["eventCapture"] {
+  if (mode === "automatic") {
+    return "authorized_hook";
+  }
+  if (mode === "confirmation") {
+    return "developer_confirmed";
+  }
+  return "unsupported";
+}
+
+function fallbackLineAttribution(
+  mode: AgentIntegrationView["mode"],
+): AgentIntegrationView["lineAttribution"] {
+  if (mode === "automatic") {
+    return "observed_line_scopes";
+  }
+  if (mode === "confirmation") {
+    return "developer_confirmed_only";
+  }
+  return "unsupported";
+}
+
 function integrationCaptureLabel(item: AgentIntegrationView): string {
-  const eventCapture =
-    item.eventCapture ??
-    (item.mode === "automatic"
-      ? "authorized_hook"
-      : item.mode === "confirmation"
-        ? "developer_confirmed"
-        : "unsupported");
+  const eventCapture = item.eventCapture ?? fallbackEventCapture(item.mode);
   if (eventCapture === "authorized_hook") {
     return item.agentName === "openai-codex"
       ? "Automatic hook capture (opt-in; trust review required)"
@@ -94,12 +112,7 @@ function integrationCaptureLabel(item: AgentIntegrationView): string {
 
 function integrationLineLabel(item: AgentIntegrationView): string {
   const lineAttribution =
-    item.lineAttribution ??
-    (item.mode === "automatic"
-      ? "observed_line_scopes"
-      : item.mode === "confirmation"
-        ? "developer_confirmed_only"
-        : "unsupported");
+    item.lineAttribution ?? fallbackLineAttribution(item.mode);
   if ((item.validatedScopeEvents ?? 0) > 0) {
     return "Validated observed scopes: Observed AI activity";
   }

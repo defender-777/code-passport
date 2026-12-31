@@ -229,7 +229,7 @@ describe("Claude Code hook adapter", () => {
     expect(inputs[0].lineScopesByPath?.["src/new.ts"]?.[0].line_hashes).toHaveLength(3);
     // The spool offsets stay uncommitted until the manager acknowledges the
     // poll, so a crash before queue acceptance replays the same event.
-    expect((await adapter.poll()).length).toBe(1);
+    expect(await adapter.poll()).toHaveLength(1);
     adapter.acknowledgePoll();
     expect(await adapter.poll()).toEqual([]);
   });

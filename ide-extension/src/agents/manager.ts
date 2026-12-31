@@ -53,6 +53,30 @@ function displayName(agentName: string): string {
   );
 }
 
+function defaultEventCapture(
+  modes: readonly string[],
+): "authorized_hook" | "developer_confirmed" | "unsupported" {
+  if (modes.includes("automatic")) {
+    return "authorized_hook";
+  }
+  if (modes.includes("confirmation")) {
+    return "developer_confirmed";
+  }
+  return "unsupported";
+}
+
+function defaultLineAttribution(
+  modes: readonly string[],
+): "observed_line_scopes" | "developer_confirmed_only" | "unsupported" {
+  if (modes.includes("automatic")) {
+    return "observed_line_scopes";
+  }
+  if (modes.includes("confirmation")) {
+    return "developer_confirmed_only";
+  }
+  return "unsupported";
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -255,19 +279,9 @@ export class AgentIntegrationManager {
           : { status: "unavailable" as const });
       const confidence = adapter.declaration.confidence;
       const eventCapture =
-        confidence?.eventCapture ??
-        (modes.includes("automatic")
-          ? "authorized_hook"
-          : modes.includes("confirmation")
-            ? "developer_confirmed"
-            : "unsupported");
+        confidence?.eventCapture ?? defaultEventCapture(modes);
       const lineAttribution =
-        confidence?.lineAttribution ??
-        (modes.includes("automatic")
-          ? "observed_line_scopes"
-          : modes.includes("confirmation")
-            ? "developer_confirmed_only"
-            : "unsupported");
+        confidence?.lineAttribution ?? defaultLineAttribution(modes);
       return {
         agentName: name,
         displayName: displayName(name),

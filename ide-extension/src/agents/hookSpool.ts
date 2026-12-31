@@ -183,3 +183,124 @@ export async function writeHookScript(
   await fs.writeFile(scriptPath, content, "utf8");
   return scriptPath;
 }
+
+export function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+export function collectRawPaths(record: Record<string, unknown>): string[] {
+  const rawPaths: string[] = [];
+  if (Array.isArray(record.affected_paths)) {
+    for (const item of record.affected_paths) {
+      if (typeof item === "string") {
+        rawPaths.push(item);
+      }
+    }
+  }
+  if (typeof record.file_path === "string") {
+    rawPaths.push(record.file_path);
+  }
+  const toolInput = record.tool_input;
+  if (!toolInput || typeof toolInput !== "object") {
+    return rawPaths;
+  }
+  const input = toolInput as Record<string, unknown>;
+  for (const key of ["file_path", "notebook_path"]) {
+    if (typeof input[key] === "string") {
+      rawPaths.push(input[key] as string);
+    }
+  }
+  return rawPaths;
+}
+
+export function normalizeWorkspacePaths(
+  rawPaths: readonly string[],
+  workspaceRoot: string,
+): string[] {
+  const result: string[] = [];
+  for (const raw of rawPaths) {
+    const relative = toWorkspaceRelativePath(workspaceRoot, raw);
+    if (relative && !result.includes(relative)) {
+      result.push(relative);
+    }
+  }
+  return result.sort((a, b) => a.localeCompare(b));
+}
+
+export function hookEventKind(
+  eventName: string,
+  affectedPaths: readonly string[],
+  failureKind: string | null = null,
+): string | null {
+  if (eventName === "SessionStart") {
+    return "session-start";
+  }
+  if (eventName === "SessionEnd") {
+    return "session-end";
+  }
+  if (eventName === "Stop") {
+    return "turn-complete";
+  }
+  if (eventName === "PostToolUse") {
+    return affectedPaths.length ? "file-edit" : null;
+  }
+  if (eventName === "PostToolUseFailure" && failureKind) {
+    return affectedPaths.length ? failureKind : null;
+  }
+  return null;
+}
+
+export function hookSourceEventId(
+  record: Record<string, unknown>,
+  eventName: string,
+  toolName: string | undefined,
+  affectedPaths: readonly string[],
+  eventKind: string,
+  extra: string,
+): string {
+  const sessionId = asString(record.session_id);
+  const toolUseId = asString(record.tool_use_id);
+  if (toolUseId) {
+    return `${sessionId ?? "session"}:${toolUseId}`;
+  }
+  const recordedAt = asString(record.recorded_at) ?? "";
+  return [
+    sessionId ?? "session",
+    eventName,
+    toolName ?? "",
+    affectedPaths.join("|"),
+    extra,
+    eventKind === "file-edit" ? recordedAt : "",
+  ].join(":");
+}
+
+export function configHasHookCommand(
+  config: Record<string, unknown>,
+  command: string,
+): boolean {
+  const hooks = hooksRecord(config);
+  return Object.values(hooks).some(
+    (groups) =>
+      Array.isArray(groups) &&
+      groups.some((group) => hookGroupHasCommand(group, command)),
+  );
+}
+
+export const HOOK_SCRIPT_COMMON = String.raw`"use strict";
+const fs = require("fs");
+const path = require("path");
+
+function relativePath(raw) {
+  if (typeof raw !== "string" || !raw || raw.includes("\u0000")) return null;
+  const absolute = path.resolve(root, raw);
+  const rel = path.relative(root, absolute).replace(/\\/g, "/");
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel;
+}
+
+function writeSpoolRecord(fileName, record) {
+  const dir = path.join(root, ".code-passport", "agent-events");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, fileName), JSON.stringify(record) + "\n");
+}
+`;

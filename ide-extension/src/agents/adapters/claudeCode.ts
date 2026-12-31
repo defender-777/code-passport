@@ -3,47 +3,30 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import {
-  JsonlSpoolReader,
-  mergeHookConfig,
-  readJsonConfig,
-  spoolPath,
-  toWorkspaceRelativePath,
-  hookScriptPath,
-  writeHookScript,
+  asString,
+  collectRawPaths,
+  hookEventKind,
+  hookSourceEventId,
+  HOOK_SCRIPT_COMMON,
+  normalizeWorkspacePaths,
 } from "../hookSpool";
-import type {
-  AgentActivityInput,
-  AgentAdapter,
-  AgentAdapterContext,
-  AgentCapabilityDeclaration,
-  AgentDetectionResult,
-  AgentHookSetupResult,
-  AgentIntegrationHealth,
-} from "../types";
+import type { AgentActivityInput, AgentCapabilityDeclaration } from "../types";
+import { HookSpoolAdapter } from "./hookAdapter";
 
 const HOOK_SCRIPT_NAME = "claude-code-hook.cjs";
 const SPOOL_FILE = "claude-code.jsonl";
 export const CLAUDE_CODE_HOOK_COMMAND =
   'node "$CLAUDE_PROJECT_DIR/.code-passport/hooks/claude-code-hook.cjs"';
 
-export const CLAUDE_CODE_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
-"use strict";
-const fs = require("fs");
-const path = require("path");
+export const CLAUDE_CODE_HOOK_SCRIPT =
+  "#!/usr/bin/env node\n" +
+  HOOK_SCRIPT_COMMON +
+  String.raw`
 const crypto = require("crypto");
-
 const root = process.env.CLAUDE_PROJECT_DIR || path.resolve(__dirname, "..", "..");
 
 function sha256(text) {
   return crypto.createHash("sha256").update(String(text), "utf8").digest("hex");
-}
-
-function relativePath(raw) {
-  if (typeof raw !== "string" || !raw || raw.includes("\u0000")) return null;
-  const absolute = path.resolve(root, raw);
-  const rel = path.relative(root, absolute).replace(/\\/g, "/");
-  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return null;
-  return rel;
 }
 
 function lineScopeFor(filePath, text) {
@@ -71,10 +54,26 @@ function lineScopeFor(filePath, text) {
   }
 }
 
-function writeRecord(record) {
-  const dir = path.join(root, ".code-passport", "agent-events");
-  fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(path.join(dir, "claude-code.jsonl"), JSON.stringify(record) + "\n");
+function lineScopeForWrite(content) {
+  if (typeof content !== "string") return [];
+  const lines = content.split("\n");
+  return lines.length ? [{ start_line: 1, end_line: lines.length, line_hashes: lines.map(sha256) }] : [];
+}
+
+function lineScopesForTool(toolName, toolInput, rel) {
+  if (!rel) return [];
+  if (toolName === "Write") return lineScopeForWrite(toolInput.content);
+  if (toolName === "Edit") return lineScopeFor(rel, toolInput.new_string) || [];
+  if (toolName === "MultiEdit" && Array.isArray(toolInput.edits)) {
+    const scopes = [];
+    for (const edit of toolInput.edits) {
+      if (edit && typeof edit.new_string === "string") {
+        scopes.push(...(lineScopeFor(rel, edit.new_string) || []));
+      }
+    }
+    return scopes;
+  }
+  return [];
 }
 
 let raw = "";
@@ -85,8 +84,7 @@ process.stdin.on("end", () => {
     const payload = JSON.parse(raw || "{}");
     const eventName = String(payload.hook_event_name || "");
     const toolName = String(payload.tool_name || "");
-    const toolInput = payload.tool_input && typeof payload.tool_input === "object" ?
-      payload.tool_input : {};
+    const toolInput = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
     const rawPath = typeof toolInput.file_path === "string" ? toolInput.file_path :
       (typeof toolInput.notebook_path === "string" ? toolInput.notebook_path : null);
     const rel = rawPath ? relativePath(rawPath) : null;
@@ -103,85 +101,20 @@ process.stdin.on("end", () => {
       recorded_at: new Date().toISOString(),
     };
     if (rel && ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(toolName)) {
-      let scopes = [];
-      if (toolName === "Write" && typeof toolInput.content === "string") {
-        const lines = toolInput.content.split("\n");
-        if (lines.length) {
-          scopes.push({ start_line: 1, end_line: lines.length, line_hashes: lines.map(sha256) });
-        }
-      } else if (toolName === "Edit" && typeof toolInput.new_string === "string") {
-        const scope = lineScopeFor(rel, toolInput.new_string);
-        if (scope) scopes = scope;
-      } else if (toolName === "MultiEdit" && Array.isArray(toolInput.edits)) {
-        for (const edit of toolInput.edits) {
-          if (edit && typeof edit.new_string === "string") {
-            const scope = lineScopeFor(rel, edit.new_string);
-            if (scope) scopes.push(...scope);
-          }
-        }
-      }
       const byRange = new Map();
-      for (const scope of scopes) {
+      for (const scope of lineScopesForTool(toolName, toolInput, rel)) {
         byRange.set(scope.start_line + ":" + scope.end_line, scope);
       }
       const unique = [...byRange.values()];
-      if (unique.length) {
-        record.line_scopes_by_path = { [rel]: unique };
-      }
+      if (unique.length) record.line_scopes_by_path = { [rel]: unique };
     }
-    writeRecord(record);
+    writeSpoolRecord("claude-code.jsonl", record);
   } catch (error) {
     // Hooks must never block or fail the coding agent.
   }
   process.exit(0);
 });
 `;
-
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function collectRawPaths(record: Record<string, unknown>): string[] {
-  const rawPaths: string[] = [];
-  if (Array.isArray(record.affected_paths)) {
-    for (const item of record.affected_paths) {
-      if (typeof item === "string") {
-        rawPaths.push(item);
-      }
-    }
-  }
-  if (typeof record.file_path === "string") {
-    rawPaths.push(record.file_path);
-  }
-  const toolInput = record.tool_input;
-  if (toolInput && typeof toolInput === "object") {
-    const input = toolInput as Record<string, unknown>;
-    for (const key of ["file_path", "notebook_path"]) {
-      if (typeof input[key] === "string") {
-        rawPaths.push(input[key] as string);
-      }
-    }
-  }
-  return rawPaths;
-}
-
-function normalizePaths(rawPaths: readonly string[], workspaceRoot: string): string[] {
-  const result: string[] = [];
-  for (const raw of rawPaths) {
-    const relative = toWorkspaceRelativePath(workspaceRoot, raw);
-    if (relative && !result.includes(relative)) {
-      result.push(relative);
-    }
-  }
-  return result.sort((a, b) => a.localeCompare(b));
-}
-
-function extractPaths(
-  record: Record<string, unknown>,
-  workspaceRoot: string,
-): string[] {
-  return normalizePaths(collectRawPaths(record), workspaceRoot);
-}
 
 type LineScopeShape = {
   start_line: number;
@@ -246,59 +179,36 @@ export function parseClaudeCodeHookRecord(
   if (!eventName) {
     return null;
   }
-  const affectedPaths = extractPaths(record, workspaceRoot);
-  const sessionId = asString(record.session_id);
-  const toolName = asString(record.tool_name);
-  const model = asString(record.model);
-  const recordedAt = asString(record.recorded_at) ?? new Date().toISOString();
-  const toolUseId = asString(record.tool_use_id);
-
-  let eventKind: string;
-  if (eventName === "SessionStart") {
-    eventKind = "session-start";
-  } else if (eventName === "SessionEnd") {
-    eventKind = "session-end";
-  } else if (eventName === "Stop") {
-    eventKind = "turn-complete";
-  } else if (eventName === "PostToolUseFailure") {
-    if (!affectedPaths.length) {
-      return null;
-    }
-    eventKind = "tool-failed";
-  } else if (eventName === "PostToolUse") {
-    if (!affectedPaths.length) {
-      return null;
-    }
-    eventKind = "file-edit";
-  } else {
+  const affectedPaths = normalizeWorkspacePaths(collectRawPaths(record), workspaceRoot);
+  const eventKind = hookEventKind(eventName, affectedPaths, "tool-failed");
+  if (!eventKind) {
     return null;
   }
-
-  const sourceEventId = toolUseId
-    ? `${sessionId ?? "session"}:${toolUseId}`
-    : [
-        sessionId ?? "session",
-        eventName,
-        toolName ?? "",
-        affectedPaths.join("|"),
-        asString(record.source) ?? asString(record.reason) ?? "",
-        eventKind === "file-edit" ? recordedAt : "",
-      ].join(":");
-
+  const toolName = asString(record.tool_name);
+  const recordedAt = asString(record.recorded_at) ?? new Date().toISOString();
   return {
     agentName: "claude-code",
     agentVersion: asString(record.agent_version),
-    agentSessionId: sessionId,
+    agentSessionId: asString(record.session_id),
     conversationId: asString(record.conversation_id),
     eventKind,
-    sourceEventId,
+    sourceEventId: hookSourceEventId(
+      record,
+      eventName,
+      toolName,
+      affectedPaths,
+      eventKind,
+      asString(record.source) ?? asString(record.reason) ?? "",
+    ),
     affectedPaths,
     startedAt: recordedAt,
     completedAt: recordedAt,
-    modelId: model,
+    modelId: asString(record.model),
     classification: "DIRECT_AGENT_EVENT",
     lineScopesByPath: normalizeLineScopes(record, affectedPaths),
-    notes: toolName ? `claude-code hook: ${eventName} (${toolName})` : `claude-code hook: ${eventName}`,
+    notes: toolName
+      ? `claude-code hook: ${eventName} (${toolName})`
+      : `claude-code hook: ${eventName}`,
   };
 }
 
@@ -307,159 +217,83 @@ interface ClaudeCodeAdapterOptions {
   claudeHome?: string;
 }
 
-export class ClaudeCodeAdapter implements AgentAdapter {
-  readonly declaration: AgentCapabilityDeclaration = {
-    agentName: "claude-code",
-    detectionMethod: "claude-code configuration (~/.claude or workspace .claude)",
-    supportedEventTypes: [
-      "SessionStart",
-      "PostToolUse",
-      "PostToolUseFailure",
-      "Stop",
-      "SessionEnd",
-    ],
-    availableEvidence: [
-      "direct agent activity via Claude Code hooks (file paths and optional validated line-hash scopes)",
-      "developer-confirmed agent activity",
-    ],
-    permissionRequirements: [
-      "opt-in hook installation into workspace .claude/settings.local.json",
-    ],
-    attributionConfidence: "high",
-    integrationLimitations: [
-      "automatic capture requires installing the documented Claude Code hooks for this workspace",
-      "hook events report file edits, not human intent; without validated line scopes attribution stays unknown",
-      "prompt and response content is never collected",
-    ],
-    evidenceModes: ["automatic", "confirmation"],
-  };
-
-  private workspaceRoot: string | null;
-  private reader?: JsonlSpoolReader;
-  private readonly claudeHome: string;
-
+export class ClaudeCodeAdapter extends HookSpoolAdapter {
   constructor(options: ClaudeCodeAdapterOptions = {}) {
-    this.workspaceRoot = options.workspaceRoot ?? null;
-    this.claudeHome = options.claudeHome ?? path.join(homedir(), ".claude");
-  }
-
-  async detect(): Promise<AgentDetectionResult> {
-    const detected =
-      existsSync(this.claudeHome) ||
-      (this.workspaceRoot
-        ? existsSync(path.join(this.workspaceRoot, ".claude"))
-        : false);
-    return detected
-      ? {
-          detected: true,
-          detail: "Claude Code configuration detected; hook capture requires opt-in setup",
-        }
-      : {
-          detected: false,
-          detail: "Claude Code configuration was not found on this machine",
-        };
-  }
-
-  initialize(context: AgentAdapterContext): void {
-    this.workspaceRoot = context.workspaceRoot;
-    this.reader = this.workspaceRoot
-      ? new JsonlSpoolReader(spoolPath(this.workspaceRoot, SPOOL_FILE))
-      : undefined;
-  }
-
-  async poll(): Promise<AgentActivityInput[]> {
-    if (!this.workspaceRoot || !this.reader) {
-      return [];
-    }
-    const records = await this.reader.readNew();
-    const inputs: AgentActivityInput[] = [];
-    for (const record of records) {
-      try {
-        const input = parseClaudeCodeHookRecord(record, this.workspaceRoot);
-        if (input) {
-          inputs.push(input);
-        }
-      } catch {
-        // A malformed hook record must not block the rest of the spool.
-      }
-    }
-    return inputs;
-  }
-
-  async health(): Promise<AgentIntegrationHealth> {
-    const detection = await this.detect();
-    if (!detection.detected) {
-      return { status: "unavailable", detail: detection.detail };
-    }
-    if (!this.workspaceRoot) {
-      return { status: "needs_setup", detail: "Open a repository workspace to configure hooks" };
-    }
-    const config = await readJsonConfig(
-      path.join(this.workspaceRoot, ".claude", "settings.local.json"),
-    );
-    const hooks = config.hooks as Record<string, unknown> | undefined;
-    const configured =
-      Boolean(hooks) &&
-      existsSync(hookScriptPath(this.workspaceRoot, HOOK_SCRIPT_NAME)) &&
-      Object.values(hooks ?? {}).some(
-        (groups) =>
-          Array.isArray(groups) &&
-          groups.some((group) => {
-            const handlers = (group as { hooks?: unknown[] }).hooks;
-            return (
-              Array.isArray(handlers) &&
-              handlers.some(
-                (handler) =>
-                  (handler as { command?: string })?.command === CLAUDE_CODE_HOOK_COMMAND,
-              )
-            );
-          }),
-      );
-    return configured
-      ? { status: "ready", detail: "Claude Code hooks are installed for this workspace" }
-      : {
-          status: "needs_setup",
-          detail: "Run 'Code Passport: Configure AI Agent Integration' to install Claude Code hooks",
-        };
-  }
-
-  async installHooks(workspaceRoot: string): Promise<AgentHookSetupResult> {
-    const scriptPath = await writeHookScript(
-      workspaceRoot,
-      HOOK_SCRIPT_NAME,
-      CLAUDE_CODE_HOOK_SCRIPT,
-    );
+    const claudeHome = options.claudeHome ?? path.join(homedir(), ".claude");
+    const declaration: AgentCapabilityDeclaration = {
+      agentName: "claude-code",
+      detectionMethod: "claude-code configuration (~/.claude or workspace .claude)",
+      supportedEventTypes: [
+        "SessionStart",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "Stop",
+        "SessionEnd",
+      ],
+      availableEvidence: [
+        "direct agent activity via Claude Code hooks (file paths and optional validated line-hash scopes)",
+        "developer-confirmed agent activity",
+      ],
+      permissionRequirements: [
+        "opt-in hook installation into workspace .claude/settings.local.json",
+      ],
+      attributionConfidence: "high",
+      integrationLimitations: [
+        "automatic capture requires installing the documented Claude Code hooks for this workspace",
+        "hook events report file edits, not human intent; without validated line scopes attribution stays unknown",
+        "prompt and response content is never collected",
+      ],
+      evidenceModes: ["automatic", "confirmation"],
+    };
     const command = CLAUDE_CODE_HOOK_COMMAND;
     const handler = { type: "command", command, timeout: 5 };
-    const configPath = path.join(workspaceRoot, ".claude", "settings.local.json");
-    await mergeHookConfig(configPath, {
-      SessionStart: [{ hooks: [handler] }],
-      PostToolUse: [
-        {
-          matcher: "Write|Edit|MultiEdit|NotebookEdit",
-          hooks: [{ ...handler }],
-        },
-      ],
-      PostToolUseFailure: [
-        {
-          matcher: "Write|Edit|MultiEdit|NotebookEdit",
-          hooks: [{ ...handler }],
-        },
-      ],
-      Stop: [{ hooks: [{ ...handler }] }],
-      SessionEnd: [{ hooks: [{ ...handler }] }],
+    super({
+      declaration,
+      scriptName: HOOK_SCRIPT_NAME,
+      spoolFile: SPOOL_FILE,
+      hookCommand: command,
+      script: CLAUDE_CODE_HOOK_SCRIPT,
+      configRelativePath: path.join(".claude", "settings.local.json"),
+      readyDetail: "Claude Code hooks are installed for this workspace",
+      needsSetupDetail:
+        "Run 'Code Passport: Configure AI Agent Integration' to install Claude Code hooks",
+      workspaceRoot: options.workspaceRoot ?? null,
+      missingDetail: "Claude Code configuration was not found on this machine",
+      detect: async (workspaceRoot) => {
+        const detected =
+          existsSync(claudeHome) ||
+          (workspaceRoot
+            ? existsSync(path.join(workspaceRoot, ".claude"))
+            : false);
+        return detected
+          ? {
+              detected: true,
+              detail:
+                "Claude Code configuration detected; hook capture requires opt-in setup",
+            }
+          : {
+              detected: false,
+              detail: "Claude Code configuration was not found on this machine",
+            };
+      },
+      hookAdditions: () => ({
+        SessionStart: [{ hooks: [handler] }],
+        PostToolUse: [
+          {
+            matcher: "Write|Edit|MultiEdit|NotebookEdit",
+            hooks: [{ ...handler }],
+          },
+        ],
+        PostToolUseFailure: [
+          {
+            matcher: "Write|Edit|MultiEdit|NotebookEdit",
+            hooks: [{ ...handler }],
+          },
+        ],
+        Stop: [{ hooks: [{ ...handler }] }],
+        SessionEnd: [{ hooks: [{ ...handler }] }],
+      }),
+      parseRecord: parseClaudeCodeHookRecord,
     });
-    this.workspaceRoot = workspaceRoot;
-    this.reader = new JsonlSpoolReader(spoolPath(workspaceRoot, SPOOL_FILE));
-    return {
-      configured: true,
-      configPath,
-      scriptPath,
-      detail: `Claude Code hooks configured in ${configPath}`,
-    };
-  }
-
-  dispose(): void {
-    this.reader?.reset();
   }
 }

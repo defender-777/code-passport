@@ -71,6 +71,11 @@ function validateLineScopes(
   return scopesByPath;
 }
 
+export interface AgentNormalizeOptions {
+  /** True only when the caller is an adapter with an authorized direct event interface. */
+  directEventAuthorized?: boolean;
+}
+
 export class AgentEventNormalizer {
   /**
    * Normalize an agent activity input into a metadata-only evidence event.
@@ -81,13 +86,17 @@ export class AgentEventNormalizer {
     input: AgentActivityInput,
     session: { id: string; repositoryIdentifier: string },
     repo: { branch?: string | null; headSha?: string | null },
+    options: AgentNormalizeOptions = {},
   ): EvidenceEventPayload {
     if (!CLASSIFICATION_VALUES.includes(input.classification)) {
       throw new Error(
         `Unknown evidence classification: ${String(input.classification)}`,
       );
     }
-    if (input.classification === "DIRECT_AGENT_EVENT") {
+    if (
+      input.classification === "DIRECT_AGENT_EVENT" &&
+      !options.directEventAuthorized
+    ) {
       throw new Error(
         "DIRECT_AGENT_EVENT requires an adapter that receives authorized agent events; confirmed activity must use USER_CONFIRMED_AGENT_ACTIVITY",
       );
@@ -108,17 +117,21 @@ export class AgentEventNormalizer {
     const relativePath = affectedPaths[0] ?? "agent-activity";
     const occurredAt =
       input.completedAt ?? input.startedAt ?? new Date().toISOString();
+    const idParts = [
+      session.id,
+      input.agentName,
+      input.eventKind,
+      affectedPaths.join("|"),
+      input.startedAt ?? "",
+      input.completedAt ?? "",
+      input.promptHash ?? "",
+      input.responseHash ?? "",
+    ];
+    if (input.sourceEventId) {
+      idParts.push(input.sourceEventId);
+    }
     const event: EvidenceEventPayload = {
-      event_id: deterministicAgentEventId([
-        session.id,
-        input.agentName,
-        input.eventKind,
-        affectedPaths.join("|"),
-        input.startedAt ?? "",
-        input.completedAt ?? "",
-        input.promptHash ?? "",
-        input.responseHash ?? "",
-      ]),
+      event_id: deterministicAgentEventId(idParts),
       session_id: session.id,
       repository_identifier: session.repositoryIdentifier,
       event_type: "agent_activity",

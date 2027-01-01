@@ -18,6 +18,12 @@ export class CursorAdapter implements AgentAdapter {
     availableEvidence: [],
     permissionRequirements: [],
     attributionConfidence: "none" as const,
+    evidenceModes: [] as const,
+    confidence: {
+      eventCapture: "unsupported" as const,
+      lineAttribution: "unsupported" as const,
+      provenanceVerification: "server_verification_only" as const,
+    },
     integrationLimitations: [
       "Cursor exposes no authorized event interface for third-party extensions",
       "no adapter surface is implemented rather than guessing at private interfaces",

@@ -94,6 +94,50 @@ describe("AgentEventNormalizer", () => {
     ).toThrow(/DIRECT_AGENT_EVENT/);
   });
 
+  it("allows DIRECT_AGENT_EVENT only for an authorized adapter and keeps source event ids deterministic", () => {
+    const registry = new AgentCapabilityRegistry();
+    const first = registry.normalizer.normalize(
+      makeInput({
+        classification: "DIRECT_AGENT_EVENT",
+        sourceEventId: "hook-tool-1",
+      }),
+      SESSION,
+      REPO,
+      { directEventAuthorized: true },
+    );
+    const second = registry.normalizer.normalize(
+      makeInput({
+        classification: "DIRECT_AGENT_EVENT",
+        sourceEventId: "hook-tool-1",
+      }),
+      SESSION,
+      REPO,
+      { directEventAuthorized: true },
+    );
+    const other = registry.normalizer.normalize(
+      makeInput({
+        classification: "DIRECT_AGENT_EVENT",
+        sourceEventId: "hook-tool-2",
+      }),
+      SESSION,
+      REPO,
+      { directEventAuthorized: true },
+    );
+    expect(first.event_id).toBe(second.event_id);
+    expect(first.event_id).not.toBe(other.event_id);
+    expect((first.details as Record<string, unknown>).classification).toBe(
+      "DIRECT_AGENT_EVENT",
+    );
+    expect(() =>
+      registry.normalizer.normalize(
+        makeInput({ classification: "DIRECT_AGENT_EVENT" }),
+        SESSION,
+        REPO,
+        { directEventAuthorized: false },
+      ),
+    ).toThrow(/DIRECT_AGENT_EVENT/);
+  });
+
   it("rejects unknown classifications", () => {
     const registry = new AgentCapabilityRegistry();
     expect(() =>

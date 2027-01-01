@@ -29,6 +29,8 @@
     "onCommand:codePassport.resumeSession",
     "onCommand:codePassport.recordAgentActivity",
     "onCommand:codePassport.confirmAuthorship",
+    "onCommand:codePassport.manageAgentIntegrations",
+    "onCommand:codePassport.configureAgentIntegration",
     "onCommand:codePassport.createDevelopmentPassport",
     "onCommand:codePassport.recordAgentActivityWithTestInput",
     "onCommand:codePassport.createDevelopmentPassportWithTestInput"
@@ -90,6 +92,14 @@
       {
         "command": "codePassport.confirmAuthorship",
         "title": "Code Passport: Confirm Code Authorship (Human or AI, Lines)"
+      },
+      {
+        "command": "codePassport.manageAgentIntegrations",
+        "title": "Code Passport: Manage AI Agent Integrations"
+      },
+      {
+        "command": "codePassport.configureAgentIntegration",
+        "title": "Code Passport: Configure AI Agent Integration Hooks"
       },
       {
         "command": "codePassport.createDevelopmentPassport",

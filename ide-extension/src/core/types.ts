@@ -385,6 +385,33 @@ export interface OperationsUiState {
   lastError: string | null;
 }
 
+
+export interface AgentIntegrationView {
+  agentName: string;
+  displayName: string;
+  enabled: boolean;
+  detected: boolean;
+  mode: "automatic" | "confirmation" | "unsupported" | "disabled";
+  health: {
+    status: "ready" | "needs_setup" | "unavailable" | "error";
+    detail?: string;
+  };
+  supportedEventTypes: string[];
+  eventCapture: "authorized_hook" | "developer_confirmed" | "unsupported";
+  lineAttribution:
+    | "observed_line_scopes"
+    | "developer_confirmed_only"
+    | "unsupported";
+  validatedScopeEvents: number;
+  capturedEvents: number;
+  pendingEvents: number;
+  activeSessions: string[];
+  lastCapturedAt: string | null;
+  lastError: string | null;
+  limitations: string[];
+  setupDetail: string | null;
+}
+
 export interface PassportState {
   connection: ConnectionState;
   repo: RepoInfo | null;
@@ -395,4 +422,5 @@ export interface PassportState {
   operations: OperationsUiState;
   excludedPatternCount: number;
   sourceContentCaptureEnabled: boolean;
+  agentIntegrations?: AgentIntegrationView[];
 }

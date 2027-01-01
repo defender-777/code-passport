@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 
 import { generateNonce } from "../core/nonce";
-import { PassportState } from "../core/types";
+import { AgentIntegrationView, PassportState } from "../core/types";
 
 function escapeHtml(value: string): string {
   return value
@@ -59,6 +59,76 @@ function operationLabel(item: {
     return `exited with status ${item.exitStatus}`;
   }
   return "outcome unknown";
+}
+
+function integrationHealthClass(status: string): string {
+  if (status === "needs_setup") {
+    return "pending";
+  }
+  if (status === "error") {
+    return "error";
+  }
+  // "ready" only means the integration is configured, not that authorship
+  // is verified, so it never uses the positive indicator.
+  return "neutral";
+}
+
+function fallbackEventCapture(
+  mode: AgentIntegrationView["mode"],
+): AgentIntegrationView["eventCapture"] {
+  if (mode === "automatic") {
+    return "authorized_hook";
+  }
+  if (mode === "confirmation") {
+    return "developer_confirmed";
+  }
+  return "unsupported";
+}
+
+function fallbackLineAttribution(
+  mode: AgentIntegrationView["mode"],
+): AgentIntegrationView["lineAttribution"] {
+  if (mode === "automatic") {
+    return "observed_line_scopes";
+  }
+  if (mode === "confirmation") {
+    return "developer_confirmed_only";
+  }
+  return "unsupported";
+}
+
+function integrationCaptureLabel(item: AgentIntegrationView): string {
+  const eventCapture = item.eventCapture ?? fallbackEventCapture(item.mode);
+  if (eventCapture === "authorized_hook") {
+    return item.agentName === "openai-codex"
+      ? "Automatic hook capture (opt-in; trust review required)"
+      : "Automatic hook capture (opt-in)";
+  }
+  if (eventCapture === "developer_confirmed") {
+    return "Developer-confirmed activity";
+  }
+  return "Unsupported integration";
+}
+
+function integrationLineLabel(item: AgentIntegrationView): string {
+  const lineAttribution =
+    item.lineAttribution ?? fallbackLineAttribution(item.mode);
+  if ((item.validatedScopeEvents ?? 0) > 0) {
+    return "Validated observed scopes: Observed AI activity";
+  }
+  if (lineAttribution === "developer_confirmed_only") {
+    return "Developer-confirmed line attribution only";
+  }
+  if (item.mode === "confirmation") {
+    return "Developer-confirmed activity";
+  }
+  if (lineAttribution === "unsupported") {
+    return "Line attribution unavailable";
+  }
+  if (item.capturedEvents > 0) {
+    return "Activity recorded — line attribution unknown";
+  }
+  return "No activity captured yet";
 }
 
 export function renderSidebarHtml(state: PassportState, nonce: string): string {
@@ -327,6 +397,29 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
           : "No server timeline entries loaded yet."
       }</p>`;
 
+  const integrationItems = state.agentIntegrations ?? [];
+  const agentIntegrationsBlock = integrationItems.length
+    ? `<ul class="activity">${integrationItems
+        .map((item) => {
+          const healthClass = integrationHealthClass(item.health.status);
+          const statusLabel = item.health.status.replaceAll("_", " ");
+          return `<li>
+            <div class="row"><span class="event">${escapeHtml(item.displayName)}</span>
+            <span class="badge ${healthClass}">${escapeHtml(statusLabel)}</span></div>
+            <div class="meta">${escapeHtml(item.mode)} · detected: ${item.detected ? "yes" : "no"} · captured ${item.capturedEvents} · pending ${item.pendingEvents}</div>
+            <div class="meta">Event capture: ${escapeHtml(integrationCaptureLabel(item))}</div>
+            <div class="meta">Line attribution: ${escapeHtml(integrationLineLabel(item))}</div>
+            <div class="meta">Provenance: server verification flow only, not asserted by this integration</div>
+            ${item.health.detail ? `<div class="meta">${escapeHtml(item.health.detail)}</div>` : ""}
+            ${item.lastCapturedAt ? `<div class="meta">last capture ${escapeHtml(formatTime(item.lastCapturedAt))}</div>` : ""}
+            ${item.activeSessions.length ? `<div class="meta">sessions: ${escapeHtml(item.activeSessions.join(", "))}</div>` : ""}
+            ${item.lastError ? `<div class="error">${escapeHtml(item.lastError)}</div>` : ""}
+            ${item.limitations.length ? `<div class="meta">${escapeHtml(item.limitations[0])}</div>` : ""}
+          </li>`;
+        })
+        .join("")}</ul>`
+    : `<p class="muted">No AI coding-agent integrations registered.</p>`;
+
   const linkedArtifactsBlock = timeline.linkedArtifacts.length
     ? `<ul class="issues">${timeline.linkedArtifacts
         .map(
@@ -415,6 +508,13 @@ export function renderSidebarHtml(state: PassportState, nonce: string): string {
   <h2>Validation &amp; integrity</h2>
   ${validationSection}
   ${linkedArtifactsBlock}
+
+  <h2>AI agent integrations</h2>
+  ${agentIntegrationsBlock}
+  <div class="actions">
+    ${button("Manage AI Agent Integrations", "codePassport.manageAgentIntegrations")}
+    ${button("Configure Hooks", "codePassport.configureAgentIntegration", false, true)}
+  </div>
 
   <h2>Evidence &amp; sync</h2>
   <dl>

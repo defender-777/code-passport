@@ -61,9 +61,18 @@ function reverseReplacement(content, oldString, newString) {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-function linesForText(text) {
+function normalizedLines(text) {
   const lines = text.split("\n");
-  return lines.map(sha256);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function linesForText(text) {
+  return normalizedLines(text).map((line) => sha256(line.trimEnd()));
+}
+
+function newlineCount(text) {
+  return (text.match(/\n/g) || []).length;
 }
 
 function singleEditScopes(finalContent, toolInput) {
@@ -99,11 +108,11 @@ function multiEditScopes(finalContent, edits) {
     const pos = current.indexOf(oldString);
     if (pos === -1 || current.indexOf(oldString, pos + oldString.length) !== -1) return [];
     const startLine = lineNumberAt(current, pos);
-    const oldLines = oldString.split("\n").length;
+    const oldLines = normalizedLines(oldString).length;
     const newHashes = linesForText(newString);
     const oldEnd = startLine + oldLines - 1;
     const newEnd = startLine + newHashes.length - 1;
-    const delta = newHashes.length - oldLines;
+    const delta = newlineCount(newString) - newlineCount(oldString);
     for (const scope of scopes) {
       if (scope.end_line < startLine) continue;
       if (scope.start_line <= oldEnd) return [];

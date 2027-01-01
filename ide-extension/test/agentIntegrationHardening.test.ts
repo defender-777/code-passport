@@ -292,6 +292,83 @@ describe("Claude Code deterministic line-scope mapping", () => {
     expect((await latestClaudeRecord(root)).line_scopes_by_path).toBeUndefined();
   });
 
+  it("hashes Write scopes with the same normalized line digests used for revisions", async () => {
+    const root = await tempRoot();
+    const script = await claudeHook(root);
+    const content = "alpha  \nbeta\n";
+    const filePath = await writeWorkspaceFile(root, "src/write.ts", content);
+    runHook(
+      script,
+      JSON.stringify(
+        claudePayload(root, "Write", {
+          file_path: filePath,
+          content,
+        }),
+      ),
+      { CLAUDE_PROJECT_DIR: root },
+    );
+    expect((await latestClaudeRecord(root)).line_scopes_by_path).toEqual({
+      "src/write.ts": [
+        {
+          start_line: 1,
+          end_line: 2,
+          line_hashes: [sha256("alpha"), sha256("beta")],
+        },
+      ],
+    });
+  });
+
+  it("maps a newline-terminated Edit replacement to the exact replaced line", async () => {
+    const root = await tempRoot();
+    const script = await claudeHook(root);
+    const filePath = await writeWorkspaceFile(root, "src/nl.ts", "one\nTWO\nthree\n");
+    runHook(
+      script,
+      JSON.stringify(
+        claudePayload(root, "Edit", {
+          file_path: filePath,
+          old_string: "two\n",
+          new_string: "TWO\n",
+        }),
+      ),
+      { CLAUDE_PROJECT_DIR: root },
+    );
+    expect((await latestClaudeRecord(root)).line_scopes_by_path).toEqual({
+      "src/nl.ts": [
+        { start_line: 2, end_line: 2, line_hashes: [sha256("TWO")] },
+      ],
+    });
+  });
+
+  it("keeps MultiEdit scopes aligned when newline-terminated edits shift later lines", async () => {
+    const root = await tempRoot();
+    const script = await claudeHook(root);
+    const filePath = await writeWorkspaceFile(root, "src/nlmulti.ts", "A\nB\nbeta\nGAMMA\n");
+    runHook(
+      script,
+      JSON.stringify(
+        claudePayload(root, "MultiEdit", {
+          file_path: filePath,
+          edits: [
+            { old_string: "alpha\n", new_string: "A\nB\n" },
+            { old_string: "gamma\n", new_string: "GAMMA\n" },
+          ],
+        }),
+      ),
+      { CLAUDE_PROJECT_DIR: root },
+    );
+    expect((await latestClaudeRecord(root)).line_scopes_by_path).toEqual({
+      "src/nlmulti.ts": [
+        {
+          start_line: 1,
+          end_line: 2,
+          line_hashes: [sha256("A"), sha256("B")],
+        },
+        { start_line: 4, end_line: 4, line_hashes: [sha256("GAMMA")] },
+      ],
+    });
+  });
+
   it("keeps NotebookEdit as metadata only without line attribution", async () => {
     const root = await tempRoot();
     const script = await claudeHook(root);

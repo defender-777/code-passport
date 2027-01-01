@@ -226,7 +226,13 @@ describe("Claude Code hook adapter", () => {
     expect(inputs).toHaveLength(1);
     expect(inputs[0].classification).toBe("DIRECT_AGENT_EVENT");
     expect(inputs[0].affectedPaths).toEqual(["src/new.ts"]);
-    expect(inputs[0].lineScopesByPath?.["src/new.ts"]?.[0].line_hashes).toHaveLength(3);
+    // A trailing newline does not add a line: the scope must match the
+    // revision line digests the backend validates against.
+    expect(inputs[0].lineScopesByPath?.["src/new.ts"]?.[0]).toMatchObject({
+      start_line: 1,
+      end_line: 2,
+    });
+    expect(inputs[0].lineScopesByPath?.["src/new.ts"]?.[0].line_hashes).toHaveLength(2);
     // The spool offsets stay uncommitted until the manager acknowledges the
     // poll, so a crash before queue acceptance replays the same event.
     expect(await adapter.poll()).toHaveLength(1);
